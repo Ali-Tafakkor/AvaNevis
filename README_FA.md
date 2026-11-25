@@ -16,7 +16,7 @@
 .\.runtime\python.exe packaging\build_windows.py --iscc <ISCC.exe> --farsi-messages <Farsi.isl> --crt-dir <VC++-Redistributable-DLLs> --models
 ```
 
-برای GitHub Releases، فایل Setup، بسته‌های مدل، راهنمای کاربر و `SHA256SUMS.txt` را به نسخه پیوست کنید. پوشه‌های داده، مدل‌های خام، ضبط‌ها، گزارش‌ها و محیط توسعه بخشی از کد قابل انتشار نیستند.
+در GitHub Releases، فایل Setup، راهنمای کاربر و `SHA256SUMS.txt` برای دانلود قرار گرفته‌اند. گزینهٔ «دانلود مدل نوا» در برنامه به [منبع رسمی مدل](https://huggingface.co/Nimruz/Nava-ct2) متصل می‌شود. پوشه‌های داده، مدل‌های خام، ضبط‌ها، گزارش‌ها و محیط توسعه بخشی از کد قابل انتشار نیستند.
 
 ## اجرای نسخهٔ توسعه
 
