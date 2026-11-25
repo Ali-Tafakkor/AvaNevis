@@ -153,6 +153,113 @@ class AppTests(unittest.TestCase):
             self.assertFalse(whisper_app.jobs)
             self.assertEqual(list(Path(directory).iterdir()), [])
 
+    def test_history_keeps_only_saved_text_after_queue_deletion_and_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.multiple(whisper_app, PRODUCT_HOME=str(root), JOBS_DIR=root,
+                                VIEW_FILE=root / "workspace.json", jobs={}), \
+                    patch.object(whisper_app.executor, "submit"):
+                batch = self.client.post("/api/batches", data={
+                    "files": [(BytesIO(b"first"), "first.wav"), (BytesIO(b"second"), "second.wav")],
+                }).json
+                first, second = [item["id"] for item in batch["jobs"]]
+                self.assertTrue(self.client.get("/api/system").json["transcription_active"])
+                self.assertEqual(self.client.put(f"/api/history/{first}").status_code, 409)
+                whisper_app.update_job(first, status="completed", transcript="Saved transcript")
+                whisper_app.update_job(second, status="completed", transcript="Unsaved transcript")
+                self.assertFalse(self.client.get("/api/system").json["transcription_active"])
+                self.assertEqual(self.client.get("/api/history").json, [])
+                self.assertEqual(self.client.delete(f"/api/jobs/{second}").status_code, 404)
+
+                saved_url = f"/api/history/{first}"
+                self.assertEqual(self.client.put(saved_url).status_code, 204)
+                first_saved_at = self.client.get("/api/history").json[0]["history_saved_at"]
+                self.assertEqual(self.client.put(saved_url).status_code, 204)
+                self.assertEqual(self.client.get("/api/history").json[0]["history_saved_at"], first_saved_at)
+                self.assertEqual(self.client.delete(f"/api/batches/{batch['id']}").status_code, 204)
+
+                whisper_app.jobs.clear()
+                whisper_app.load_saved_jobs()
+                self.assertEqual(self.client.get(f"/api/batches/{batch['id']}").status_code, 404)
+                self.assertEqual(self.client.get(f"/api/jobs/{second}").status_code, 404)
+                self.assertEqual(self.client.get(f"/api/jobs/{first}/media").status_code, 404)
+                self.assertEqual(self.client.get(f"/api/jobs/{first}").json["transcript"], "Saved transcript")
+                self.assertEqual(self.client.get(f"/api/jobs/{first}/download/md").status_code, 200)
+                self.assertEqual([item["id"] for item in self.client.get("/api/history").json], [first])
+                self.assertEqual(self.client.delete(f"/api/jobs/{first}").status_code, 204)
+                self.assertEqual(self.client.get("/api/history").json, [])
+                self.assertFalse((root / first).exists())
+
+    def test_cancel_keeps_all_finished_segments_and_distinguishes_no_text(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.multiple(whisper_app, PRODUCT_HOME=str(root), JOBS_DIR=root,
+                                VIEW_FILE=root / "workspace.json", jobs={}), \
+                    patch.object(whisper_app.executor, "submit"), \
+                    patch.object(whisper_app, "get_model"), patch.object(whisper_app, "release_model"):
+                batch = self.client.post("/api/batches", data={
+                    "model": "nava-ct2",
+                    "files": [(BytesIO(b"first"), "first.wav"), (BytesIO(b"second"), "second.wav")],
+                }).json
+                first, second = [item["id"] for item in batch["jobs"]]
+
+                def segments():
+                    yield whisper_app.TranscriptSegment(0, 2, "First segment")
+                    yield whisper_app.TranscriptSegment(2, 4, "Second segment")
+                    self.assertEqual(self.client.post(f"/api/jobs/{first}/cancel").status_code, 200)
+                    yield whisper_app.TranscriptSegment(4, 6, "Arrives after cancel")
+
+                with patch.object(whisper_app, "transcribe_nava", return_value=(segments(), 8)):
+                    whisper_app.run_transcription(first)
+                self.assertEqual(self.client.post(f"/api/jobs/{second}/cancel").status_code, 200)
+                whisper_app.run_transcription(second)
+
+                whisper_app.jobs.clear()
+                whisper_app.load_saved_jobs()
+                jobs = self.client.get(f"/api/batches/{batch['id']}").json["jobs"]
+                self.assertEqual([item["has_partial_text"] for item in jobs], [True, False])
+                result = self.client.get(f"/api/jobs/{first}").json
+                self.assertEqual(result["status"], "cancelled")
+                self.assertEqual(result["transcript"], "First segment Second segment")
+                self.assertEqual(result["processed_seconds"], 4)
+                self.assertEqual([item["id"] for item in self.client.get("/api/history").json], [first])
+                self.assertEqual(self.client.get(f"/api/jobs/{first}/download/pdf").status_code, 200)
+                with self.client.get(f"/api/jobs/{first}/media") as media:
+                    self.assertEqual(media.data, b"first")
+                self.assertEqual(self.client.get(f"/api/jobs/{second}/download/md").status_code, 409)
+
+    def test_confirmed_exit_stops_queue_and_saves_current_partial_result(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.multiple(whisper_app, PRODUCT_HOME=str(root), JOBS_DIR=root,
+                                VIEW_FILE=root / "workspace.json", jobs={}, stopping=False), \
+                    patch.object(whisper_app.executor, "submit"), \
+                    patch.object(whisper_app, "get_model") as get_model, \
+                    patch.object(whisper_app, "release_model"), \
+                    patch.object(whisper_app.threading, "Timer") as timer:
+                batch = self.client.post("/api/batches", data={
+                    "model": "nava-ct2",
+                    "files": [(BytesIO(b"first"), "first.wav"), (BytesIO(b"second"), "second.wav")],
+                }).json
+                first, second = [item["id"] for item in batch["jobs"]]
+
+                def segments():
+                    yield whisper_app.TranscriptSegment(0, 3, "Save before exiting")
+                    response = self.client.post("/api/exit")
+                    self.assertEqual(response.status_code, 409)
+                    self.assertTrue(response.json["confirm_exit"])
+                    timer.assert_not_called()
+                    self.assertEqual(self.client.post("/api/exit", json={"confirmed": True}).status_code, 200)
+                    timer.return_value.start.assert_called_once()
+                    yield whisper_app.TranscriptSegment(3, 6, "Arrives after exit")
+
+                with patch.object(whisper_app, "transcribe_nava", return_value=(segments(), 8)):
+                    whisper_app.run_jobs([first, second])
+                get_model.assert_called_once()
+                self.assertEqual(self.client.get(f"/api/jobs/{first}").json["transcript"], "Save before exiting")
+                self.assertEqual(self.client.get(f"/api/jobs/{second}").json["status"], "cancelled")
+                self.assertEqual([item["id"] for item in self.client.get("/api/history").json], [first])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,7 @@ from flask import Flask, abort, jsonify, redirect, render_template, request, sen
 from werkzeug.datastructures import FileStorage
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from model_setup import ModelSetup, SetupError
+from model_setup import DOWNLOAD_SOURCES, GITHUB_RELEASE, ModelSetup, SetupError
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -36,7 +36,7 @@ DATA_DIR = USER_ROOT / "data"
 JOBS_DIR = DATA_DIR / "jobs"
 VIEW_FILE = DATA_DIR / "workspace.json"
 LOG_DIR = USER_ROOT / "logs"
-APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION", "1.3.0")
+APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION", "1.5.0")
 FONT_PROFILE = USER_ROOT if PRODUCT_HOME else Path(os.environ.get("LOCALAPPDATA", BASE_DIR)) / "WhisperLocal"
 LAUNCH_TOKEN = os.environ.get("WHISPER_LAUNCH_TOKEN", "")
 local_address = ""
@@ -99,6 +99,8 @@ ALLOWED_EXTENSIONS = {
     ".webm",
     ".wma",
 }
+ACTIVE_JOB_STATUSES = {"queued", "loading_model", "transcribing"}
+JOB_RUNTIME_FIELDS = {"cancel_event", "pending_segments", "transcription_started"}
 LANGUAGES = {"auto": None, "fa": "fa", "en": "en"}
 CPU_THREADS = max(1, int(os.environ.get("WHISPER_CPU_THREADS", "8")))
 
@@ -233,14 +235,18 @@ def job_file(job_id: str) -> Path:
 
 
 def persist_job(job: dict[str, Any]) -> None:
-    serializable = {key: value for key, value in job.items() if key != "cancel_event"}
+    serializable = {key: value for key, value in job.items() if key not in JOB_RUNTIME_FIELDS}
     atomic_json_write(job_file(job["id"]), serializable)
 
 
+def job_has_result(job: dict[str, Any]) -> bool:
+    return job["status"] == "completed" or (job["status"] == "cancelled" and bool(job.get("transcript")))
+
+
 def public_job(job: dict[str, Any]) -> dict[str, Any]:
-    hidden = {"upload_path", "cancel_event"}
+    hidden = JOB_RUNTIME_FIELDS | {"upload_path"}
     result = {key: value for key, value in job.items() if key not in hidden}
-    if PRODUCT_HOME and job["status"] == "completed":
+    if PRODUCT_HOME and job_has_result(job):
         result["media_available"] = job_media(job).is_file()
     return result
 
@@ -294,20 +300,23 @@ def load_saved_jobs() -> None:
         try:
             job = json.loads(path.read_text(encoding="utf-8"))
             previous = job.copy()
-            if job.get("status") in {"queued", "loading_model", "transcribing"}:
+            if job.get("status") in ACTIVE_JOB_STATUSES:
                 job.update(
                     status="failed",
                     stage="متوقف‌شده",
                     error="اجرای قبلی پیش از پایان بسته شده است. فایل را دوباره ارسال کنید.",
                     finished_at=utc_now(),
                 )
-                for upload in path.parent.glob("input.*"):
-                    remove_upload(upload)
+                remove_upload(job_media(job))
+            elif job["status"] == "cancelled" and not job_has_result(job):
+                remove_upload(job_media(job))
             model_key = job.get("requested_model", LEGACY_MODEL_KEY)
             if model_key not in MODEL_SPECS and model_key != LEGACY_MODEL_KEY:
                 model_key = DEFAULT_MODEL_KEY
             job["requested_model"] = model_key
             job["model_label"] = job_model_label(job)
+            if PRODUCT_HOME and job["status"] == "completed":
+                job.setdefault("history_saved_at", job.get("finished_at") or job.get("created_at") or utc_now())
             if job != previous:
                 persist_job(job)
             job["cancel_event"] = threading.Event()
@@ -316,13 +325,40 @@ def load_saved_jobs() -> None:
             logger.exception("Could not restore job from %s", path)
 
 
-def update_job(job_id: str, **changes: Any) -> dict[str, Any]:
+def update_job(job_id: str, *, processing: bool = False, **changes: Any) -> dict[str, Any]:
     with jobs_lock:
         job = jobs[job_id]
-        job.update(changes)
-        job["updated_at"] = utc_now()
-        persist_job(job)
+        if processing and job["cancel_event"].is_set():
+            raise JobCancelled()
+        updated = dict(job, **changes, updated_at=utc_now())
+        persist_job(updated)
+        job.update(updated)
         return public_job(job)
+
+
+def finish_cancelled_job(job_id: str) -> None:
+    with jobs_lock:
+        job = jobs[job_id]
+        if job["status"] not in ACTIVE_JOB_STATUSES:
+            return
+        segments = list(job.get("pending_segments", ()))
+        transcript = " ".join(segment["text"] for segment in segments)
+        finished = utc_now()
+        start = job.get("transcription_started")
+        update_job(
+            job_id,
+            status="cancelled",
+            stage="متن ناتمام در تاریخچه ذخیره شد" if transcript and PRODUCT_HOME else "لغو شد",
+            error=None,
+            eta_seconds=None,
+            transcript=transcript,
+            segments=segments,
+            preview=transcript[-500:],
+            processed_seconds=max(job["processed_seconds"], segments[-1]["end"]) if segments else job["processed_seconds"],
+            transcription_seconds=round(time.monotonic() - start, 2) if start is not None else None,
+            history_saved_at=finished if transcript and PRODUCT_HOME else None,
+            finished_at=finished,
+        )
 
 
 def safe_extension(filename: str) -> str:
@@ -465,12 +501,15 @@ def run_transcription(job_id: str) -> None:
         upload_path = Path(job["upload_path"])
         model_key = job.get("requested_model", DEFAULT_MODEL_KEY)
         model_spec = MODEL_SPECS.get(model_key, MODEL_SPECS[DEFAULT_MODEL_KEY])
+        collected: list[dict[str, Any]] = []
+        job["pending_segments"] = collected
 
     try:
         if cancel_event.is_set():
             raise JobCancelled()
         update_job(
             job_id,
+            processing=True,
             status="loading_model",
             stage=f"بارگذاری {model_spec['label']}",
             progress=7,
@@ -480,14 +519,16 @@ def run_transcription(job_id: str) -> None:
         if cancel_event.is_set():
             raise JobCancelled()
 
+        started = time.monotonic()
         update_job(
             job_id,
+            processing=True,
             status="transcribing",
             stage="تحلیل صدا و تشخیص گفتار",
             progress=10,
             eta_seconds=None,
+            transcription_started=started,
         )
-        started = time.monotonic()
         language = model_spec["forced_language"] or LANGUAGES.get(
             job.get("requested_language", "auto")
         )
@@ -511,30 +552,30 @@ def run_transcription(job_id: str) -> None:
         duration = max(float(audio_duration or 0), 0.001)
         update_job(
             job_id,
+            processing=True,
             duration_seconds=round(duration, 2),
             detected_language=detected_language,
             language_probability=language_probability,
         )
 
-        collected: list[dict[str, Any]] = []
         last_persist = 0.0
         for segment in segments_iterator:
-            if cancel_event.is_set():
-                raise JobCancelled()
-            text = segment.text.strip()
-            if text:
-                collected.append(
-                    {
+            with jobs_lock:
+                if cancel_event.is_set():
+                    raise JobCancelled()
+                text = segment.text.strip()
+                if text:
+                    collected.append({
                         "start": round(float(segment.start), 3),
                         "end": round(float(segment.end), 3),
                         "text": text,
-                    }
-                )
+                    })
             ratio = min(max(float(segment.end) / duration, 0.0), 0.995)
             now = time.monotonic()
             if now - last_persist >= 0.7:
                 update_job(
                     job_id,
+                    processing=True,
                     progress=round(10 + ratio * 88, 1),
                     processed_seconds=round(min(float(segment.end), duration), 2),
                     eta_seconds=calculate_eta(started, ratio),
@@ -548,6 +589,7 @@ def run_transcription(job_id: str) -> None:
         elapsed = round(time.monotonic() - started, 2)
         update_job(
             job_id,
+            processing=True,
             status="completed",
             stage="تکمیل شد",
             progress=100,
@@ -561,32 +603,35 @@ def run_transcription(job_id: str) -> None:
         )
         logger.info("Job %s completed in %.2f seconds", job_id, elapsed)
     except JobCancelled:
-        update_job(
-            job_id,
-            status="cancelled",
-            stage="لغو شد",
-            error=None,
-            eta_seconds=None,
-            finished_at=utc_now(),
-        )
+        finish_cancelled_job(job_id)
     except Exception as exc:
-        logger.exception("Job %s failed", job_id)
-        update_job(
-            job_id,
-            status="failed",
-            stage="خطا",
-            error=str(exc),
-            eta_seconds=None,
-            finished_at=utc_now(),
-        )
+        with jobs_lock:
+            if cancel_event.is_set():
+                finish_cancelled_job(job_id)
+            else:
+                logger.exception("Job %s failed", job_id)
+                update_job(
+                    job_id,
+                    status="failed",
+                    stage="خطا",
+                    error=str(exc),
+                    eta_seconds=None,
+                    finished_at=utc_now(),
+                )
     finally:
-        if not PRODUCT_HOME or job["status"] != "completed":
+        with jobs_lock:
+            job.pop("pending_segments", None)
+            job.pop("transcription_started", None)
+        if not PRODUCT_HOME or not job_has_result(job):
             remove_upload(upload_path)
         release_model()
 
 
 def run_jobs(job_ids: list[str]) -> None:
     for job_id in job_ids:
+        with jobs_lock:
+            if stopping:
+                return
         try:
             run_transcription(job_id)
         except Exception:
@@ -612,6 +657,8 @@ def markdown_for(job: dict[str, Any]) -> str:
         "## متن",
         "",
     ]
+    if job["status"] == "cancelled":
+        lines[2:2] = ["**متن ناتمام — تبدیل لغو شد.**", ""]
     for segment in job.get("segments", []):
         lines.append(
             f"**[{timestamp(float(segment['start']))} - "
@@ -675,6 +722,8 @@ def pdf_for(job: dict[str, Any]) -> bytes:
         f"زبان تشخیص‌داده‌شده: {job.get('detected_language') or 'نامشخص'}\n"
         f"مدت فایل: {timestamp(float(job.get('duration_seconds') or 0))}"
     )
+    if job["status"] == "cancelled":
+        metadata = "متن ناتمام — تبدیل لغو شد.\n" + metadata
     pdf.set_font("Transcript", size=10)
     pdf.set_text_color(82, 91, 108)
     pdf.multi_cell(0, 7, metadata, align="R")
@@ -735,6 +784,7 @@ def index():
         product=bool(PRODUCT_HOME),
         version=APP_VERSION,
         catalog=model_setup.catalog() if PRODUCT_HOME else {},
+        github_model_release=GITHUB_RELEASE,
         models_dir=MODELS_DIR,
         has_iransans=interface_font() is not None,
     )
@@ -746,12 +796,13 @@ def health():
         request.headers.get("X-Whisper-Launch", "").encode("utf-8"), LAUNCH_TOKEN.encode("utf-8")
     ):
         abort(403)
-    return jsonify(ok=True, service="local-whisper", model=model_state["state"])
+    return jsonify(ok=not stopping, service="local-whisper", model=model_state["state"]), 503 if stopping else 200
 
 
 @app.get("/api/system")
 def system_info():
     with jobs_lock:
+        transcription_active = any(job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values())
         last_batch = next((job["batch_id"] for job in sorted(
             jobs.values(), key=lambda item: item.get("created_at", ""), reverse=True
         ) if job.get("batch_id")), None)
@@ -763,6 +814,7 @@ def system_info():
         compute_type="int8",
         cpu_threads=CPU_THREADS,
         model_state=dict(model_state),
+        transcription_active=transcription_active,
         last_batch=last_batch,
         version=APP_VERSION,
     )
@@ -799,16 +851,21 @@ def model_setup_status():
     try:
         source = request.args.get("source")
         upload = None
+        github_token = None
         if source == "upload":
             if not request.content_length or request.content_length > 1_650_000_000:
                 raise SetupError("حجم فایل ZIP مدل معتبر نیست.")
             upload = request.files.get("archive")
             if not upload or not upload.filename.lower().endswith(".zip"):
                 raise SetupError("فایل ZIP مدل را انتخاب کنید.")
+        elif source == "github":
+            payload = request.get_json(silent=True)
+            if isinstance(payload, dict):
+                github_token = payload.get("token")
         with jobs_lock:
-            if stopping or any(job["status"] in {"queued", "loading_model", "transcribing"} for job in jobs.values()):
+            if stopping or any(job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()):
                 raise SetupError("برای نصب مدل ابتدا منتظر پایان صف پردازش بمانید.")
-            model_setup.start(request.args.get("key"), source, upload)
+            model_setup.start(request.args.get("key"), source, upload, github_token=github_token)
     except SetupError as exc:
         return jsonify(error=str(exc)), 400
     return jsonify(model_setup.status()), 202
@@ -821,7 +878,7 @@ def control_model_setup():
     action = request.args.get("action")
     with jobs_lock:
         if action == "resume" and (stopping or any(
-            job["status"] in {"queued", "loading_model", "transcribing"} for job in jobs.values()
+            job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()
         )):
             return jsonify(error="پس از پایان پردازش فایل‌ها دانلود را ادامه دهید."), 409
         try:
@@ -856,11 +913,28 @@ def exit_product():
     global stopping
     if not PRODUCT_HOME:
         abort(404)
+    payload = request.get_json(silent=True)
+    confirmed = isinstance(payload, dict) and payload.get("confirmed") is True
     with jobs_lock:
-        if any(job["status"] in {"queued", "loading_model", "transcribing"} for job in jobs.values()):
-            return jsonify(error="ابتدا منتظر پایان صف بمانید یا پردازش را لغو کنید."), 409
-        if model_setup.status()["state"] == "working":
-            return jsonify(error="آماده‌سازی مدل هنوز در جریان است."), 409
+        if stopping:
+            return jsonify(ok=True)
+        active = [job for job in jobs.values() if job["status"] in ACTIVE_JOB_STATUSES]
+        setup = model_setup.status()
+        setting_up = setup["state"] == "working"
+        if not confirmed and (active or setting_up):
+            message = (
+                "تبدیل در جریان است و متن آماده‌شده در تاریخچه ذخیره می‌شود. از برنامه خارج می‌شوید؟"
+                if active else "آماده‌سازی مدل هنوز در جریان است. از برنامه خارج می‌شوید؟"
+            )
+            return jsonify(confirm_exit=True, error=message), 409
+        for job in active:
+            job["cancel_event"].set()
+            finish_cancelled_job(job["id"])
+        if setting_up and setup["source"] in DOWNLOAD_SOURCES:
+            try:
+                model_setup.control("pause", setup["key"])
+            except SetupError:
+                pass  # The download may have finished while processing the request.
         remember_view()
         stopping = True
     threading.Timer(1, os._exit, args=(0,)).start()
@@ -873,10 +947,31 @@ def saved_results():
         abort(404)
     with jobs_lock:
         results = [
-            {field: job.get(field) for field in ("id", "original_name", "created_at", "model_label")}
-            for job in jobs.values() if job["status"] == "completed"
+            {field: job.get(field) for field in ("id", "original_name", "created_at", "history_saved_at", "model_label", "status")}
+            for job in jobs.values() if job.get("history_saved_at")
         ]
-    return jsonify(sorted(results, key=lambda job: job["created_at"] or "", reverse=True))
+    return jsonify(sorted(results, key=lambda job: job["history_saved_at"], reverse=True))
+
+
+@app.put("/api/history/<job_id>")
+def save_result(job_id):
+    if not PRODUCT_HOME:
+        abort(404)
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            abort(404)
+        if not job_has_result(job) or not job.get("transcript"):
+            return jsonify(error="متنی برای ذخیره وجود ندارد."), 409
+        if not job.get("history_saved_at"):
+            saved = dict(job, history_saved_at=utc_now())
+            try:
+                persist_job(saved)
+            except OSError:
+                logger.exception("Could not save transcript to history for job %s", job_id)
+                return jsonify(error="ذخیرهٔ متن انجام نشد. دوباره تلاش کنید."), 500
+            jobs[job_id] = saved
+    return "", 204
 
 
 @app.delete("/api/jobs/<job_id>")
@@ -885,15 +980,14 @@ def delete_result(job_id):
         abort(404)
     with jobs_lock:
         job = jobs.get(job_id)
-        if not job:
+        if not job or not job.get("history_saved_at"):
             abort(404)
-        if job["status"] != "completed":
-            return jsonify(error="فقط نتیجه‌های تکمیل‌شده قابل حذف هستند."), 409
         view = read_view()
         if not remove_result(job_id):
             return jsonify(error="حذف متن انجام نشد. دوباره تلاش کنید."), 500
-        if view.get("job") == job_id or (view.get("batch") and view.get("batch") == job.get("batch_id")):
-            remember_view()
+        if view.get("job") == job_id:
+            batch = view.get("batch")
+            remember_view(**({"batch": batch} if batch and any(item.get("batch_id") == batch for item in jobs.values()) else {}))
     return "", 204
 
 
@@ -905,6 +999,22 @@ def remove_result(job_id: str) -> bool:
         if job_file(job_id).exists():
             return False
     del jobs[job_id]
+    return True
+
+
+def remove_from_batch(job: dict[str, Any]) -> bool:
+    if not job.get("history_saved_at"):
+        return remove_result(job["id"])
+    archived = job.copy()
+    for field in ("batch_id", "batch_index", "upload_path"):
+        archived.pop(field, None)
+    try:
+        job_media(job).unlink(missing_ok=True)
+        persist_job(archived)
+    except OSError:
+        logger.exception("Could not archive transcript for job %s", job["id"])
+        return False
+    jobs[job["id"]] = archived
     return True
 
 
@@ -940,6 +1050,7 @@ def queued_job(
         "transcription_seconds": None,
         "preview": "",
         "transcript": "",
+        "history_saved_at": None,
         "segments": [],
         "error": None,
         "created_at": utc_now(),
@@ -1007,7 +1118,11 @@ def batch_response(batch_id: str, members: list[dict[str, Any]]) -> dict[str, An
         "id", "original_name", "status", "stage", "progress", "duration_seconds",
         "processed_seconds", "eta_seconds", "preview", "error",
     )
-    return {"id": batch_id, "jobs": [{field: job[field] for field in fields} for job in members]}
+    return {"id": batch_id, "jobs": [
+        {**{field: job[field] for field in fields},
+         "has_partial_text": job["status"] == "cancelled" and job_has_result(job)}
+        for job in members
+    ]}
 
 
 @app.post("/api/jobs")
@@ -1053,10 +1168,10 @@ def delete_batch(batch_id: str):
         members = [job for job in jobs.values() if job.get("batch_id") == batch_id]
         if not members:
             abort(404)
-        if any(job["status"] in {"queued", "loading_model", "transcribing"} for job in members):
+        if any(job["status"] in ACTIVE_JOB_STATUSES for job in members):
             return jsonify(error="ابتدا منتظر پایان صف بمانید یا پردازش را لغو کنید."), 409
         view = read_view()
-        failed = [job["id"] for job in members if not remove_result(job["id"])]
+        failed = [job["id"] for job in members if not remove_from_batch(job)]
         if view.get("batch") == batch_id or any(job["id"] == view.get("job") for job in members):
             remember_view()
         if failed:
@@ -1070,7 +1185,7 @@ def play_input(job_id: str):
         abort(404)
     with jobs_lock:
         job = jobs.get(job_id)
-        if not job or job["status"] != "completed":
+        if not job or not job_has_result(job):
             abort(404)
         media = job_media(job)
         if not media.is_file():
@@ -1094,7 +1209,7 @@ def cancel_job(job_id: str):
         job = jobs.get(job_id)
         if job is None:
             abort(404)
-        if job["status"] not in {"queued", "loading_model", "transcribing"}:
+        if job["status"] not in ACTIVE_JOB_STATUSES:
             return jsonify(public_job(job))
         job["cancel_event"].set()
         job["stage"] = "در حال لغو..."
@@ -1108,7 +1223,7 @@ def download_job(job_id: str, format_name: str):
         job = jobs.get(job_id)
         if job is None:
             abort(404)
-        if job["status"] != "completed":
+        if not job_has_result(job):
             return jsonify(error="پردازش این فایل هنوز کامل نشده است."), 409
         snapshot = public_job(job)
 

@@ -18,13 +18,13 @@ MinVersion=10.0
 #ifndef Pilot
 AppMutex=Local\WhisperLocalProductRunning
 #endif
-UninstallDisplayIcon={app}\AvaNevis.exe
+UninstallDisplayIcon={app}\AvaNevis-Wave.ico
 OutputDir={#Destination}
 OutputBaseFilename=AvaNevis-{#ProductVersion}-Windows-x64-Setup
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
-SetupIconFile={#Stage}\AvaNevis.ico
+SetupIconFile={#Stage}\AvaNevis-Wave.ico
 
 [Languages]
 Name: "farsi"; MessagesFile: "{#FarsiMessages}"
@@ -38,8 +38,8 @@ ButtonWizardBrowse=تغییر...
 ButtonBrowse=تغییر...
 DiskSpaceGBLabel=برای مدل‌ها حداکثر حدود ۲٫۵ گیگابایت فضا مورد نیاز است.%nبرای برنامه و هر دو مدل، ۳ گیگابایت فضای آزاد در نظر بگیرید.
 DiskSpaceMBLabel=برای مدل‌ها حداکثر حدود ۲٫۵ گیگابایت فضا مورد نیاز است.%nبرای برنامه و هر دو مدل، ۳ گیگابایت فضای آزاد در نظر بگیرید.
-SetupAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج از برنامه» بزنید و سپس نصب را ادامه دهید.
-UninstallAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج از برنامه» بزنید و سپس حذف را ادامه دهید.
+SetupAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج» بزنید و سپس نصب را ادامه دهید.
+UninstallAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج» بزنید و سپس حذف را ادامه دهید.
 
 [Tasks]
 Name: "desktop"; Description: "ساخت آیکون روی دسکتاپ"
@@ -49,8 +49,8 @@ Source: "{#Stage}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs i
 
 #ifndef Pilot
 [Icons]
-Name: "{userprograms}\AvaNevis"; Filename: "{app}\AvaNevis.exe"
-Name: "{userdesktop}\AvaNevis"; Filename: "{app}\AvaNevis.exe"; Tasks: desktop
+Name: "{userprograms}\AvaNevis"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"
+Name: "{userdesktop}\AvaNevis {#ProductVersion}"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"; Tasks: desktop
 #endif
 
 #ifndef Pilot
@@ -88,6 +88,12 @@ var
   OldLauncher: String;
 begin
   if CurStep <> ssPostInstall then Exit;
+#ifndef Pilot
+  if WizardIsTaskSelected('desktop') then begin
+    RemoveOldShortcut(ExpandConstant('{userdesktop}\AvaNevis.lnk'), ExpandConstant('{app}\AvaNevis.exe'));
+    RemoveOldShortcut(ExpandConstant('{userdesktop}\AvaNevis 1.3.lnk'), ExpandConstant('{app}\AvaNevis.exe'));
+  end;
+#endif
   OldLauncher := ExpandConstant('{app}\WhisperLocal.exe');
   if not FileExists(OldLauncher) then Exit;
   RemoveOldShortcut(ExpandConstant('{userprograms}\ویسپر محلی.lnk'), OldLauncher);

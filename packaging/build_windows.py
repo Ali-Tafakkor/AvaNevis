@@ -11,16 +11,19 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from urllib.request import urlopen
 
 from packaging.requirements import Requirement
-from PIL import Image, ImageDraw
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "packaging"
 sys.path.insert(0, str(ROOT))
 from model_setup import CATALOG, verify_file
 
-VERSION = "1.3.0"
+VERSION = "1.5.0"
+WEBVIEW2_SDK = "1.0.3912.50"
+WEBVIEW2_SHA256 = "8dd696301d8e5ad8389f26b636329bbf35754b793974e82168b1f6dda234eb07"
 MODELS = {"nava-ct2": "nava-ct2", "givia-persian-turbo": "faster-whisper-large-v3-turbo-persian"}
 
 
@@ -52,13 +55,31 @@ def copy_dependencies(libraries: Path) -> None:
 
 
 def make_icon(path: Path) -> None:
-    icon = Image.new("RGBA", (256, 256))
-    draw = ImageDraw.Draw(icon)
-    draw.rounded_rectangle((8, 8, 248, 248), 60, fill="#1b3554", outline="#5b86b6", width=6)
-    for index, height in enumerate((45, 82, 130, 82, 45)):
-        x = 56 + index * 31
-        draw.rounded_rectangle((x, 128 - height // 2, x + 19, 128 + height // 2), 9, fill="#c0e6fd")
-    icon.save(path)
+    with Image.open(ROOT / "static" / "avanevis-icon.png") as icon:
+        icon.save(path, sizes=[(size, size) for size in (16, 24, 32, 40, 48, 64, 96, 128, 256)])
+
+
+def stage_webview2(stage: Path) -> list[Path]:
+    name = f"microsoft.web.webview2.{WEBVIEW2_SDK}.nupkg"
+    package = ROOT / "tmp" / name
+    if not verify_file(package, package.stat().st_size if package.is_file() else 0, WEBVIEW2_SHA256):
+        url = f"https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/{WEBVIEW2_SDK}/{name}"
+        with tempfile.TemporaryDirectory(prefix="webview2-", dir=package.parent) as download:
+            received = Path(download) / name
+            with urlopen(url, timeout=30) as source, received.open("wb") as destination:
+                shutil.copyfileobj(source, destination)
+            if not verify_file(received, received.stat().st_size, WEBVIEW2_SHA256):
+                raise SystemExit("The Microsoft WebView2 SDK package did not match the expected hash.")
+            received.replace(package)
+    assemblies = [stage / f"Microsoft.Web.WebView2.{name}.dll" for name in ("Core", "WinForms")]
+    entries = {assembly: f"lib/net462/{assembly.name}" for assembly in assemblies}
+    entries[stage / "WebView2Loader.dll"] = "build/native/x64/WebView2Loader.dll"
+    entries[stage / "WebView2-SDK-LICENSE.txt"] = "LICENSE.txt"
+    with zipfile.ZipFile(package) as archive:
+        for target, source in entries.items():
+            with archive.open(source) as asset, target.open("wb") as output:
+                shutil.copyfileobj(asset, output)
+    return assemblies
 
 
 def stage_program(stage: Path, crt_dir: Path | None, version: str) -> None:
@@ -78,7 +99,9 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str) -> None:
                 shutil.copy2(item, runtime)
         if not (runtime / "msvcp140.dll").is_file():
             raise SystemExit("The supplied C++ redistributable folder does not contain msvcp140.dll.")
-    make_icon(stage / "AvaNevis.ico")
+    icon = stage / "AvaNevis-Wave.ico"
+    make_icon(icon)
+    webview2_assemblies = stage_webview2(stage)
     assembly = stage.parent / "AssemblyVersion.cs"
     assembly.write_text(
         '[assembly: System.Reflection.AssemblyTitle("AvaNevis")]\n'
@@ -89,9 +112,10 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str) -> None:
     from os import environ
     compiler = Path(environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
-                    "/codepage:65001", "/reference:System.Windows.Forms.dll",
-                    f"/win32icon:{stage / 'AvaNevis.ico'}", f"/out:{stage / 'AvaNevis.exe'}",
-                    str(SOURCES / "Launcher.cs"), str(assembly)], check=True)
+                    "/codepage:65001", "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll",
+                    *(f"/reference:{path}" for path in webview2_assemblies),
+                    f"/win32icon:{icon}", f"/out:{stage / 'AvaNevis.exe'}",
+                    str(SOURCES / "Launcher.cs"), str(SOURCES / "DesktopWindow.cs"), str(assembly)], check=True)
     subprocess.run([str(runtime / "python.exe"), "-B", "-c",
                     "import av, faster_whisper, flask, fpdf, httpx, onnxruntime, uharfbuzz, waitress"],
                    cwd=stage, check=True)
@@ -136,7 +160,8 @@ def main():
         stage.mkdir()
         stage_program(stage, args.crt_dir, args.version)
         defines = ["/DPilot=1"] if args.pilot else []
-        subprocess.run([str(args.iscc.resolve()), "/Qp", *defines, f"/DProductVersion={args.version}", f"/DStage={stage}",
+        subprocess.run([str(args.iscc.resolve()), "/Qp", *defines, f"/DProductVersion={args.version}",
+                        f"/DStage={stage}",
                         f"/DDestination={destination}", f"/DFarsiMessages={args.farsi_messages.resolve()}",
                         str(SOURCES / "windows.iss")], check=True)
     if args.models:

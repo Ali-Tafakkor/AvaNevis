@@ -23,6 +23,8 @@ internal static class Launcher
         {
             Directory.CreateDirectory(root);
             string key = "Local\\WhisperLocalLauncher-" + WindowsIdentity.GetCurrent().User.Value;
+            string address;
+            EventWaitHandle focus = null;
             using (var mutex = new Mutex(false, key))
             {
                 try
@@ -34,11 +36,26 @@ internal static class Launcher
 
                 try
                 {
-                    string url = StartOrReuse(root);
                     if (!noBrowser)
-                        Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                    {
+                        string profile = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar).ToUpperInvariant();
+                        bool firstWindow;
+                        focus = new EventWaitHandle(false, EventResetMode.AutoReset,
+                            key + "-window-" + Hash(profile), out firstWindow);
+                        if (!firstWindow)
+                        {
+                            using (focus) focus.Set();
+                            return 0;
+                        }
+                    }
+                    try { address = StartOrReuse(root); }
+                    catch { if (focus != null) focus.Dispose(); throw; }
                 }
                 finally { mutex.ReleaseMutex(); }
+            }
+            if (!noBrowser)
+            {
+                using (focus) RunDesktopWindow(address, root, focus);
             }
             return 0;
         }
@@ -52,6 +69,19 @@ internal static class Launcher
                     MessageBoxDefaultButton.Button1, MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign);
             return 1;
         }
+    }
+
+    private static void RunDesktopWindow(string address, string root, EventWaitHandle focus)
+    {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.Run(new DesktopWindow(new Uri(address), root, focus));
+    }
+
+    private static string Hash(string value)
+    {
+        using (var sha = SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(value))).Replace("-", "");
     }
 
     private static string StartOrReuse(string root)

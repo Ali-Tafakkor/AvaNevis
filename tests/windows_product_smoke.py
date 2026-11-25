@@ -111,6 +111,8 @@ def verify(args):
     for job_id in job_ids:
         assert client.get(f"/api/jobs/{job_id}/download/pdf").content.startswith(b"%PDF-")
         assert client.get(f"/api/jobs/{job_id}/download/md").status_code == 200
+        if "history_saved_at" in client.get(f"/api/jobs/{job_id}").json():
+            assert client.put(f"/api/history/{job_id}").status_code == 204
     installed_model = program / "models" / "nava-ct2" / "model.bin"
     profile_model = profile / "models" / "nava-ct2" / "model.bin"
     old_model = installed_model if installed_model.is_file() else profile_model

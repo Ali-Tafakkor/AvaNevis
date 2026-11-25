@@ -8,6 +8,7 @@ const pause = document.querySelector("#setup-pause");
 const resume = document.querySelector("#setup-resume");
 const cancel = document.querySelector("#setup-cancel");
 const feedback = document.querySelector("#setup-control-feedback");
+const githubToken = document.querySelector("#github-token");
 const numbers = new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 1 });
 let busy = false;
 let submitting = false;
@@ -17,7 +18,7 @@ let pollTimer;
 function setBusy(value) {
   busy = value;
   for (const group of actions) {
-    for (const button of group.querySelectorAll("button")) button.disabled = value;
+    for (const button of group.querySelectorAll("button")) button.disabled = value || group.dataset.ready === "true";
   }
 }
 
@@ -33,10 +34,13 @@ function showStatus(text, value, received = 0, total = 0) {
 
 function render(state) {
   current = state;
-  const online = state.source === "online";
+  const online = state.source === "online" || state.source === "github";
   const working = state.state === "working";
-  const resumable = ["paused", "error"].includes(state.state);
-  if (state.state !== "idle") showStatus(state.message, state.progress, state.received, state.total);
+  const resumable = state.state === "paused" || (state.state === "error" && state.retryable !== false);
+  const finished = ["idle", "ready"].includes(state.state);
+  const focusedTransfer = statusPanel.contains(document.activeElement);
+  if (finished) statusPanel.hidden = true;
+  else showStatus(state.message, state.progress, state.received, state.total);
   setBusy(working);
   pause.hidden = !online || !working || Boolean(state.action);
   resume.hidden = !online || !resumable;
@@ -44,10 +48,13 @@ function render(state) {
   if (working) pollTimer = setTimeout(poll, 550);
   if (state.state === "ready") {
     const group = document.querySelector(`[data-model="${state.key}"]`);
-    if (group) {
-      group.hidden = true;
+    if (group && group.dataset.ready !== "true") {
+      const focused = group.contains(document.activeElement) || focusedTransfer;
+      group.dataset.ready = "true";
+      setBusy(false);
       const installed = document.querySelector(`[data-installed="${state.key}"]`);
       if (installed) installed.hidden = false;
+      if (focused) group.closest("details")?.querySelector("summary")?.focus();
       window.dispatchEvent(new Event("models-changed"));
     }
   }
@@ -96,6 +103,7 @@ function start(key, source, archive) {
   feedback.hidden = true;
   for (const button of [pause, resume, cancel]) button.hidden = true;
   showStatus("در حال آماده‌سازی…", 0);
+  statusPanel.scrollIntoView({ block: "nearest" });
   const request = new XMLHttpRequest();
   request.open("POST", `/api/setup?key=${encodeURIComponent(key)}&source=${source}`);
   request.responseType = "json";
@@ -121,6 +129,10 @@ function start(key, source, archive) {
       if (event.lengthComputable) showStatus("در حال خواندن فایل انتخاب‌شده…", event.loaded * 100 / event.total, event.loaded, event.total);
     };
     request.send(data);
+  } else if (source === "github") {
+    request.setRequestHeader("Content-Type", "application/json");
+    request.send(JSON.stringify({ token: githubToken.value.trim() }));
+    githubToken.value = "";
   } else {
     request.send();
   }
@@ -134,7 +146,7 @@ cancel.addEventListener("click", async () => {
 
 for (const group of actions) {
   const file = group.querySelector("input");
-  file.addEventListener("change", () => {
+  file?.addEventListener("change", () => {
     if (file.files.length) start(group.dataset.model, "upload", file.files[0]);
     file.value = "";
   });

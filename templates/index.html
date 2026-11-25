@@ -3,8 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#1b3554" />
+    <meta name="theme-color" content="#081A23" />
     <title>AvaNevis | آوانویس</title>
+    <link rel="icon" type="image/png" href="{{ url_for('static', filename='avanevis-icon.png') }}" />
     <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}" />
     {% if has_iransans %}
     <style>
@@ -13,14 +14,11 @@
     {% endif %}
   </head>
   <body>
-    <div class="background-grain" aria-hidden="true"></div>
-    <canvas class="background-wave" aria-hidden="true"></canvas>
+    <canvas class="background-wave" data-pattern="{{ url_for('static', filename='eslimi.jpg') }}" aria-hidden="true"></canvas>
     <main class="shell">
-      <header class="topbar">
+      <header class="topbar glass">
         <div class="brand">
-          <div class="brand-mark" aria-hidden="true">
-            <span></span><span></span><span></span><span></span><span></span>
-          </div>
+          <img class="brand-mark" src="{{ url_for('static', filename='avanevis-icon.png') }}" alt="" width="50" height="50" />
           <div>
             <div class="brand-title">
               <h1>آوانویس</h1>
@@ -30,14 +28,26 @@
           </div>
         </div>
         <div class="status-pills">
-          {% if product %}<button id="exit-product" class="exit-button glass" type="button" aria-label="خروج از برنامه"><span>خروج<span class="exit-suffix"> از برنامه</span></span></button>{% endif %}
-          <span class="pill subtle" id="model-pill">در حال بررسی مدل...</span>
-          {% if product %}<button class="secondary-button glass" data-open-models type="button" aria-controls="models" aria-haspopup="dialog">مدل‌ها</button>{% endif %}
+          {% if product %}<button id="exit-product" class="exit-button glass" type="button">خروج</button>{% endif %}
+          {% if product %}
+          <button class="secondary-button glass settings-button" data-open-models type="button" aria-controls="models" aria-haspopup="dialog">
+            <span>تنظیمات</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16M9 5v4m6 1v4m-6 1v4"/></svg>
+          </button>
+          {% endif %}
           <button id="open-help" class="icon-button glass" type="button" aria-label="راهنما" aria-haspopup="dialog" title="راهنما">
             <span aria-hidden="true">؟</span>
           </button>
         </div>
-        {% if product %}<p id="product-feedback" class="header-feedback glass" role="status" hidden></p>{% endif %}
+        {% if product %}
+        <div id="product-feedback" class="header-feedback glass" hidden>
+          <p id="product-message" role="status"></p>
+          <div id="exit-confirmation" class="exit-confirmation" role="group" aria-labelledby="product-message" hidden>
+            <button id="exit-no" type="button" class="secondary-button">خیر</button>
+            <button id="exit-yes" type="button" class="primary-button">بله</button>
+          </div>
+        </div>
+        {% endif %}
       </header>
 
       <div class="desk-content">
@@ -156,11 +166,14 @@
       <section class="result-card" id="result-card" hidden>
         <div class="result-header">
           <div>
-            <span class="success-label">تکمیل شد</span>
+            <span class="success-label" id="result-status">تکمیل شد</span>
             <h3 id="result-title" dir="auto"></h3>
             <p id="result-meta"></p>
           </div>
-          <button class="secondary-button" id="copy-button" type="button">کپی متن</button>
+          <div class="result-actions">
+            {% if product %}<button class="secondary-button" id="save-text" type="button">ذخیرهٔ متن</button>{% endif %}
+            <button class="secondary-button" id="copy-button" type="button">کپی متن</button>
+          </div>
         </div>
         <p class="queue-message" id="copy-feedback" role="status" hidden></p>
         {% if product %}
@@ -192,7 +205,7 @@
       {% if product %}
       <details id="history-card" class="workspace-card setup-card history-card">
         <summary>تاریخچهٔ متن‌ها</summary>
-        <p id="history-status" role="status"></p>
+        <p id="history-status" class="queue-message" role="status"></p>
         <ul class="queue-list" id="history-list"></ul>
       </details>
       {% endif %}
@@ -214,10 +227,11 @@
           <button class="icon-button glass" type="submit" aria-label="بستن راهنما" autofocus>×</button>
         </div>
         <ol class="help-steps">
-          {% if product %}<li>از سایدبار، نوا یا جیوا را آماده کنید. برای نصب آفلاین می‌توانید بستهٔ ZIP مدل را انتخاب کنید.</li>{% endif %}
+          {% if product %}<li>از تنظیمات، نوا یا جیوا را آماده کنید. برای نصب آفلاین می‌توانید بستهٔ ZIP مدل را انتخاب کنید.</li>{% endif %}
           <li>یک یا چند فایل صوتی یا ویدیویی انتخاب کنید. اگر چند فایل دارید، با فلش‌ها ترتیب پردازش را مشخص کنید.</li>
           <li>«شروع تبدیل به متن» را بزنید. متن هر فایل جداگانه قابل مشاهده، کپی و دریافت در قالب PDF یا Markdown است.</li>
-          {% if product %}<li>با بستن زبانه، پردازش ادامه پیدا می‌کند. برای بازگشت به نتیجه از آیکون AvaNevis استفاده کنید.</li>{% endif %}
+          {% if product %}<li>برای نگه داشتن متن پس از حذف صف، «ذخیرهٔ متن» را بزنید. بعداً آن را در «تاریخچهٔ متن‌ها» پیدا می‌کنید.</li>{% endif %}
+          {% if product %}<li>با لغو تبدیل، متن آماده‌شده در «تاریخچهٔ متن‌ها» ذخیره می‌شود.</li><li>با بستن پنجره از نوار عنوان، پردازش ادامه پیدا می‌کند. برای بازگشت از آیکون AvaNevis استفاده کنید.</li>{% endif %}
         </ol>
         <button class="secondary-button glass" type="submit">بستن</button>
       </form>
@@ -233,6 +247,7 @@
       </form>
     </dialog>
     <script src="{{ url_for('static', filename='interface.js') }}" defer></script>
+    <script src="{{ url_for('static', filename='background-wave.js') }}" defer></script>
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
     {% if product %}<script src="{{ url_for('static', filename='setup.js') }}" type="module"></script>{% endif %}
   </body>

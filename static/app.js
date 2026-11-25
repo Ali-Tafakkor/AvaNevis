@@ -16,7 +16,6 @@ const elements = {
   modelDescription: $("#model-description"),
   language: $("#language"),
   languageHint: $("#language-hint"),
-  modelPill: $("#model-pill"),
   batchCard: $("#batch-card"),
   batchSummary: $("#batch-summary"),
   batchFiles: $("#batch-files"),
@@ -34,6 +33,7 @@ const elements = {
   cancel: $("#cancel-button"),
   resultCard: $("#result-card"),
   resultTitle: $("#result-title"),
+  resultStatus: $("#result-status"),
   resultMeta: $("#result-meta"),
   transcript: $("#transcript"),
   media: $("#result-media"),
@@ -43,6 +43,7 @@ const elements = {
   downloadPdf: $("#download-pdf"),
   downloadMd: $("#download-md"),
   copy: $("#copy-button"),
+  saveText: $("#save-text"),
   copyFeedback: $("#copy-feedback"),
   errorCard: $("#error-card"),
   errorTitle: $("#error-title"),
@@ -71,6 +72,7 @@ let displayedResult = null;
 let preferredResultId = null;
 let pollTimer = null;
 let systemTimer = null;
+let systemRequest;
 
 function formatBytes(bytes) {
   if (!bytes) return "۰ بایت";
@@ -234,6 +236,7 @@ function setProgress(value) {
 
 function updateProgress(job) {
   activeJobId = job?.id || null;
+  if (batchId) document.body.classList.toggle("is-transcribing", Boolean(job));
   elements.progressCard.hidden = !job;
   if (!job) return;
   setProgress(Math.min(100, Math.max(0, Number(job.progress || 0))));
@@ -292,7 +295,7 @@ async function showResult(job, navigate = false) {
   setMessage(elements.copyFeedback, "");
   for (const [id, button] of queueRows) button.setAttribute("aria-pressed", String(id === job.id));
 
-  if (job.status !== "completed") {
+  if (job.status !== "completed" && !job.has_partial_text) {
     const message = job.error || (job.status === "cancelled" ? "پردازش این فایل لغو شد." : "پردازش این فایل کامل نشد.");
     showError(job.original_name, message);
     if (navigate) elements.errorCard.scrollIntoView({ block: "nearest" });
@@ -305,6 +308,7 @@ async function showResult(job, navigate = false) {
     const result = await response.json();
     if (batchId !== currentBatch || selectedResultId !== job.id) return;
     displayedResult = result;
+    elements.resultStatus.textContent = result.status === "cancelled" ? "متن ناتمام" : "تکمیل شد";
     elements.resultTitle.textContent = result.original_name;
     elements.transcript.textContent = result.transcript || "متنی در فایل تشخیص داده نشد.";
     const probability = result.language_probability
@@ -312,6 +316,10 @@ async function showResult(job, navigate = false) {
       : "";
     elements.resultMeta.textContent = `مدل: ${result.model_label} · زبان: ${result.detected_language || "نامشخص"} · مدت فایل ${formatDuration(result.duration_seconds)} · زمان پردازش ${formatDuration(result.transcription_seconds)}${probability}`;
     elements.copy.disabled = !result.transcript;
+    if (elements.saveText) {
+      elements.saveText.disabled = !result.transcript || Boolean(result.history_saved_at);
+      elements.saveText.textContent = result.history_saved_at ? "در تاریخچه ذخیره شد" : "ذخیرهٔ متن";
+    }
     elements.downloadPdf.href = `/api/jobs/${result.id}/download/pdf`;
     elements.downloadMd.href = `/api/jobs/${result.id}/download/md`;
     showMedia(result);
@@ -326,6 +334,13 @@ async function showResult(job, navigate = false) {
 
 function renderBatch(batch) {
   const { jobs } = batch;
+  const present = new Set(jobs.map((job) => job.id));
+  for (const [id, button] of queueRows) {
+    if (!present.has(id)) {
+      button.closest("li").remove();
+      queueRows.delete(id);
+    }
+  }
   const finished = jobs.filter((job) => terminalStatuses.has(job.status));
   const completed = finished.filter((job) => job.status === "completed");
   const active = jobs.find((job) => !terminalStatuses.has(job.status));
@@ -336,6 +351,7 @@ function renderBatch(batch) {
   elements.newJob.hidden = Boolean(active);
   if (elements.deleteBatch) elements.deleteBatch.hidden = Boolean(active);
 
+  let historyChanged = false;
   for (const [index, job] of jobs.entries()) {
     let button = queueRows.get(job.id);
     if (!button) {
@@ -348,15 +364,18 @@ function renderBatch(batch) {
       queueRows.set(job.id, button);
     }
     if (button.dataset.status !== job.status) {
-      const label = statusLabels[job.status];
+      const label = job.has_partial_text ? "مشاهدهٔ متن ناتمام" : statusLabels[job.status];
       button.textContent = label;
       button.setAttribute("aria-label", `${label} ${job.original_name}`);
       button.dataset.status = job.status;
+      button.dataset.partial = String(job.has_partial_text);
+      if (job.has_partial_text) historyChanged = true;
       button.disabled = !terminalStatuses.has(job.status);
       button.onclick = button.disabled ? null : () => showResult(job, true);
       button.setAttribute("aria-pressed", String(job.id === selectedResultId));
     }
   }
+  if (historyChanged) window.dispatchEvent(new Event("history-changed"));
 
   updateProgress(active);
   const initialResult = finished.find((job) => job.id === preferredResultId)
@@ -416,6 +435,7 @@ function openBatch(id, initialBatch = null, resultId = null) {
     try { lastId = localStorage.getItem("whisper-last-batch"); } catch { /* storage is optional */ }
     elements.lastBatch.hidden = !/^[a-f0-9]{32}$/.test(lastId || "");
     if (!elements.lastBatch.hidden) elements.lastBatch.href = `?batch=${lastId}`;
+    refreshSystem();
   }
   if (initialBatch) renderBatch(initialBatch);
   if (id) pollBatch();
@@ -449,6 +469,7 @@ elements.form.addEventListener("submit", (event) => {
   form.append("language", elements.language.value);
 
   uploading = true;
+  document.body.classList.add("is-transcribing");
   renderSelection();
   elements.errorCard.hidden = true;
   elements.progressCard.hidden = false;
@@ -468,6 +489,7 @@ elements.form.addEventListener("submit", (event) => {
   };
   const failUpload = (message) => {
     uploading = false;
+    document.body.classList.remove("is-transcribing");
     renderSelection();
     updateProgress(null);
     showError("بارگذاری فایل‌ها انجام نشد", message);
@@ -532,9 +554,14 @@ readBatchFromAddress();
 
 async function refreshSystem() {
   clearTimeout(systemTimer);
+  systemRequest?.abort();
+  const request = new AbortController();
+  systemRequest = request;
   try {
-    const response = await fetch("/api/system");
+    const response = await fetch("/api/system", { signal: request.signal });
+    if (!response.ok) throw new Error();
     const data = await response.json();
+    if (request.signal.aborted) return;
     if ($("#history-card") && !batchId && elements.lastBatch.hidden && data.last_batch) {
       elements.lastBatch.href = `?batch=${data.last_batch}`;
       elements.lastBatch.hidden = false;
@@ -553,17 +580,10 @@ async function refreshSystem() {
     const installPrompt = $("#install-model-prompt");
     if (installPrompt) installPrompt.hidden = availableCount > 0;
     syncModelSettings();
-    elements.modelPill.classList.toggle("ready", state === "ready" || state === "idle");
-    elements.modelPill.classList.toggle("error", state === "error");
-    elements.modelPill.textContent = state === "ready"
-      ? `${data.model_state.model_label} در حافظه آماده است`
-      : state === "idle"
-        ? `${persianDigits.format(availableCount)} مدل نصب و آمادهٔ انتخاب هستند`
-        : data.model_state.message;
-    if (state === "loading" || state === "not_loaded") systemTimer = setTimeout(refreshSystem, 1600);
+    if (!batchId) document.body.classList.toggle("is-transcribing", uploading || Boolean(data.transcription_active));
+    if (!batchId || state === "loading") systemTimer = setTimeout(refreshSystem, 2200);
   } catch {
-    elements.modelPill.textContent = "سرویس در دسترس نیست";
-    elements.modelPill.classList.add("error");
+    if (!request.signal.aborted && !batchId) systemTimer = setTimeout(refreshSystem, 3500);
   }
 }
 window.addEventListener("models-changed", refreshSystem);
@@ -573,13 +593,18 @@ const historyCard = $("#history-card");
 if (historyCard) {
   const historyStatus = $("#history-status");
   const historyList = $("#history-list");
+  let historyRequest;
 
   async function loadHistory() {
+    historyRequest?.abort();
+    const request = new AbortController();
+    historyRequest = request;
     historyStatus.textContent = "در حال دریافت تاریخچه…";
     try {
-      const response = await fetch("/api/history");
+      const response = await fetch("/api/history", { signal: request.signal });
       if (!response.ok) throw new Error();
       const results = await response.json();
+      if (request.signal.aborted) return;
       historyList.replaceChildren();
       historyStatus.textContent = results.length ? "" : "هنوز متنی ذخیره نشده است.";
       const dates = new Intl.DateTimeFormat("fa-IR", { dateStyle: "medium", timeStyle: "short" });
@@ -593,26 +618,26 @@ if (historyCard) {
         title.textContent = result.original_name;
         title.addEventListener("click", () => {
           if (batchId && !queueRows.has(result.id)) navigateToBatch(null);
-          showResult({ ...result, status: "completed" }, true);
+          showResult({ ...result, has_partial_text: result.status === "cancelled" }, true);
         });
         const date = document.createElement("small");
-        if (result.created_at) date.textContent = dates.format(new Date(result.created_at));
+        if (result.history_saved_at) {
+          const savedAt = dates.format(new Date(result.history_saved_at));
+          date.textContent = result.status === "cancelled" ? `متن ناتمام · ${savedAt}` : savedAt;
+        }
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "text-button danger";
-        remove.textContent = "حذف فایل و متن";
-        remove.setAttribute("aria-label", `حذف فایل و متن ${result.original_name}`);
+        remove.textContent = "حذف این فایل";
+        remove.setAttribute("aria-label", `حذف این فایل از تاریخچه: ${result.original_name}`);
         remove.addEventListener("click", async () => {
-          if (!await window.confirmAction(`فایل و متن «${result.original_name}» از تاریخچه حذف شوند؟`, "حذف فایل و متن")) return;
+          if (!await window.confirmAction(`متن «${result.original_name}» و فایل اصلی آن در صورت وجود برای همیشه حذف شوند؟`, "حذف این فایل")) return;
           try {
             if (displayedResult?.id === result.id) unloadMedia();
             const response = await fetch(`/api/jobs/${result.id}`, { method: "DELETE" });
             if (!response.ok) throw new Error();
-            if (displayedResult?.id === result.id) {
-              displayedResult = null;
-              elements.resultCard.hidden = true;
-            }
-            if (batchId) openBatch(batchId);
+            if (queueRows.has(result.id) && queueRows.size > 1) navigateToBatch(batchId);
+            else if (selectedResultId === result.id || queueRows.has(result.id)) navigateToBatch(null);
             loadHistory();
           } catch {
             historyStatus.textContent = "حذف متن انجام نشد. دوباره تلاش کنید.";
@@ -622,13 +647,34 @@ if (historyCard) {
         historyList.append(row);
       }
     } catch {
-      historyStatus.textContent = "تاریخچه دریافت نشد. دوباره بخش تاریخچه را باز کنید.";
+      if (!request.signal.aborted) historyStatus.textContent = "تاریخچه دریافت نشد. دوباره بخش تاریخچه را باز کنید.";
     }
   }
   historyCard.addEventListener("toggle", () => { if (historyCard.open) loadHistory(); });
+  window.addEventListener("history-changed", () => { if (historyCard.open) loadHistory(); });
+  elements.saveText.addEventListener("click", async () => {
+    const result = displayedResult;
+    if (!result?.transcript || elements.saveText.disabled) return;
+    elements.saveText.disabled = true;
+    try {
+      const response = await fetch(`/api/history/${result.id}`, { method: "PUT" });
+      if (!response.ok) throw new Error();
+      if (displayedResult?.id === result.id) {
+        elements.saveText.disabled = true;
+        elements.saveText.textContent = "در تاریخچه ذخیره شد";
+        setMessage(elements.copyFeedback, "متن در تاریخچه ذخیره شد.");
+      }
+      if (historyCard.open) loadHistory();
+    } catch {
+      if (displayedResult?.id === result.id) {
+        elements.saveText.disabled = false;
+        setMessage(elements.copyFeedback, "ذخیرهٔ متن انجام نشد. دوباره تلاش کنید.");
+      }
+    }
+  });
   elements.deleteBatch.addEventListener("click", async () => {
     const id = batchId;
-    if (!id || !await window.confirmAction("همهٔ فایل‌ها و متن‌های این صف حذف شوند؟", "حذف فایل‌های صف")) return;
+    if (!id || !await window.confirmAction("فایل‌های اصلی و متن‌های ذخیره‌نشدهٔ این صف حذف شوند؟ متن‌های ذخیره‌شده در تاریخچه می‌مانند.", "حذف فایل‌های صف")) return;
     unloadMedia();
     try {
       const response = await fetch(`/api/batches/${id}`, { method: "DELETE" });
@@ -638,11 +684,25 @@ if (historyCard) {
       navigateToBatch(null);
       if (historyCard.open) loadHistory();
     } catch {
+      pollBatch();
       setMessage(elements.batchFeedback, "حذف کامل نشد. دوباره تلاش کنید.");
     }
   });
 
   const feedback = $("#product-feedback");
+  const productMessage = $("#product-message");
+  const exitConfirmation = $("#exit-confirmation");
+  const exitButton = $("#exit-product");
+  const exitYes = $("#exit-yes");
+  const exitNo = $("#exit-no");
+
+  function showProductMessage(message, confirmExit = false) {
+    productMessage.textContent = message;
+    exitConfirmation.hidden = !confirmExit;
+    feedback.hidden = !message;
+    if (confirmExit) exitNo.focus();
+  }
+
   $("#copy-diagnostics").addEventListener("click", async () => {
     try {
       const response = await fetch("/api/system");
@@ -652,22 +712,47 @@ if (historyCard) {
       await navigator.clipboard.writeText(
         `AvaNevis ${info.version}\n${info.device} / ${info.compute_type} / ${info.cpu_threads} threads\nInstalled: ${installed}\nEngine: ${info.model_state.state}`
       );
-      setMessage(feedback, "اطلاعات فنی کپی شد.");
+      showProductMessage("اطلاعات فنی کپی شد.");
     } catch {
-      setMessage(feedback, "کپی اطلاعات فنی انجام نشد.");
+      showProductMessage("کپی اطلاعات فنی انجام نشد.");
     }
   });
-  $("#exit-product").addEventListener("click", async () => {
+
+  async function exitApp(confirmed) {
+    if (exitButton.disabled) return;
+    if (uploading && !confirmed) {
+      showProductMessage("ارسال فایل‌ها هنوز در جریان است. از برنامه خارج می‌شوید؟", true);
+      return;
+    }
+    exitButton.disabled = exitYes.disabled = true;
     try {
-      const response = await fetch("/api/exit", { method: "POST" });
+      const response = await fetch("/api/exit", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmed }),
+      });
       const info = await response.json();
-      setMessage(feedback, info.error || "برنامه بسته شد. برای اجرای دوباره از آیکون ویندوز استفاده کنید.");
-      if (response.ok) {
-        elements.drop.disabled = true;
-        elements.submit.disabled = true;
+      if (!response.ok) {
+        showProductMessage(info.error || "خروج انجام نشد. دوباره تلاش کنید.", info.confirm_exit === true);
+        return;
+      }
+      elements.drop.disabled = elements.submit.disabled = true;
+      if (window.chrome?.webview) {
+        window.chrome.webview.postMessage("close-avanevis");
+      } else {
+        window.close();
+        showProductMessage("برنامه بسته شد. این زبانه را می‌توانید ببندید.");
       }
     } catch {
-      setMessage(feedback, "ارتباط با برنامه برقرار نشد.");
+      showProductMessage("ارتباط با برنامه برقرار نشد.");
+    } finally {
+      exitButton.disabled = exitYes.disabled = false;
     }
+  }
+
+  exitButton.addEventListener("click", () => exitApp(false));
+  exitYes.addEventListener("click", () => exitApp(true));
+  exitNo.addEventListener("click", () => {
+    showProductMessage("");
+    exitButton.focus();
   });
 }

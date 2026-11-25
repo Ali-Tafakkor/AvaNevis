@@ -1,11 +1,11 @@
 <dialog id="models" class="model-sidebar glass" aria-labelledby="models-title">
   <header class="sidebar-heading">
     <div>
-      <h2 id="models-title">مدل‌های تبدیل</h2>
+      <h2 id="models-title">تنظیمات</h2>
       <p>مدل را دانلود یا از فایل نصب کنید.</p>
     </div>
     <form method="dialog">
-      <button class="icon-button glass sidebar-close" type="submit" aria-label="بستن پنل مدل‌ها" autofocus>×</button>
+      <button class="icon-button glass sidebar-close" type="submit" aria-label="بستن تنظیمات" autofocus>×</button>
     </form>
   </header>
 
@@ -35,21 +35,33 @@
         </summary>
         <div class="model-content">
           <p>{{ 'مدل پیشنهادی برای گفتار فارسی' if loop.first else model.description }}</p>
-          {% if not model.available %}
-            <div class="setup-actions" data-model="{{ model.key }}">
+          <div class="setup-actions" data-model="{{ model.key }}" data-ready="{{ 'true' if model.available else 'false' }}">
+            {% if not model.available %}
               {% if package.legacy %}<button class="primary-button" data-source="legacy" type="button">کپی مدل از نسخهٔ قبلی</button>{% endif %}
               {% if package.nearby %}<button class="{{ 'secondary-button glass' if package.legacy else 'primary-button' }}" data-source="nearby" type="button">نصب از بستهٔ کنار نصب‌کننده</button>{% endif %}
-              {% if package.online %}<button class="{{ 'secondary-button glass' if package.nearby or package.legacy else 'primary-button' }}" data-source="online" type="button">دانلود مدل نوا</button>{% endif %}
-              <button class="{{ 'secondary-button glass' if package.online or package.nearby or package.legacy else 'primary-button' }}" data-source="upload" type="button">انتخاب فایل ZIP</button>
+            {% endif %}
+            {% if package.online %}
+              <button class="{{ 'secondary-button glass' if package.nearby or package.legacy else 'primary-button' }}" data-source="online" type="button" {% if model.available %}disabled{% endif %}>دانلود از هاگینگ‌فیس</button>
+            {% endif %}
+            <button class="secondary-button glass" data-source="github" type="button" {% if model.available %}disabled{% endif %}>دانلود از گیت‌هاب</button>
+            {% if not model.available %}
+              <button class="secondary-button glass" data-source="upload" type="button">انتخاب فایل ZIP</button>
               <input type="file" accept=".zip" hidden aria-label="فایل ZIP مدل">
-            </div>
-            {% if not package.online %}<p class="model-note">بستهٔ آفلاین <bdi>{{ package.archive }}</bdi></p>{% endif %}
-          {% endif %}
+            {% endif %}
+          </div>
           <a class="model-source" href="{{ package.source }}" target="_blank" rel="noopener noreferrer">سازنده و مجوز {{ package.license }}</a>
         </div>
       </details>
     {% endfor %}
   </div>
+
+  <details class="sidebar-details github-access">
+    <summary>دسترسی به بسته‌های خصوصی گیت‌هاب</summary>
+    <p>برای دریافت بسته از مخزن خصوصی، از توکن گیت‌هاب با دسترسی خواندن محتوای مخزن استفاده کنید. توکن تا پایان این دانلود در حافظه می‌ماند.</p>
+    <label class="field" for="github-token">توکن گیت‌هاب</label>
+    <input id="github-token" type="password" dir="ltr" maxlength="300" autocomplete="off" spellcheck="false" />
+    <a class="model-source" href="{{ github_model_release }}" target="_blank" rel="noopener noreferrer">صفحهٔ بسته‌های مدل در گیت‌هاب</a>
+  </details>
 
   <details class="sidebar-details">
     <summary>سخت‌افزار موردنیاز</summary>
