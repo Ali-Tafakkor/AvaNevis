@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.metadata as metadata
+import py_compile
 import re
 import shutil
 import subprocess
@@ -86,9 +87,9 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str) -> None:
     runtime = stage / "runtime"
     shutil.copytree(ROOT / ".runtime", runtime, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     (runtime / "python313._pth").write_text("python313.zip\n.\n..\n..\\libraries\n", encoding="ascii")
-    for name in ("app.py", "model_setup.py"):
-        shutil.copy2(ROOT / name, stage)
-    shutil.copy2(SOURCES / "product_start.py", stage)
+    for source in (ROOT / "app.py", ROOT / "model_setup.py", SOURCES / "product_start.py"):
+        py_compile.compile(str(source), cfile=str(stage / source.with_suffix(".pyc").name),
+                           dfile=source.name, doraise=True)
     shutil.copy2(SOURCES / "راهنمای آوانویس.txt", stage)
     for folder in ("static", "templates"):
         shutil.copytree(ROOT / folder, stage / folder)
@@ -117,7 +118,9 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str) -> None:
                     f"/win32icon:{icon}", f"/out:{stage / 'AvaNevis.exe'}",
                     str(SOURCES / "Launcher.cs"), str(SOURCES / "DesktopWindow.cs"), str(assembly)], check=True)
     subprocess.run([str(runtime / "python.exe"), "-B", "-c",
-                    "import av, faster_whisper, flask, fpdf, httpx, onnxruntime, uharfbuzz, waitress"],
+                    "import av, faster_whisper, flask, fpdf, httpx, onnxruntime, uharfbuzz, waitress; "
+                    "from importlib.util import find_spec; "
+                    "assert all(find_spec(name).origin.endswith('.pyc') for name in ('product_start', 'app', 'model_setup'))"],
                    cwd=stage, check=True)
 
 

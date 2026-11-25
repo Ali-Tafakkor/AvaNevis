@@ -6,9 +6,8 @@
 
 ## دانلود و شروع
 
-- [نصب‌کنندهٔ ویندوز ۶۴بیتی](https://github.com/Ali-Tafakkor/AvaNevis/releases/download/v1.5.0/AvaNevis-1.5.0-Windows-x64-Setup.exe)
-- [راهنمای فارسی](https://github.com/Ali-Tafakkor/AvaNevis/releases/download/v1.5.0/AvaNevis-Guide-fa.txt)
-- [چک‌سام SHA-256 فایل‌ها](https://github.com/Ali-Tafakkor/AvaNevis/releases/download/v1.5.0/SHA256SUMS.txt)
+- [نصب‌کنندهٔ عمومی ویندوز ۶۴بیتی](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/v1.5.0/AvaNevis-1.5.0-Windows-x64-Setup.exe)
+- [یادداشت‌های انتشار و چک‌سام SHA-256](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/v1.5.0)
 
 نصب‌کننده را اجرا کنید. از **تنظیمات**، مدل نوا را باز کنید و **دانلود از هاگینگ‌فیس** را بزنید. بعد از آماده‌شدن مدل، فایل‌ها را انتخاب کنید و تبدیل را شروع کنید.
 
@@ -16,13 +15,13 @@
 
 ## بسته‌های مدل در گیت‌هاب
 
-دکمه‌های **دانلود از گیت‌هاب** فایل‌های زیر را در [انتشار بسته‌های مدل](https://github.com/Ali-Tafakkor/AvaNevis/releases/tag/models) با تگ ثابت `models` جست‌وجو می‌کنند:
+دکمه‌های **دانلود از گیت‌هاب** فایل‌های زیر را در [انتشار عمومی بسته‌های مدل](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/models) با تگ ثابت `models` جست‌وجو می‌کنند:
 
 | مدل | نام فایل پیوست |
 | --- | --- |
 | نوا CT2 | `Nava-CT2-Windows.zip` |
 | جیوا توربو CT2 | `Givia-Persian-Turbo-CT2-Windows.zip` |
 
-برای فعال شدن مسیر دانلود، ZIP سازگار را با همین نام به همان انتشار پیوست کنید. برنامه وجود فایل را در هر درخواست بررسی می‌کند و سالم بودن فایل‌های داخل بسته را قبل از نصب می‌سنجد. برای مخزن خصوصی، کاربر می‌تواند در تنظیمات یک توکن گیت‌هاب با دسترسی خواندن محتوای مخزن وارد کند.
+برای فعال شدن مسیر دانلود، ZIP سازگار را با همین نام به همان انتشار پیوست کنید. برنامه وجود فایل را در هر درخواست بررسی می‌کند و سالم بودن فایل‌های داخل بسته را قبل از نصب می‌سنجد. دریافت بسته از مخزن عمومی بدون ورود به گیت‌هاب انجام می‌شود.
 
-[منبع نوا در هاگینگ‌فیس](https://huggingface.co/Nimruz/Nava-ct2) · [منبع جیوا در هاگینگ‌فیس](https://huggingface.co/givia/whisper-large-v3-turbo-persian) · [یادداشت‌های انتشار](https://github.com/Ali-Tafakkor/AvaNevis/releases/tag/v1.5.0)
+[منبع نوا در هاگینگ‌فیس](https://huggingface.co/Nimruz/Nava-ct2) · [منبع جیوا در هاگینگ‌فیس](https://huggingface.co/givia/whisper-large-v3-turbo-persian)

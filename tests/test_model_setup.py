@@ -114,7 +114,7 @@ class ModelSetupTests(unittest.TestCase):
             self.assertEqual(setup.status()["state"], "ready")
             self.assertEqual((target / "model.bin").read_bytes(), contents)
 
-    def test_private_github_asset_download_and_existing_validation(self):
+    def test_public_github_asset_download_anonymously_and_existing_validation(self):
         key = "nava-ct2"
         model = b"verified model"
         archive = BytesIO()
@@ -122,22 +122,20 @@ class ModelSetupTests(unittest.TestCase):
             package.writestr("model.bin", model)
         contents = archive.getvalue()
         archive_name = "Nava-CT2-Windows.zip"
-        token = "github_pat_fixture"
         catalog = {key: {"archive": archive_name, "url": "https://test.invalid/",
                          "files": {"model.bin": (len(model), hashlib.sha256(model).hexdigest())}}}
 
         def serve(request):
+            self.assertNotIn("Authorization", request.headers)
             if request.url.host == "api.github.com":
-                self.assertEqual(request.headers.get("Authorization"), f"Bearer {token}")
-                if request.url.path.endswith("/tags/models"):
-                    return httpx.Response(200, json={"assets": [
-                        {"name": archive_name, "id": 123, "size": len(contents), "state": "uploaded"}
-                    ]})
-                self.assertTrue(request.url.path.endswith("/assets/123"))
-                self.assertEqual(request.headers["Accept"], "application/octet-stream")
+                self.assertEqual(request.url.path, "/repos/Ali-Tafakkor/AvaNevis-Downloads/releases/tags/models")
+                return httpx.Response(200, json={"assets": [
+                    {"name": archive_name, "id": 123, "size": len(contents), "state": "uploaded"}
+                ]})
+            if request.url.host == "github.com":
+                self.assertEqual(request.url.path, f"/Ali-Tafakkor/AvaNevis-Downloads/releases/download/models/{archive_name}")
                 return httpx.Response(302, headers={"Location": "https://release-assets.githubusercontent.com/verified"})
             self.assertEqual(request.url.host, "release-assets.githubusercontent.com")
-            self.assertNotIn("Authorization", request.headers)
             return httpx.Response(200, stream=httpx.ByteStream(contents))
 
         with tempfile.TemporaryDirectory() as temporary, patch("model_setup.CATALOG", catalog), patch(
@@ -145,11 +143,9 @@ class ModelSetupTests(unittest.TestCase):
         ):
             target = Path(temporary) / key
             setup = ModelSetup({key: target}, lambda _: None)
-            setup.start(key, "github", github_token=token)
+            setup.start(key, "github")
             setup.worker.shutdown(wait=True)
             self.assertEqual(setup.status()["state"], "ready", setup.status())
-            self.assertNotIn(token, str(setup.status()))
-            self.assertIsNone(setup.github_token)
             self.assertEqual((target / "model.bin").read_bytes(), model)
             self.assertEqual(list(target.glob("*.part")), [])
 

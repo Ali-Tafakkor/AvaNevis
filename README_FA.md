@@ -20,7 +20,7 @@
 .\.runtime\python.exe packaging\build_windows.py --iscc <ISCC.exe> --farsi-messages <Farsi.isl> --crt-dir <VC++-Redistributable-DLLs> --models
 ```
 
-فایل Setup، راهنمای کاربر و `SHA256SUMS.txt` را به انتشار نسخه در گیت‌هاب پیوست کنید. بسته‌های اختیاری `Nava-CT2-Windows.zip` و `Givia-Persian-Turbo-CT2-Windows.zip` در [انتشار بسته‌های مدل با تگ models](https://github.com/Ali-Tafakkor/AvaNevis/releases/tag/models) قرار می‌گیرند. آوانویس از نام دقیق این پیوست‌ها استفاده می‌کند. برای دریافت از مخزن خصوصی، در تنظیمات برنامه توکن گیت‌هاب با دسترسی **Contents: Read** لازم است. پوشه‌های داده، مدل‌های خام، ضبط‌ها، گزارش‌ها و محیط توسعه بخشی از کد قابل انتشار نیستند.
+نصب‌کننده را به انتشار نسخه در [مخزن عمومی دانلود](https://github.com/Ali-Tafakkor/AvaNevis-Downloads) پیوست کنید و چک‌سام SHA-256 آن را در متن انتشار بنویسید. بسته‌های اختیاری `Nava-CT2-Windows.zip` و `Givia-Persian-Turbo-CT2-Windows.zip` در [انتشار بسته‌های مدل با تگ models](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/models) قرار می‌گیرند. آوانویس از نام دقیق این پیوست‌ها استفاده می‌کند و برای دریافت آن‌ها به ورود به گیت‌هاب نیاز ندارد. مخزن عمومی برای فایل‌های توزیع و راهنمای دانلود است.
 
 ## اجرای نسخهٔ توسعه
 

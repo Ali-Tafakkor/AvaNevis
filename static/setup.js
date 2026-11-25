@@ -8,7 +8,6 @@ const pause = document.querySelector("#setup-pause");
 const resume = document.querySelector("#setup-resume");
 const cancel = document.querySelector("#setup-cancel");
 const feedback = document.querySelector("#setup-control-feedback");
-const githubToken = document.querySelector("#github-token");
 const numbers = new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 1 });
 let busy = false;
 let submitting = false;
@@ -129,10 +128,6 @@ function start(key, source, archive) {
       if (event.lengthComputable) showStatus("در حال خواندن فایل انتخاب‌شده…", event.loaded * 100 / event.total, event.loaded, event.total);
     };
     request.send(data);
-  } else if (source === "github") {
-    request.setRequestHeader("Content-Type", "application/json");
-    request.send(JSON.stringify({ token: githubToken.value.trim() }));
-    githubToken.value = "";
   } else {
     request.send();
   }

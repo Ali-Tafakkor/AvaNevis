@@ -62,6 +62,9 @@ Root: HKCU; Subkey: "Software\WhisperLocal"; ValueType: string; ValueName: "Offl
 Filename: "{app}\AvaNevis.exe"; Description: "باز کردن آوانویس"; Flags: postinstall nowait skipifsilent
 
 [Code]
+var
+  RefreshingInstalledProgram: Boolean;
+
 function HasNearbyModel: Boolean;
 begin
   Result := FileExists(AddBackslash(ExpandConstant('{src}')) + 'Nava-CT2-Windows.zip') or
@@ -83,11 +86,29 @@ begin
   end;
 end;
 
+procedure RemoveReplacedSource(const ModuleName: String);
+var
+  Source: String;
+begin
+  Source := AddBackslash(ExpandConstant('{app}')) + ModuleName + '.py';
+  if FileExists(Source) and FileExists(Source + 'c') then
+    if not DeleteFile(Source) then
+      Log('Could not remove replaced module: ' + Source);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   OldLauncher: String;
 begin
+  if CurStep = ssInstall then
+    RefreshingInstalledProgram := FileExists(ExpandConstant('{app}\AvaNevis.exe')) and
+      FileExists(ExpandConstant('{app}\runtime\pythonw.exe'));
   if CurStep <> ssPostInstall then Exit;
+  if RefreshingInstalledProgram then begin
+    RemoveReplacedSource('app');
+    RemoveReplacedSource('model_setup');
+    RemoveReplacedSource('product_start');
+  end;
 #ifndef Pilot
   if WizardIsTaskSelected('desktop') then begin
     RemoveOldShortcut(ExpandConstant('{userdesktop}\AvaNevis.lnk'), ExpandConstant('{app}\AvaNevis.exe'));

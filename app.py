@@ -851,21 +851,16 @@ def model_setup_status():
     try:
         source = request.args.get("source")
         upload = None
-        github_token = None
         if source == "upload":
             if not request.content_length or request.content_length > 1_650_000_000:
                 raise SetupError("حجم فایل ZIP مدل معتبر نیست.")
             upload = request.files.get("archive")
             if not upload or not upload.filename.lower().endswith(".zip"):
                 raise SetupError("فایل ZIP مدل را انتخاب کنید.")
-        elif source == "github":
-            payload = request.get_json(silent=True)
-            if isinstance(payload, dict):
-                github_token = payload.get("token")
         with jobs_lock:
             if stopping or any(job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()):
                 raise SetupError("برای نصب مدل ابتدا منتظر پایان صف پردازش بمانید.")
-            model_setup.start(request.args.get("key"), source, upload, github_token=github_token)
+            model_setup.start(request.args.get("key"), source, upload)
     except SetupError as exc:
         return jsonify(error=str(exc)), 400
     return jsonify(model_setup.status()), 202

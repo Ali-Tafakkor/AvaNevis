@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import re
 import shutil
 import threading
 import zipfile
@@ -18,8 +17,10 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 BLOCK = 1024 * 1024
 HEADROOM = 256 * BLOCK
 DISPLAY_GB = 10**9
-GITHUB_RELEASE = "https://github.com/Ali-Tafakkor/AvaNevis/releases/tag/models"
-GITHUB_API = "https://api.github.com/repos/Ali-Tafakkor/AvaNevis/releases"
+GITHUB_DOWNLOAD_REPO = "Ali-Tafakkor/AvaNevis-Downloads"
+GITHUB_RELEASE = f"https://github.com/{GITHUB_DOWNLOAD_REPO}/releases/tag/models"
+GITHUB_MODEL_DOWNLOAD = f"https://github.com/{GITHUB_DOWNLOAD_REPO}/releases/download/models"
+GITHUB_API = f"https://api.github.com/repos/{GITHUB_DOWNLOAD_REPO}/releases"
 DOWNLOAD_SOURCES = {"online", "github"}
 CATALOG = {
     "nava-ct2": {
@@ -79,7 +80,6 @@ class ModelSetup:
         self.lock = threading.Lock()
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-setup")
         self.requested_action = None
-        self.github_token = None
         self.state = {"state": "idle", "key": None, "source": None, "progress": 0,
                       "received": 0, "total": 0, "action": None, "message": ""}
 
@@ -100,7 +100,6 @@ class ModelSetup:
         with self.lock:
             state = self.state["state"]
             source = self.state["source"]
-            token = self.github_token
             if key != self.state["key"] or source not in DOWNLOAD_SOURCES:
                 raise SetupError("دانلود فعالی برای این مدل پیدا نشد.")
             if action == "resume" and (state == "paused" or (state == "error" and self.state.get("retryable", True))):
@@ -115,7 +114,7 @@ class ModelSetup:
                 return
             else:
                 raise SetupError("این گزینه در وضعیت فعلی دانلود در دسترس نیست.")
-        self.start(key, source, github_token=token)
+        self.start(key, source)
 
     def staging_directory(self, key):
         target = self.paths[key]
@@ -128,7 +127,6 @@ class ModelSetup:
         try:
             if staging.exists():
                 shutil.rmtree(staging)
-            self.github_token = None
             self.state.update(state="cancelled", action=None, received=0, progress=0,
                               message="دانلود لغو شد و فایل‌های موقت پاک شدند.")
         except OSError:
@@ -171,11 +169,9 @@ class ModelSetup:
             for key, info in CATALOG.items()
         }
 
-    def start(self, key, source, upload=None, github_token=None):
+    def start(self, key, source, upload=None):
         if key not in CATALOG or source not in DOWNLOAD_SOURCES | {"nearby", "upload", "legacy"}:
             raise SetupError("بستهٔ مدل معتبر نیست.")
-        if github_token and (not isinstance(github_token, str) or not re.fullmatch(r"[A-Za-z0-9_]{10,300}", github_token)):
-            raise SetupError("توکن گیت‌هاب معتبر نیست.")
         archive = self.nearby(key) if source == "nearby" else None
         legacy = self.legacy_model(key) if source == "legacy" else None
         if ((source == "online" and not CATALOG[key]["url"])
@@ -192,7 +188,6 @@ class ModelSetup:
             if target.exists():
                 raise SetupError("پوشهٔ این مدل از قبل وجود دارد. اگر مدل ناقص است، پوشهٔ آن را از مسیر نصب جابه‌جا کنید و دوباره تلاش کنید.")
             self.requested_action = None
-            self.github_token = github_token if source == "github" else None
             self.state.update(state="working", key=key, source=source, progress=0, action=None,
                               received=0, total=0 if source == "github" else size,
                               retryable=True, message="در حال آماده‌سازی مدل…")
@@ -208,7 +203,7 @@ class ModelSetup:
             if upload:
                 archive = target.parent / f".{target.name}.upload.zip"
                 upload.save(archive)
-            self.worker.submit(self.install, info, target, staging, archive, legacy, upload is not None, source, github_token)
+            self.worker.submit(self.install, info, target, staging, archive, legacy, upload is not None, source)
         except Exception as exc:
             if upload and archive is not None:
                 archive.unlink(missing_ok=True)
@@ -218,7 +213,7 @@ class ModelSetup:
                 logger.exception("Could not stage model package")
             raise SetupError(message) from exc
 
-    def install(self, info, target, staging, archive, legacy, uploaded, source, github_token):
+    def install(self, info, target, staging, archive, legacy, uploaded, source):
         total = sum(size for size, _ in info["files"].values())
         completed = 0
         copying = archive is not None or legacy is not None
@@ -235,7 +230,7 @@ class ModelSetup:
                 client = stack.enter_context(online_client()) if not copying else None
                 if source == "github":
                     self.update(message="در حال بررسی بسته در گیت‌هاب…")
-                    downloaded_archive = self.download_github(client, info, staging, github_token)
+                    downloaded_archive = self.download_github(client, info, staging)
                     self.update(message="در حال بررسی و باز کردن بستهٔ گیت‌هاب…")
                     copying = True
                 if source == "online" and info.get("probe_ct2"):
@@ -277,7 +272,6 @@ class ModelSetup:
                 for cached_archive in staging.glob(".github-*.zip.part"):
                     cached_archive.unlink()
                 staging.rename(target)
-                self.github_token = None
                 self.state.update(state="ready", progress=100, message="مدل آماده است.")
         except Exception as exc:
             with self.lock:
@@ -302,8 +296,6 @@ class ModelSetup:
                     else:
                         message = "دانلود کامل نشد. اتصال اینترنت را بررسی کنید و «ادامهٔ دانلود» را بزنید."
                     unavailable = isinstance(exc, SourceUnavailable)
-                    if unavailable:
-                        self.github_token = None
                     if downloaded_archive is not None and not verifying_runtime:
                         try:
                             downloaded_archive.unlink(missing_ok=True)
@@ -314,10 +306,8 @@ class ModelSetup:
             if uploaded:
                 archive.unlink(missing_ok=True)
 
-    def download_github(self, client, info, staging, token):
+    def download_github(self, client, info, staging):
         headers = {"X-GitHub-Api-Version": "2022-11-28", "Accept": "application/vnd.github+json"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
         release = client.get(f"{GITHUB_API}/tags/models", headers=headers)
         self.check_transfer()
         check_github_response(release)
@@ -347,13 +337,8 @@ class ModelSetup:
 
         report(received)
         if received != size:
-            if token:
-                url = f"{GITHUB_API}/assets/{asset_id}"
-                headers["Accept"] = "application/octet-stream"
-            else:
-                url = f"{GITHUB_RELEASE.replace('/tag/', '/download/')}/{info['archive']}"
-                headers = {}
-            download(client, url, archive, size, report, self.check_transfer, headers, check_github_response)
+            url = f"{GITHUB_MODEL_DOWNLOAD}/{info['archive']}"
+            download(client, url, archive, size, report, self.check_transfer, check_response=check_github_response)
         if not archive.is_file() or archive.stat().st_size != size:
             raise SetupError("بستهٔ گیت‌هاب کامل دریافت نشد. دوباره تلاش کنید.")
         return archive
@@ -362,8 +347,12 @@ class ModelSetup:
 def check_github_response(response):
     if response.status_code == 404:
         raise SourceUnavailable("فعلاً این امکان موجود نیست.")
-    if response.status_code in {401, 403} and response.headers.get("X-RateLimit-Remaining") != "0":
-        raise SourceUnavailable("گیت‌هاب اجازهٔ دریافت این بسته را نداد. دسترسی توکن را بررسی کنید.")
+    if response.status_code == 429 or (
+        response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0"
+    ):
+        raise SetupError("گیت‌هاب موقتاً تعداد درخواست‌ها را محدود کرده است. کمی بعد دوباره تلاش کنید.")
+    if response.status_code in {401, 403}:
+        raise SourceUnavailable("گیت‌هاب اجازهٔ دریافت این بسته را نداد. عمومی بودن انتشار را بررسی کنید.")
     response.raise_for_status()
 
 
@@ -381,13 +370,11 @@ def copy_blocks(blocks, output, count, size, progress, check_transfer=lambda: No
         progress(count)
 
 
-def download(client, url, path, size, progress, check_transfer=lambda: None, request_headers=None, check_response=None):
+def download(client, url, path, size, progress, check_transfer=lambda: None, check_response=None):
     offset = path.stat().st_size if path.is_file() else 0
     if offset >= size:
         offset = 0
-    headers = dict(request_headers or {})
-    if offset:
-        headers["Range"] = f"bytes={offset}-"
+    headers = {"Range": f"bytes={offset}-"} if offset else {}
     progress(offset)
     with client.stream("GET", url, headers=headers) as response:
         check_transfer()

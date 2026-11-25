@@ -249,11 +249,6 @@ button:is(.primary-button, .secondary-button, .icon-button, .exit-button):active
 .sidebar-details dl { margin: 8px 0 0; }
 .sidebar-details dt { margin-top: 9px; font-weight: 550; }
 .sidebar-details dd { margin: 2px 0 0; color: var(--muted); line-height: 1.75; }
-.github-access p { margin-block: 8px; }
-.github-access input {
-  width: 100%; margin-block: 5px; padding: 8px 12px; border-radius: 12px;
-  border: 1px solid var(--line); background: var(--deep); color: var(--ink);
-}
 .storage-path { display: block; overflow-wrap: anywhere; color: var(--accent); font: .75rem/1.65 Consolas, monospace; margin: 10px 0; }
 
 .popup {
