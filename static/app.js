@@ -1,0 +1,673 @@
+const $ = (selector) => document.querySelector(selector);
+
+const elements = {
+  workspace: $("#workspace"),
+  lastBatch: $("#last-batch"),
+  form: $("#upload-form"),
+  file: $("#file-input"),
+  drop: $("#drop-zone"),
+  selection: $("#selection"),
+  selectionCount: $("#selection-count"),
+  selectedFiles: $("#selected-files"),
+  clearSelection: $("#clear-selection"),
+  submit: $("#submit-button"),
+  submitLabel: $("#submit-label"),
+  model: $("#model"),
+  modelDescription: $("#model-description"),
+  language: $("#language"),
+  languageHint: $("#language-hint"),
+  modelPill: $("#model-pill"),
+  batchCard: $("#batch-card"),
+  batchSummary: $("#batch-summary"),
+  batchFiles: $("#batch-files"),
+  batchFeedback: $("#batch-feedback"),
+  newJob: $("#new-job"),
+  deleteBatch: $("#delete-batch"),
+  progressCard: $("#progress-card"),
+  activeFile: $("#active-file"),
+  progressFill: $("#progress-fill"),
+  progressNumber: $("#progress-number"),
+  stage: $("#stage-text"),
+  timePosition: $("#time-position"),
+  eta: $("#eta-text"),
+  preview: $("#live-preview"),
+  cancel: $("#cancel-button"),
+  resultCard: $("#result-card"),
+  resultTitle: $("#result-title"),
+  resultMeta: $("#result-meta"),
+  transcript: $("#transcript"),
+  media: $("#result-media"),
+  audio: $("#result-audio"),
+  video: $("#result-video"),
+  mediaDownload: $("#media-download"),
+  downloadPdf: $("#download-pdf"),
+  downloadMd: $("#download-md"),
+  copy: $("#copy-button"),
+  copyFeedback: $("#copy-feedback"),
+  errorCard: $("#error-card"),
+  errorTitle: $("#error-title"),
+  errorMessage: $("#error-message"),
+};
+
+const selectedFiles = [];
+const queueRows = new Map();
+const persianDigits = new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 0 });
+const terminalStatuses = new Set(["completed", "failed", "cancelled"]);
+const statusLabels = {
+  queued: "در صف",
+  loading_model: "بارگذاری مدل",
+  transcribing: "در حال تبدیل",
+  completed: "مشاهدهٔ متن",
+  failed: "مشاهدهٔ خطا",
+  cancelled: "لغو شد",
+};
+
+let uploading = false;
+let batchId = null;
+let activeJobId = null;
+let cancellingJobId = null;
+let selectedResultId = null;
+let displayedResult = null;
+let preferredResultId = null;
+let pollTimer = null;
+let systemTimer = null;
+
+function formatBytes(bytes) {
+  if (!bytes) return "۰ بایت";
+  const units = ["بایت", "کیلوبایت", "مگابایت", "گیگابایت"];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 1 }).format(bytes / 1024 ** index)} ${units[index]}`;
+}
+
+function formatDuration(seconds) {
+  if (seconds == null || !Number.isFinite(Number(seconds))) return "--:--";
+  const value = Math.max(0, Math.round(Number(seconds)));
+  const h = Math.floor(value / 3600);
+  const m = Math.floor((value % 3600) / 60);
+  const s = value % 60;
+  const raw = h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+  return raw.replace(/\d/g, (digit) => "۰۱۲۳۴۵۶۷۸۹"[Number(digit)]);
+}
+
+function formatEta(seconds) {
+  if (seconds == null) return "زمان باقی‌مانده در حال محاسبه است";
+  if (seconds <= 1) return "کمتر از یک ثانیه باقی مانده";
+  if (seconds < 60) return `حدود ${persianDigits.format(seconds)} ثانیه باقی مانده`;
+  const minutes = Math.ceil(seconds / 60);
+  if (minutes < 60) return `حدود ${persianDigits.format(minutes)} دقیقه باقی مانده`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return `حدود ${persianDigits.format(hours)} ساعت و ${persianDigits.format(rest)} دقیقه باقی مانده`;
+}
+
+function setMessage(element, message) {
+  if (element.textContent !== message) element.textContent = message;
+  element.hidden = !message;
+}
+
+function showError(title, message) {
+  elements.errorTitle.textContent = title;
+  elements.errorMessage.textContent = message;
+  elements.errorCard.hidden = false;
+}
+
+function syncModelSettings() {
+  const option = elements.model.selectedOptions[0];
+  const forcedLanguage = option?.dataset.forcedLanguage;
+  elements.modelDescription.textContent = option?.dataset.description || "";
+  if (forcedLanguage) elements.language.value = forcedLanguage;
+  elements.language.disabled = Boolean(uploading || forcedLanguage);
+  elements.submit.disabled = uploading || selectedFiles.length === 0 || !option || option.disabled;
+  elements.languageHint.textContent = forcedLanguage
+    ? "این مدل مخصوص فارسی است؛ زبان به‌طور خودکار روی فارسی تنظیم شد."
+    : "زبان را می‌توانید دستی مشخص کنید.";
+}
+
+function queueRow(name, index) {
+  const row = document.createElement("li");
+  row.className = "queue-row";
+  const position = document.createElement("span");
+  position.className = "queue-number";
+  position.setAttribute("aria-hidden", "true");
+  position.textContent = persianDigits.format(index + 1);
+  const details = document.createElement("div");
+  details.className = "queue-name";
+  const title = document.createElement("strong");
+  title.dir = "auto";
+  title.textContent = name;
+  details.append(title);
+  row.append(position, details);
+  return { row, details };
+}
+
+function selectionButton(icon, action, file, disabled, onClick) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "queue-control";
+  button.textContent = icon;
+  button.title = action;
+  button.setAttribute("aria-label", `${action} ${file.name}`);
+  button.disabled = uploading || disabled;
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function moveFile(index, direction) {
+  const destination = index + direction;
+  const [file] = selectedFiles.splice(index, 1);
+  selectedFiles.splice(destination, 0, file);
+  renderSelection();
+  const buttons = [...elements.selectedFiles.children[destination].querySelectorAll("button:not(:disabled)")];
+  buttons[0]?.focus();
+}
+
+function renderSelection() {
+  const count = selectedFiles.length;
+  elements.selection.hidden = count === 0;
+  const size = selectedFiles.reduce((total, file) => total + file.size, 0);
+  elements.selectionCount.textContent = `${persianDigits.format(count)} فایل · ${formatBytes(size)}`;
+  elements.file.disabled = uploading;
+  elements.model.disabled = uploading;
+  elements.clearSelection.disabled = uploading;
+  elements.drop.disabled = uploading;
+  elements.submitLabel.textContent = count > 1 ? `شروع تبدیل ${persianDigits.format(count)} فایل` : "شروع تبدیل به متن";
+  syncModelSettings();
+
+  elements.selectedFiles.replaceChildren(...selectedFiles.map((file, index) => {
+    const { row, details } = queueRow(file.name, index);
+    const sizeLabel = document.createElement("small");
+    sizeLabel.textContent = formatBytes(file.size);
+    details.append(sizeLabel);
+    const actions = document.createElement("div");
+    actions.className = "queue-actions";
+    actions.append(
+      selectionButton("↑", "بالا بردن", file, index === 0, () => moveFile(index, -1)),
+      selectionButton("↓", "پایین بردن", file, index === count - 1, () => moveFile(index, 1)),
+      selectionButton("×", "حذف", file, false, () => {
+        selectedFiles.splice(index, 1);
+        renderSelection();
+        const next = elements.selectedFiles.children[Math.min(index, selectedFiles.length - 1)];
+        (next?.querySelector("button:last-child") || elements.drop).focus();
+      }),
+    );
+    row.append(actions);
+    return row;
+  }));
+}
+
+function addFiles(files) {
+  if (uploading || batchId || !files.length) return;
+  selectedFiles.push(...files);
+  elements.errorCard.hidden = true;
+  renderSelection();
+}
+
+elements.model.addEventListener("change", syncModelSettings);
+elements.file.addEventListener("change", () => {
+  addFiles([...elements.file.files]);
+  elements.file.value = "";
+});
+elements.clearSelection.addEventListener("click", () => {
+  selectedFiles.length = 0;
+  renderSelection();
+  elements.drop.focus();
+});
+elements.drop.addEventListener("click", () => elements.file.click());
+["dragenter", "dragover"].forEach((name) => {
+  elements.drop.addEventListener(name, (event) => {
+    event.preventDefault();
+    if (!uploading) elements.drop.classList.add("dragging");
+  });
+});
+["dragleave", "drop"].forEach((name) => {
+  elements.drop.addEventListener(name, (event) => {
+    event.preventDefault();
+    elements.drop.classList.remove("dragging");
+  });
+});
+elements.drop.addEventListener("drop", (event) => addFiles([...event.dataTransfer.files]));
+
+function setProgress(value) {
+  elements.progressFill.style.width = `${value}%`;
+  elements.progressNumber.textContent = `${persianDigits.format(Math.round(value))}٪`;
+}
+
+function updateProgress(job) {
+  activeJobId = job?.id || null;
+  elements.progressCard.hidden = !job;
+  if (!job) return;
+  setProgress(Math.min(100, Math.max(0, Number(job.progress || 0))));
+  elements.activeFile.textContent = job.original_name;
+  elements.stage.textContent = job.stage || statusLabels[job.status];
+  elements.eta.textContent = job.status === "queued" ? "" : formatEta(job.eta_seconds);
+  elements.timePosition.textContent = job.duration_seconds
+    ? `${formatDuration(job.processed_seconds)} از ${formatDuration(job.duration_seconds)}`
+    : "";
+  elements.preview.textContent = job.preview || "";
+  elements.preview.hidden = !job.preview;
+  elements.cancel.hidden = false;
+  elements.cancel.disabled = cancellingJobId === job.id || job.stage === "در حال لغو...";
+}
+
+function unloadMedia() {
+  if (!elements.media) return;
+  elements.media.hidden = true;
+  for (const player of [elements.audio, elements.video]) {
+    if (player.hasAttribute("src")) {
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+    }
+    player.hidden = true;
+  }
+}
+
+function showMedia(result) {
+  if (!elements.media || !result.media_available) return;
+  const address = `/api/jobs/${result.id}/media`;
+  const video = /\.(avi|mkv|mov|mp4|mpeg|mpg|webm)$/i.test(result.original_name);
+  const player = video ? elements.video : elements.audio;
+  player.src = address;
+  player.hidden = false;
+  elements.mediaDownload.href = address + "?download=1";
+  elements.media.hidden = false;
+}
+
+async function showResult(job, navigate = false) {
+  const currentBatch = batchId;
+  selectedResultId = job.id;
+  displayedResult = null;
+  unloadMedia();
+  if (navigate && elements.media) {
+    const url = new URL(location.href);
+    url.searchParams.set("job", job.id);
+    history.replaceState(null, "", url);
+    fetch("/api/workspace", {
+      method: "PUT", headers: { "Content-Type": "application/json" }, keepalive: true,
+      body: JSON.stringify({ job: job.id, batch: currentBatch }),
+    }).catch(() => {});
+  }
+  elements.resultCard.hidden = true;
+  elements.errorCard.hidden = true;
+  setMessage(elements.copyFeedback, "");
+  for (const [id, button] of queueRows) button.setAttribute("aria-pressed", String(id === job.id));
+
+  if (job.status !== "completed") {
+    const message = job.error || (job.status === "cancelled" ? "پردازش این فایل لغو شد." : "پردازش این فایل کامل نشد.");
+    showError(job.original_name, message);
+    if (navigate) elements.errorCard.scrollIntoView({ block: "nearest" });
+    return;
+  }
+
+  try {
+    const response = await fetch(`/api/jobs/${job.id}`, { cache: "no-store" });
+    if (!response.ok) throw new Error();
+    const result = await response.json();
+    if (batchId !== currentBatch || selectedResultId !== job.id) return;
+    displayedResult = result;
+    elements.resultTitle.textContent = result.original_name;
+    elements.transcript.textContent = result.transcript || "متنی در فایل تشخیص داده نشد.";
+    const probability = result.language_probability
+      ? ` · اطمینان زبان ${persianDigits.format(Math.round(result.language_probability * 100))}٪`
+      : "";
+    elements.resultMeta.textContent = `مدل: ${result.model_label} · زبان: ${result.detected_language || "نامشخص"} · مدت فایل ${formatDuration(result.duration_seconds)} · زمان پردازش ${formatDuration(result.transcription_seconds)}${probability}`;
+    elements.copy.disabled = !result.transcript;
+    elements.downloadPdf.href = `/api/jobs/${result.id}/download/pdf`;
+    elements.downloadMd.href = `/api/jobs/${result.id}/download/md`;
+    showMedia(result);
+    elements.resultCard.hidden = false;
+    if (navigate) elements.resultCard.scrollIntoView({ block: "nearest" });
+  } catch {
+    if (batchId === currentBatch && selectedResultId === job.id) {
+      showError(job.original_name, "نتیجه دریافت نشد. دوباره همین فایل را در صف انتخاب کنید.");
+    }
+  }
+}
+
+function renderBatch(batch) {
+  const { jobs } = batch;
+  const finished = jobs.filter((job) => terminalStatuses.has(job.status));
+  const completed = finished.filter((job) => job.status === "completed");
+  const active = jobs.find((job) => !terminalStatuses.has(job.status));
+  const summary = `${persianDigits.format(completed.length)} از ${persianDigits.format(jobs.length)} فایل تبدیل شد`;
+  const unsuccessful = finished.length - completed.length;
+  const detail = unsuccessful ? ` · ${persianDigits.format(unsuccessful)} فایل ناموفق یا لغوشده` : "";
+  if (elements.batchSummary.textContent !== summary + detail) elements.batchSummary.textContent = summary + detail;
+  elements.newJob.hidden = Boolean(active);
+  if (elements.deleteBatch) elements.deleteBatch.hidden = Boolean(active);
+
+  for (const [index, job] of jobs.entries()) {
+    let button = queueRows.get(job.id);
+    if (!button) {
+      const { row } = queueRow(job.original_name, index);
+      button = document.createElement("button");
+      button.type = "button";
+      button.className = "queue-control queue-status";
+      row.append(button);
+      elements.batchFiles.append(row);
+      queueRows.set(job.id, button);
+    }
+    if (button.dataset.status !== job.status) {
+      const label = statusLabels[job.status];
+      button.textContent = label;
+      button.setAttribute("aria-label", `${label} ${job.original_name}`);
+      button.dataset.status = job.status;
+      button.disabled = !terminalStatuses.has(job.status);
+      button.onclick = button.disabled ? null : () => showResult(job, true);
+      button.setAttribute("aria-pressed", String(job.id === selectedResultId));
+    }
+  }
+
+  updateProgress(active);
+  const initialResult = finished.find((job) => job.id === preferredResultId)
+    || (!preferredResultId || !active ? completed[0] || (!active && finished[0]) : null);
+  if (!selectedResultId && initialResult) showResult(initialResult);
+  return Boolean(active);
+}
+
+async function pollBatch() {
+  const currentBatch = batchId;
+  if (!currentBatch) return;
+  try {
+    const response = await fetch(`/api/batches/${currentBatch}`, { cache: "no-store" });
+    if (currentBatch !== batchId) return;
+    if (response.status === 404) {
+      setMessage(elements.batchFeedback, "این صف پیدا نشد.");
+      elements.newJob.hidden = false;
+      updateProgress(null);
+      return;
+    }
+    if (!response.ok) throw new Error();
+    const batch = await response.json();
+    if (currentBatch !== batchId) return;
+    setMessage(elements.batchFeedback, "");
+    if (renderBatch(batch)) pollTimer = setTimeout(pollBatch, 900);
+  } catch {
+    if (currentBatch !== batchId) return;
+    setMessage(elements.batchFeedback, "ارتباط قطع شد؛ وضعیت صف دوباره بررسی می‌شود.");
+    pollTimer = setTimeout(pollBatch, 1800);
+  }
+}
+
+function openBatch(id, initialBatch = null, resultId = null) {
+  clearTimeout(pollTimer);
+  batchId = id;
+  activeJobId = null;
+  cancellingJobId = null;
+  selectedResultId = null;
+  preferredResultId = resultId;
+  displayedResult = null;
+  unloadMedia();
+  document.body.classList.toggle("resumed-view", Boolean(id || resultId));
+  queueRows.clear();
+  elements.batchFiles.replaceChildren();
+  elements.batchSummary.textContent = id ? "در حال دریافت وضعیت صف…" : "";
+  setMessage(elements.batchFeedback, "");
+  elements.workspace.hidden = Boolean(id);
+  elements.batchCard.hidden = !id;
+  elements.newJob.hidden = true;
+  if (elements.deleteBatch) elements.deleteBatch.hidden = true;
+  elements.resultCard.hidden = true;
+  elements.errorCard.hidden = true;
+  updateProgress(null);
+  renderSelection();
+  if (!id) {
+    let lastId;
+    try { lastId = localStorage.getItem("whisper-last-batch"); } catch { /* storage is optional */ }
+    elements.lastBatch.hidden = !/^[a-f0-9]{32}$/.test(lastId || "");
+    if (!elements.lastBatch.hidden) elements.lastBatch.href = `?batch=${lastId}`;
+  }
+  if (initialBatch) renderBatch(initialBatch);
+  if (id) pollBatch();
+  else if (resultId) showResult({ id: resultId, status: "completed" });
+}
+
+function navigateToBatch(id, batch = null) {
+  const url = new URL(location.href);
+  if (id) url.searchParams.set("batch", id);
+  else url.searchParams.delete("batch");
+  url.searchParams.delete("job");
+  url.hash = "";
+  history.pushState(null, "", url);
+  openBatch(id, batch);
+}
+
+function readBatchFromAddress() {
+  const params = new URLSearchParams(location.search);
+  const batch = params.get("batch");
+  const job = params.get("job");
+  const validId = /^[a-f0-9]{32}$/;
+  openBatch(validId.test(batch) ? batch : null, null, validId.test(job) ? job : null);
+}
+
+elements.form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!selectedFiles.length || uploading || batchId) return;
+  const form = new FormData();
+  for (const file of selectedFiles) form.append("files", file);
+  form.append("model", elements.model.value);
+  form.append("language", elements.language.value);
+
+  uploading = true;
+  renderSelection();
+  elements.errorCard.hidden = true;
+  elements.progressCard.hidden = false;
+  elements.activeFile.textContent = `${persianDigits.format(selectedFiles.length)} فایل`;
+  elements.stage.textContent = "در حال بارگذاری در پردازشگر محلی";
+  elements.timePosition.textContent = "";
+  elements.eta.textContent = "";
+  elements.cancel.hidden = true;
+  elements.preview.hidden = true;
+  setProgress(0);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/batches");
+  xhr.responseType = "json";
+  xhr.upload.onprogress = (upload) => {
+    if (upload.lengthComputable) setProgress(100 * upload.loaded / upload.total);
+  };
+  const failUpload = (message) => {
+    uploading = false;
+    renderSelection();
+    updateProgress(null);
+    showError("بارگذاری فایل‌ها انجام نشد", message);
+    elements.errorCard.scrollIntoView({ block: "nearest" });
+  };
+  xhr.onload = () => {
+    const batch = xhr.response;
+    if (xhr.status !== 202 || !batch?.id) {
+      const message = xhr.status === 413
+        ? "حجم کل بارگذاری از سقف ۱۰ گیگابایت بیشتر است. فایل‌ها را در چند صف ارسال کنید."
+        : batch?.error || "دوباره تلاش کنید.";
+      failUpload(message);
+      return;
+    }
+    uploading = false;
+    selectedFiles.length = 0;
+    try { localStorage.setItem("whisper-last-batch", batch.id); } catch { /* the batch URL still works */ }
+    navigateToBatch(batch.id, batch);
+    elements.batchCard.scrollIntoView({ block: "start" });
+  };
+  xhr.onerror = () => failUpload("ارتباط با پردازشگر محلی برقرار نشد.");
+  xhr.send(form);
+});
+
+elements.cancel.addEventListener("click", async () => {
+  const jobId = activeJobId;
+  if (!jobId) return;
+  cancellingJobId = jobId;
+  elements.cancel.disabled = true;
+  try {
+    const response = await fetch(`/api/jobs/${jobId}/cancel`, { method: "POST" });
+    if (!response.ok) throw new Error();
+    if (activeJobId === jobId) elements.stage.textContent = "در حال لغو...";
+  } catch {
+    if (activeJobId === jobId) {
+      cancellingJobId = null;
+      elements.cancel.disabled = false;
+      elements.eta.textContent = "لغو انجام نشد؛ دوباره تلاش کنید.";
+    }
+  }
+});
+
+elements.copy.addEventListener("click", async () => {
+  const result = displayedResult;
+  if (!result?.transcript) return;
+  let message = "متن کپی شد.";
+  try {
+    await navigator.clipboard.writeText(result.transcript);
+  } catch {
+    message = "کپی انجام نشد. متن را انتخاب و دستی کپی کنید.";
+  }
+  if (displayedResult === result) setMessage(elements.copyFeedback, message);
+});
+
+elements.newJob.addEventListener("click", () => {
+  navigateToBatch(null);
+  elements.workspace.scrollIntoView({ block: "start" });
+  elements.drop.focus({ preventScroll: true });
+});
+window.addEventListener("popstate", readBatchFromAddress);
+readBatchFromAddress();
+
+async function refreshSystem() {
+  clearTimeout(systemTimer);
+  try {
+    const response = await fetch("/api/system");
+    const data = await response.json();
+    if ($("#history-card") && !batchId && elements.lastBatch.hidden && data.last_batch) {
+      elements.lastBatch.href = `?batch=${data.last_batch}`;
+      elements.lastBatch.hidden = false;
+    }
+    const state = data.model_state.state;
+    const availableCount = data.models.filter((model) => model.available).length;
+    const currentModel = elements.model.value;
+    for (const model of data.models) {
+      const option = [...elements.model.options].find((item) => item.value === model.key);
+      if (!option) continue;
+      option.disabled = !model.available;
+      option.textContent = model.label + (model.available ? "" : " — نصب نشده");
+    }
+    const isCurrentAvailable = data.models.some((model) => model.key === currentModel && model.available);
+    if (!isCurrentAvailable && availableCount) elements.model.value = data.default_model;
+    const installPrompt = $("#install-model-prompt");
+    if (installPrompt) installPrompt.hidden = availableCount > 0;
+    syncModelSettings();
+    elements.modelPill.classList.toggle("ready", state === "ready" || state === "idle");
+    elements.modelPill.classList.toggle("error", state === "error");
+    elements.modelPill.textContent = state === "ready"
+      ? `${data.model_state.model_label} در حافظه آماده است`
+      : state === "idle"
+        ? `${persianDigits.format(availableCount)} مدل نصب و آمادهٔ انتخاب هستند`
+        : data.model_state.message;
+    if (state === "loading" || state === "not_loaded") systemTimer = setTimeout(refreshSystem, 1600);
+  } catch {
+    elements.modelPill.textContent = "سرویس در دسترس نیست";
+    elements.modelPill.classList.add("error");
+  }
+}
+window.addEventListener("models-changed", refreshSystem);
+refreshSystem();
+
+const historyCard = $("#history-card");
+if (historyCard) {
+  const historyStatus = $("#history-status");
+  const historyList = $("#history-list");
+
+  async function loadHistory() {
+    historyStatus.textContent = "در حال دریافت تاریخچه…";
+    try {
+      const response = await fetch("/api/history");
+      if (!response.ok) throw new Error();
+      const results = await response.json();
+      historyList.replaceChildren();
+      historyStatus.textContent = results.length ? "" : "هنوز متنی ذخیره نشده است.";
+      const dates = new Intl.DateTimeFormat("fa-IR", { dateStyle: "medium", timeStyle: "short" });
+      for (const result of results) {
+        const row = document.createElement("li");
+        row.className = "queue-row";
+        const title = document.createElement("button");
+        title.type = "button";
+        title.className = "text-button history-title";
+        title.dir = "auto";
+        title.textContent = result.original_name;
+        title.addEventListener("click", () => {
+          if (batchId && !queueRows.has(result.id)) navigateToBatch(null);
+          showResult({ ...result, status: "completed" }, true);
+        });
+        const date = document.createElement("small");
+        if (result.created_at) date.textContent = dates.format(new Date(result.created_at));
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "text-button danger";
+        remove.textContent = "حذف فایل و متن";
+        remove.setAttribute("aria-label", `حذف فایل و متن ${result.original_name}`);
+        remove.addEventListener("click", async () => {
+          if (!await window.confirmAction(`فایل و متن «${result.original_name}» از تاریخچه حذف شوند؟`, "حذف فایل و متن")) return;
+          try {
+            if (displayedResult?.id === result.id) unloadMedia();
+            const response = await fetch(`/api/jobs/${result.id}`, { method: "DELETE" });
+            if (!response.ok) throw new Error();
+            if (displayedResult?.id === result.id) {
+              displayedResult = null;
+              elements.resultCard.hidden = true;
+            }
+            if (batchId) openBatch(batchId);
+            loadHistory();
+          } catch {
+            historyStatus.textContent = "حذف متن انجام نشد. دوباره تلاش کنید.";
+          }
+        });
+        row.append(title, date, remove);
+        historyList.append(row);
+      }
+    } catch {
+      historyStatus.textContent = "تاریخچه دریافت نشد. دوباره بخش تاریخچه را باز کنید.";
+    }
+  }
+  historyCard.addEventListener("toggle", () => { if (historyCard.open) loadHistory(); });
+  elements.deleteBatch.addEventListener("click", async () => {
+    const id = batchId;
+    if (!id || !await window.confirmAction("همهٔ فایل‌ها و متن‌های این صف حذف شوند؟", "حذف فایل‌های صف")) return;
+    unloadMedia();
+    try {
+      const response = await fetch(`/api/batches/${id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error();
+      try { localStorage.removeItem("whisper-last-batch"); } catch { /* storage is optional */ }
+      elements.lastBatch.hidden = true;
+      navigateToBatch(null);
+      if (historyCard.open) loadHistory();
+    } catch {
+      setMessage(elements.batchFeedback, "حذف کامل نشد. دوباره تلاش کنید.");
+    }
+  });
+
+  const feedback = $("#product-feedback");
+  $("#copy-diagnostics").addEventListener("click", async () => {
+    try {
+      const response = await fetch("/api/system");
+      if (!response.ok) throw new Error();
+      const info = await response.json();
+      const installed = info.models.filter((model) => model.available).map((model) => model.key).join(", ");
+      await navigator.clipboard.writeText(
+        `AvaNevis ${info.version}\n${info.device} / ${info.compute_type} / ${info.cpu_threads} threads\nInstalled: ${installed}\nEngine: ${info.model_state.state}`
+      );
+      setMessage(feedback, "اطلاعات فنی کپی شد.");
+    } catch {
+      setMessage(feedback, "کپی اطلاعات فنی انجام نشد.");
+    }
+  });
+  $("#exit-product").addEventListener("click", async () => {
+    try {
+      const response = await fetch("/api/exit", { method: "POST" });
+      const info = await response.json();
+      setMessage(feedback, info.error || "برنامه بسته شد. برای اجرای دوباره از آیکون ویندوز استفاده کنید.");
+      if (response.ok) {
+        elements.drop.disabled = true;
+        elements.submit.disabled = true;
+      }
+    } catch {
+      setMessage(feedback, "ارتباط با برنامه برقرار نشد.");
+    }
+  });
+}

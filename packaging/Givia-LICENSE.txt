@@ -1,0 +1,5 @@
+givia/whisper-large-v3-turbo-persian by givia and contributors
+Source, training data credits and model card: https://huggingface.co/givia/whisper-large-v3-turbo-persian
+Creative Commons Attribution 4.0 International: https://creativecommons.org/licenses/by/4.0/
+Base checkpoint: https://huggingface.co/openai/whisper-large-v3-turbo
+Changes: CTranslate2 INT8 conversion and packaging as ZIP.

@@ -1,0 +1,13 @@
+.venv/
+.runtime/
+.uv-cache/
+.hf-cache/
+models/
+data/
+logs/
+__pycache__/
+*.pyc
+dist/
+tmp/
+models--*/
+/static/fonts/iransans.woff2

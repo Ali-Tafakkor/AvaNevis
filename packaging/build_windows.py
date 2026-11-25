@@ -1,0 +1,156 @@
+"""Build the Windows installer from the project's embedded x64 Python environment."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.metadata as metadata
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+from packaging.requirements import Requirement
+from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCES = ROOT / "packaging"
+sys.path.insert(0, str(ROOT))
+from model_setup import CATALOG, verify_file
+
+VERSION = "1.3.0"
+MODELS = {"nava-ct2": "nava-ct2", "givia-persian-turbo": "faster-whisper-large-v3-turbo-persian"}
+
+
+def copy_dependencies(libraries: Path) -> None:
+    source = ROOT / ".venv" / "Lib" / "site-packages"
+    pending = ["flask", "waitress", "faster-whisper", "fpdf2", "uharfbuzz", "httpx"]
+    copied = set()
+    resolved = []
+    while pending:
+        distribution = metadata.distribution(pending.pop())
+        name = distribution.metadata["Name"]
+        if name in copied:
+            continue
+        copied.add(name)
+        resolved.append(f"{name}=={distribution.version}")
+        for dependency in distribution.requires or ():
+            requirement = Requirement(dependency)
+            if requirement.marker is None or requirement.marker.evaluate({"extra": ""}):
+                pending.append(requirement.name)
+        for item in distribution.files or ():
+            if ".." in item.parts or "__pycache__" in item.parts or item.suffix == ".pyc":
+                continue
+            original = source / item
+            if original.is_file():
+                target = libraries / item
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(original, target)
+    (libraries.parent / "dependency-versions.txt").write_text("\n".join(sorted(resolved)) + "\n")
+
+
+def make_icon(path: Path) -> None:
+    icon = Image.new("RGBA", (256, 256))
+    draw = ImageDraw.Draw(icon)
+    draw.rounded_rectangle((8, 8, 248, 248), 60, fill="#1b3554", outline="#5b86b6", width=6)
+    for index, height in enumerate((45, 82, 130, 82, 45)):
+        x = 56 + index * 31
+        draw.rounded_rectangle((x, 128 - height // 2, x + 19, 128 + height // 2), 9, fill="#c0e6fd")
+    icon.save(path)
+
+
+def stage_program(stage: Path, crt_dir: Path | None, version: str) -> None:
+    runtime = stage / "runtime"
+    shutil.copytree(ROOT / ".runtime", runtime, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    (runtime / "python313._pth").write_text("python313.zip\n.\n..\n..\\libraries\n", encoding="ascii")
+    for name in ("app.py", "model_setup.py"):
+        shutil.copy2(ROOT / name, stage)
+    shutil.copy2(SOURCES / "product_start.py", stage)
+    shutil.copy2(SOURCES / "راهنمای آوانویس.txt", stage)
+    for folder in ("static", "templates"):
+        shutil.copytree(ROOT / folder, stage / folder)
+    copy_dependencies(stage / "libraries")
+    if crt_dir:
+        for item in crt_dir.glob("*.dll"):
+            if item.name.startswith(("msvcp140", "vcruntime140", "concrt140")) and "_clr" not in item.name:
+                shutil.copy2(item, runtime)
+        if not (runtime / "msvcp140.dll").is_file():
+            raise SystemExit("The supplied C++ redistributable folder does not contain msvcp140.dll.")
+    make_icon(stage / "AvaNevis.ico")
+    assembly = stage.parent / "AssemblyVersion.cs"
+    assembly.write_text(
+        '[assembly: System.Reflection.AssemblyTitle("AvaNevis")]\n'
+        '[assembly: System.Reflection.AssemblyProduct("AvaNevis")]\n'
+        f'[assembly: System.Reflection.AssemblyVersion("{version}.0")]\n',
+        encoding="ascii",
+    )
+    from os import environ
+    compiler = Path(environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
+                    "/codepage:65001", "/reference:System.Windows.Forms.dll",
+                    f"/win32icon:{stage / 'AvaNevis.ico'}", f"/out:{stage / 'AvaNevis.exe'}",
+                    str(SOURCES / "Launcher.cs"), str(assembly)], check=True)
+    subprocess.run([str(runtime / "python.exe"), "-B", "-c",
+                    "import av, faster_whisper, flask, fpdf, httpx, onnxruntime, uharfbuzz, waitress"],
+                   cwd=stage, check=True)
+
+
+def package_models(destination: Path) -> None:
+    for key, folder in MODELS.items():
+        info = CATALOG[key]
+        source = ROOT / "models" / folder
+        for name, (size, digest) in info["files"].items():
+            if not verify_file(source / name, size, digest):
+                raise SystemExit(f"Model file differs from the catalog: {folder}/{name}")
+        output = destination / info["archive"]
+        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as archive:
+            for name in info["files"]:
+                archive.write(source / name, name)
+            changes = "Upstream CTranslate2 export, packaged as ZIP." if key == "nava-ct2" else "Converted from the upstream checkpoint to CTranslate2 INT8 and packaged as ZIP."
+            archive.writestr("MODEL-NOTICE.txt", f"{key}\nSource: {info['source']}\nLicense: {info['license']}\n{changes}\n")
+            archive.write(SOURCES / ("Nava-LICENSE.txt" if key == "nava-ct2" else "Givia-LICENSE.txt"), "LICENSE.txt")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--iscc", required=True, type=Path)
+    parser.add_argument("--farsi-messages", required=True, type=Path)
+    parser.add_argument("--crt-dir", type=Path, help="Licensed app-local x64 Microsoft C++ redistributable DLL folder.")
+    parser.add_argument("--output", type=Path, default=ROOT / "dist")
+    parser.add_argument("--version", default=VERSION, help="Three-part version used in setup and the launcher.")
+    parser.add_argument("--pilot", action="store_true", help="Isolated installer identity for local verification.")
+    parser.add_argument("--models", action="store_true", help="Also build optional online-independent model ZIPs.")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
+        parser.error("--version must be major.minor.patch")
+    destination = args.output.resolve()
+    if args.pilot and destination == (ROOT / "dist").resolve():
+        parser.error("Use a separate --output for pilot builds.")
+    destination.mkdir(parents=True, exist_ok=True)
+    work = ROOT / "tmp"
+    work.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="whisper-build-", dir=work) as build:
+        stage = Path(build) / "payload"
+        stage.mkdir()
+        stage_program(stage, args.crt_dir, args.version)
+        defines = ["/DPilot=1"] if args.pilot else []
+        subprocess.run([str(args.iscc.resolve()), "/Qp", *defines, f"/DProductVersion={args.version}", f"/DStage={stage}",
+                        f"/DDestination={destination}", f"/DFarsiMessages={args.farsi_messages.resolve()}",
+                        str(SOURCES / "windows.iss")], check=True)
+    if args.models:
+        package_models(destination)
+    shutil.copy2(SOURCES / "راهنمای آوانویس.txt", destination)
+    artifacts = [destination / f"AvaNevis-{args.version}-Windows-x64-Setup.exe"]
+    if args.models:
+        artifacts.extend(destination / model["archive"] for model in CATALOG.values())
+    checksums = []
+    for item in artifacts:
+        with item.open("rb") as stream:
+            checksums.append(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {item.name}")
+    (destination / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n", encoding="ascii")
+
+
+if __name__ == "__main__":
+    main()

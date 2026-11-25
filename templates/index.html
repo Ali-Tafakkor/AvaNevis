@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#1b3554" />
+    <title>AvaNevis | آوانویس</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}" />
+    {% if has_iransans %}
+    <style>
+      @font-face { font-family: "AvaNevis IranSans"; src: url("{{ url_for('iransans_font') }}") format("woff2"); font-weight: 100 1000; font-display: swap; }
+    </style>
+    {% endif %}
+  </head>
+  <body>
+    <div class="background-grain" aria-hidden="true"></div>
+    <canvas class="background-wave" aria-hidden="true"></canvas>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <div>
+            <div class="brand-title">
+              <h1>آوانویس</h1>
+              <bdi class="brand-version" aria-label="نسخهٔ {{ version }}">{{ version }}</bdi>
+            </div>
+            <bdi class="brand-english">AvaNevis</bdi>
+          </div>
+        </div>
+        <div class="status-pills">
+          {% if product %}<button id="exit-product" class="exit-button glass" type="button" aria-label="خروج از برنامه"><span>خروج<span class="exit-suffix"> از برنامه</span></span></button>{% endif %}
+          <span class="pill subtle" id="model-pill">در حال بررسی مدل...</span>
+          {% if product %}<button class="secondary-button glass" data-open-models type="button" aria-controls="models" aria-haspopup="dialog">مدل‌ها</button>{% endif %}
+          <button id="open-help" class="icon-button glass" type="button" aria-label="راهنما" aria-haspopup="dialog" title="راهنما">
+            <span aria-hidden="true">؟</span>
+          </button>
+        </div>
+        {% if product %}<p id="product-feedback" class="header-feedback glass" role="status" hidden></p>{% endif %}
+      </header>
+
+      <div class="desk-content">
+
+      <section class="workspace-card" id="workspace">
+        <header class="workspace-heading">
+          <h2>تبدیل صدا به متن</h2>
+          <p>فایل‌های صوتی و ویدیویی فارسی را روی همین رایانه به متن تبدیل کنید.</p>
+        </header>
+        <a class="last-batch" id="last-batch" hidden>باز کردن آخرین صف</a>
+        <form id="upload-form">
+          <input
+            id="file-input"
+            name="file"
+            type="file"
+            accept="audio/*,video/*,.mkv,.webm,.m4a,.flac,.opus"
+            multiple
+            hidden
+          />
+          <button class="drop-zone" id="drop-zone" type="button" aria-label="انتخاب فایل‌های صوتی یا ویدیویی">
+            <span class="upload-icon glass" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/></svg>
+            </span>
+            <span class="drop-title">فایل‌های صوتی یا ویدیویی را اینجا رها کنید</span>
+            <span class="drop-subtitle">یا برای انتخاب فایل‌ها کلیک کنید</span>
+            <span class="format-line">MP3 · WAV · M4A · MP4 · MKV · WEBM · FLAC · OGG</span>
+          </button>
+
+          <section class="file-queue" id="selection" aria-labelledby="selection-title" hidden>
+            <div class="queue-heading">
+              <div>
+                <h3 id="selection-title">ترتیب پردازش</h3>
+                <p id="selection-count" role="status"></p>
+              </div>
+              <button type="button" class="text-button" id="clear-selection">پاک کردن انتخاب</button>
+            </div>
+            <ol class="queue-list" id="selected-files" aria-label="فایل‌ها به ترتیب پردازش"></ol>
+          </section>
+
+          <div class="form-row">
+            <div class="form-controls">
+              <label class="field">
+                <span>مدل تبدیل صوت به متن</span>
+                <select id="model" name="model">
+                  {% for model in models %}
+                    <option
+                      value="{{ model.key }}"
+                      data-description="{{ model.description }}"
+                      data-forced-language="{{ model.forced_language or '' }}"
+                      {% if model.key == default_model %}selected{% endif %}
+                      {% if not model.available %}disabled{% endif %}
+                    >{{ model.label }}{% if not model.available %} — نصب نشده{% endif %}</option>
+                  {% endfor %}
+                </select>
+                <small class="field-hint" id="model-description"></small>
+              </label>
+              <label class="field">
+                <span>زبان گفتار</span>
+                <select id="language" name="language">
+                  <option value="auto">تشخیص خودکار</option>
+                  <option value="fa">فارسی</option>
+                  <option value="en">انگلیسی</option>
+                </select>
+                <small class="field-hint" id="language-hint">زبان را می‌توانید دستی مشخص کنید.</small>
+              </label>
+            </div>
+            <div class="privacy-note">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10V7a4 4 0 0 1 8 0v3m-9 0h10a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1Z"/></svg>
+              <span>{% if product %}فایل اصلی و متن روی همین رایانه می‌مانند تا آن‌ها را حذف کنید.{% else %}پردازش محلی؛ فایل موقت پس از پردازش پاک می‌شود.{% endif %}</span>
+            </div>
+          </div>
+          {% if product %}
+          <p id="install-model-prompt" class="model-prompt" {% if has_models %}hidden{% endif %}>
+            برای شروع تبدیل، <button class="text-button" data-open-models type="button" aria-controls="models">یک مدل را آماده کنید.</button>
+          </p>
+          {% endif %}
+          <button class="primary-button" id="submit-button" type="submit" disabled>
+            <span id="submit-label">شروع تبدیل به متن</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 7 7-7 7"/></svg>
+          </button>
+        </form>
+      </section>
+
+      <section class="batch-card" id="batch-card" aria-labelledby="batch-title" hidden>
+        <div class="queue-heading">
+          <div>
+            <h3 id="batch-title">صف پردازش و نتیجه‌ها</h3>
+            <p id="batch-summary" role="status"></p>
+          </div>
+          <div class="batch-header-actions">
+            <button class="secondary-button" id="new-job" type="button" hidden>صف جدید</button>
+            {% if product %}<button class="text-button danger" id="delete-batch" type="button" hidden>حذف فایل‌های این صف</button>{% endif %}
+          </div>
+        </div>
+        <ol class="queue-list" id="batch-files" aria-label="وضعیت و نتیجهٔ هر فایل"></ol>
+        <p class="queue-message" id="batch-feedback" role="status" hidden></p>
+      </section>
+
+      <section class="progress-card" id="progress-card" hidden aria-live="polite">
+        <div class="progress-heading">
+          <div>
+            <span class="mini-label" id="active-file" dir="auto"></span>
+            <h3 id="stage-text">آماده‌سازی فایل</h3>
+          </div>
+          <div class="progress-number" id="progress-number">۰٪</div>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+        <div class="progress-stats">
+          <span id="time-position">در حال محاسبه مدت فایل...</span>
+          <span id="eta-text">زمان باقی‌مانده پس از شروع پردازش نمایش داده می‌شود</span>
+        </div>
+        <p class="live-preview" id="live-preview" dir="auto">مدل در حال آماده‌شدن است...</p>
+        <button class="text-button danger" type="button" id="cancel-button" hidden>لغو این فایل</button>
+      </section>
+
+      <section class="result-card" id="result-card" hidden>
+        <div class="result-header">
+          <div>
+            <span class="success-label">تکمیل شد</span>
+            <h3 id="result-title" dir="auto"></h3>
+            <p id="result-meta"></p>
+          </div>
+          <button class="secondary-button" id="copy-button" type="button">کپی متن</button>
+        </div>
+        <p class="queue-message" id="copy-feedback" role="status" hidden></p>
+        {% if product %}
+        <div class="result-media" id="result-media" hidden>
+          <span>فایل اصلی</span>
+          <audio id="result-audio" controls preload="metadata" hidden></audio>
+          <video id="result-video" controls preload="metadata" hidden></video>
+          <a class="text-button" id="media-download">دریافت فایل اصلی</a>
+        </div>
+        {% endif %}
+        <div class="transcript" id="transcript" dir="auto" tabindex="0"></div>
+        <div class="download-row">
+          <a class="download-button pdf" id="download-pdf" href="#">
+            <span class="download-icon">PDF</span>
+            <span><strong>دریافت PDF</strong><small>صفحه‌بندی‌شده و مناسب چاپ</small></span>
+          </a>
+          <a class="download-button markdown" id="download-md" href="#">
+            <span class="download-icon">MD</span>
+            <span><strong>دریافت Markdown</strong><small>متن ساختاریافته با تایم‌کد</small></span>
+          </a>
+        </div>
+      </section>
+
+      <section class="error-card" id="error-card" hidden role="alert">
+        <strong id="error-title">پردازش کامل نشد</strong>
+        <p id="error-message"></p>
+      </section>
+
+      {% if product %}
+      <details id="history-card" class="workspace-card setup-card history-card">
+        <summary>تاریخچهٔ متن‌ها</summary>
+        <p id="history-status" role="status"></p>
+        <ul class="queue-list" id="history-list"></ul>
+      </details>
+      {% endif %}
+      </div>
+
+      <footer>
+        {% if product %}
+        <button id="copy-diagnostics" class="text-button" type="button">کپی اطلاعات فنی</button>
+        {% else %}
+        <span>مدل قابل انتخاب · حالت CPU int8</span>
+        {% endif %}
+      </footer>
+    </main>
+    {% if product %}{% include "models.html" %}{% endif %}
+    <dialog id="help-dialog" class="glass popup" aria-labelledby="help-title">
+      <form method="dialog">
+        <div class="popup-heading">
+          <h2 id="help-title">راهنمای آوانویس</h2>
+          <button class="icon-button glass" type="submit" aria-label="بستن راهنما" autofocus>×</button>
+        </div>
+        <ol class="help-steps">
+          {% if product %}<li>از سایدبار، نوا یا جیوا را آماده کنید. برای نصب آفلاین می‌توانید بستهٔ ZIP مدل را انتخاب کنید.</li>{% endif %}
+          <li>یک یا چند فایل صوتی یا ویدیویی انتخاب کنید. اگر چند فایل دارید، با فلش‌ها ترتیب پردازش را مشخص کنید.</li>
+          <li>«شروع تبدیل به متن» را بزنید. متن هر فایل جداگانه قابل مشاهده، کپی و دریافت در قالب PDF یا Markdown است.</li>
+          {% if product %}<li>با بستن زبانه، پردازش ادامه پیدا می‌کند. برای بازگشت به نتیجه از آیکون AvaNevis استفاده کنید.</li>{% endif %}
+        </ol>
+        <button class="secondary-button glass" type="submit">بستن</button>
+      </form>
+    </dialog>
+    <dialog id="confirm-dialog" class="glass popup" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+      <form method="dialog">
+        <h2 id="confirm-title">تأیید درخواست</h2>
+        <p id="confirm-text"></p>
+        <div class="popup-actions">
+          <button class="secondary-button glass" type="submit" value="cancel" autofocus>انصراف</button>
+          <button id="confirm-submit" class="primary-button" type="submit" value="confirm">تأیید</button>
+        </div>
+      </form>
+    </dialog>
+    <script src="{{ url_for('static', filename='interface.js') }}" defer></script>
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+    {% if product %}<script src="{{ url_for('static', filename='setup.js') }}" type="module"></script>{% endif %}
+  </body>
+</html>

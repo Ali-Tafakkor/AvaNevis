@@ -1,0 +1,72 @@
+<dialog id="models" class="model-sidebar glass" aria-labelledby="models-title">
+  <header class="sidebar-heading">
+    <div>
+      <h2 id="models-title">مدل‌های تبدیل</h2>
+      <p>مدل را دانلود یا از فایل نصب کنید.</p>
+    </div>
+    <form method="dialog">
+      <button class="icon-button glass sidebar-close" type="submit" aria-label="بستن پنل مدل‌ها" autofocus>×</button>
+    </form>
+  </header>
+
+  <section id="setup-status" class="transfer-card" hidden>
+    <div class="transfer-heading">
+      <p id="setup-message" role="status"></p>
+      <strong id="setup-percent"></strong>
+    </div>
+    <progress id="setup-progress" value="0" max="100" aria-label="پیشرفت دانلود یا نصب مدل"></progress>
+    <p id="setup-bytes"></p>
+    <div class="setup-actions transfer-actions">
+      <button id="setup-pause" class="secondary-button glass" type="button" hidden>توقف موقت</button>
+      <button id="setup-resume" class="primary-button" type="button" hidden>ادامهٔ دانلود</button>
+      <button id="setup-cancel" class="text-button danger" type="button" hidden>لغو دانلود</button>
+    </div>
+    <p id="setup-control-feedback" role="status" hidden></p>
+  </section>
+
+  <div class="model-list">
+    {% for model in models | reverse %}
+      {% set package = catalog[model.key] %}
+      <details class="model-option" {% if loop.first and not model.available %}open{% endif %}>
+        <summary>
+          <strong>{{ 'نوا' if loop.first else 'جیوا توربو' }}</strong>
+          <span class="model-size">{{ package.gigabytes | string | replace('.', '٫') }} گیگابایت</span>
+          <span class="model-installed" data-installed="{{ model.key }}" {% if not model.available %}hidden{% endif %}>نصب شده</span>
+        </summary>
+        <div class="model-content">
+          <p>{{ 'مدل پیشنهادی برای گفتار فارسی' if loop.first else model.description }}</p>
+          {% if not model.available %}
+            <div class="setup-actions" data-model="{{ model.key }}">
+              {% if package.legacy %}<button class="primary-button" data-source="legacy" type="button">کپی مدل از نسخهٔ قبلی</button>{% endif %}
+              {% if package.nearby %}<button class="{{ 'secondary-button glass' if package.legacy else 'primary-button' }}" data-source="nearby" type="button">نصب از بستهٔ کنار نصب‌کننده</button>{% endif %}
+              {% if package.online %}<button class="{{ 'secondary-button glass' if package.nearby or package.legacy else 'primary-button' }}" data-source="online" type="button">دانلود مدل نوا</button>{% endif %}
+              <button class="{{ 'secondary-button glass' if package.online or package.nearby or package.legacy else 'primary-button' }}" data-source="upload" type="button">انتخاب فایل ZIP</button>
+              <input type="file" accept=".zip" hidden aria-label="فایل ZIP مدل">
+            </div>
+            {% if not package.online %}<p class="model-note">بستهٔ آفلاین <bdi>{{ package.archive }}</bdi></p>{% endif %}
+          {% endif %}
+          <a class="model-source" href="{{ package.source }}" target="_blank" rel="noopener noreferrer">سازنده و مجوز {{ package.license }}</a>
+        </div>
+      </details>
+    {% endfor %}
+  </div>
+
+  <details class="sidebar-details">
+    <summary>سخت‌افزار موردنیاز</summary>
+    <dl>
+      <dt>سیستم‌عامل</dt>
+      <dd>ویندوز ۱۰ یا ۱۱ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.</dd>
+      <dt>حداقل پیشنهادی</dt>
+      <dd>۸ گیگابایت رم و پردازندهٔ ۴ هسته‌ای در حد <bdi>Core i5-8250U</bdi> یا <bdi>Ryzen 5 2500U</bdi>.</dd>
+      <dt>برای فایل‌های طولانی</dt>
+      <dd>۱۶ گیگابایت رم و پردازندهٔ ۶ هسته‌ای یا سریع‌تر. تبدیل روی CPU انجام می‌شود.</dd>
+      <dt>فضای دیسک</dt>
+      <dd>۳ گیگابایت برای برنامه و دو مدل. واردکردن ZIP و نگهداری فایل‌های اصلی به فضای اضافه نیاز دارند.</dd>
+    </dl>
+  </details>
+  <details class="sidebar-details">
+    <summary>محل ذخیرهٔ مدل‌ها</summary>
+    <bdi dir="ltr" class="storage-path">{{ models_dir }}</bdi>
+    <p>با بستن زبانه، دانلود در پس‌زمینه ادامه دارد.</p>
+  </details>
+</dialog>
