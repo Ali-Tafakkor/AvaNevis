@@ -33,6 +33,9 @@ if (-not (Test-Path -LiteralPath $Python) -or -not (Test-Path -LiteralPath (Join
     Set-Content -LiteralPath (Join-Path $Runtime "python313._pth") -Encoding ASCII
 
 & $Python -c "import av, faster_whisper, flask, fpdf, httpx, huggingface_hub, pypdf, uharfbuzz, waitress"
+if ($LASTEXITCODE -eq 0) {
+    & $Python -c "from sherpa_onnx import OfflineRecognizer"
+}
 if ($LASTEXITCODE -ne 0) {
     $UvCommand = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue
     if (-not $UvCommand) {

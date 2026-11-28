@@ -7,7 +7,13 @@ AppId=WhisperLocal.Windows
 AppName=AvaNevis
 AppVersion={#ProductVersion}
 AppPublisher=AvaNevis
+#ifdef Pilot
+DefaultDirName={localappdata}\Programs\AvaNevisPilot
+UsePreviousAppDir=no
+UsePreviousTasks=no
+#else
 DefaultDirName={localappdata}\Programs\AvaNevis
+#endif
 DisableProgramGroupPage=yes
 DisableDirPage=no
 DisableWelcomePage=no
@@ -15,12 +21,20 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0
-#ifndef Pilot
+#ifdef Pilot
+AppMutex=Local\WhisperLocalPilotRunning
+#else
 AppMutex=Local\WhisperLocalProductRunning
 #endif
+CloseApplications=no
+RestartApplications=no
 UninstallDisplayIcon={app}\AvaNevis-Wave.ico
 OutputDir={#Destination}
+#ifdef Pilot
+OutputBaseFilename=AvaNevis-{#ProductVersion}-Windows-x64-Pilot-Setup
+#else
 OutputBaseFilename=AvaNevis-{#ProductVersion}-Windows-x64-Setup
+#endif
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
@@ -36,8 +50,8 @@ SelectDirLabel3=مدل‌ها در زیرپوشهٔ models همین مسیر ذ�
 SelectDirBrowseLabel=برای انتخاب پوشهٔ دیگر روی «تغییر…» بزنید.
 ButtonWizardBrowse=تغییر...
 ButtonBrowse=تغییر...
-DiskSpaceGBLabel=برای مدل‌ها حداکثر حدود ۲٫۵ گیگابایت فضا مورد نیاز است.%nبرای برنامه و هر دو مدل، ۳ گیگابایت فضای آزاد در نظر بگیرید.
-DiskSpaceMBLabel=برای مدل‌ها حداکثر حدود ۲٫۵ گیگابایت فضا مورد نیاز است.%nبرای برنامه و هر دو مدل، ۳ گیگابایت فضای آزاد در نظر بگیرید.
+DiskSpaceGBLabel=برای برنامه و هر سه مدل، ۴ گیگابایت فضای آزاد در نظر بگیرید.
+DiskSpaceMBLabel=برای برنامه و هر سه مدل، ۴ گیگابایت فضای آزاد در نظر بگیرید.
 SetupAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج» بزنید و سپس نصب را ادامه دهید.
 UninstallAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج» بزنید و سپس حذف را ادامه دهید.
 
@@ -47,10 +61,13 @@ Name: "desktop"; Description: "ساخت آیکون روی دسکتاپ"
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
-#ifndef Pilot
 [Icons]
+#ifdef Pilot
+Name: "{userprograms}\آوانویس"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"
+Name: "{userdesktop}\آوانویس"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"; Tasks: desktop
+#else
 Name: "{userprograms}\AvaNevis"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"
-Name: "{userdesktop}\AvaNevis {#ProductVersion}"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"; Tasks: desktop
+Name: "{userdesktop}\AvaNevis"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"; Tasks: desktop
 #endif
 
 #ifndef Pilot
@@ -68,7 +85,8 @@ var
 function HasNearbyModel: Boolean;
 begin
   Result := FileExists(AddBackslash(ExpandConstant('{src}')) + 'Nava-CT2-Windows.zip') or
-            FileExists(AddBackslash(ExpandConstant('{src}')) + 'Givia-Persian-Turbo-CT2-Windows.zip');
+            FileExists(AddBackslash(ExpandConstant('{src}')) + 'Givia-Persian-Turbo-CT2-Windows.zip') or
+            FileExists(AddBackslash(ExpandConstant('{src}')) + 'Shenava-Koochik-v1.0-ONNX-Windows.zip');
 end;
 
 procedure RemoveOldShortcut(const Link, Target: String);
@@ -107,11 +125,17 @@ begin
   if RefreshingInstalledProgram then begin
     RemoveReplacedSource('app');
     RemoveReplacedSource('model_setup');
+    RemoveReplacedSource('runtime_support');
+    RemoveReplacedSource('inference_worker');
+    RemoveReplacedSource('windows_update');
     RemoveReplacedSource('product_start');
   end;
-#ifndef Pilot
+#ifdef Pilot
+  RemoveOldShortcut(ExpandConstant('{userprograms}\AvaNevis Pilot 1.6.0.lnk'), ExpandConstant('{app}\AvaNevis.exe'));
+  RemoveOldShortcut(ExpandConstant('{userdesktop}\AvaNevis Pilot 1.6.0.lnk'), ExpandConstant('{app}\AvaNevis.exe'));
+#else
   if WizardIsTaskSelected('desktop') then begin
-    RemoveOldShortcut(ExpandConstant('{userdesktop}\AvaNevis.lnk'), ExpandConstant('{app}\AvaNevis.exe'));
+    RemoveOldShortcut(ExpandConstant('{userdesktop}\AvaNevis 1.5.0.lnk'), ExpandConstant('{app}\AvaNevis.exe'));
     RemoveOldShortcut(ExpandConstant('{userdesktop}\AvaNevis 1.3.lnk'), ExpandConstant('{app}\AvaNevis.exe'));
   end;
 #endif

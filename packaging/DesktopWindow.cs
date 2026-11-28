@@ -14,6 +14,7 @@ internal sealed class DesktopWindow : Form
     private readonly string profile;
     private readonly WebView2 view;
     private readonly System.Windows.Forms.Timer focusTimer;
+    private bool microphoneAllowed;
 
     public DesktopWindow(Uri address, string profile, EventWaitHandle focus)
     {
@@ -22,9 +23,11 @@ internal sealed class DesktopWindow : Form
         Text = "AvaNevis " + Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
+        AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(1100, 760);
         MinimumSize = new Size(370, 440);
+        WindowState = FormWindowState.Maximized;
         BackColor = Color.FromArgb(8, 26, 35);
 
         view = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = BackColor };
@@ -33,7 +36,7 @@ internal sealed class DesktopWindow : Form
         focusTimer.Tick += delegate
         {
             if (!focus.WaitOne(0)) return;
-            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Maximized;
             Activate();
         };
         focusTimer.Start();
@@ -48,7 +51,10 @@ internal sealed class DesktopWindow : Form
             if (IsDisposed) return;
             await view.EnsureCoreWebView2Async(browser);
             if (IsDisposed) return;
+            view.ZoomFactor = 1.0;
             view.CoreWebView2.WebMessageReceived += OnWebMessage;
+            view.CoreWebView2.PermissionRequested += OnPermissionRequest;
+            view.CoreWebView2.ProcessFailed += delegate { Launcher.NoteFault(profile, "webview_error"); };
             view.CoreWebView2.NavigationStarting += OnNavigation;
             view.CoreWebView2.NewWindowRequested += (sender, request) =>
             {
@@ -60,6 +66,7 @@ internal sealed class DesktopWindow : Form
         catch (Exception error)
         {
             if (IsDisposed) return;
+            Launcher.NoteFault(profile, "webview_error");
             try { File.AppendAllText(Path.Combine(profile, "launcher.log"), error.ToString() + Environment.NewLine); }
             catch (IOException) { }
             if (error is WebView2RuntimeNotFoundException)
@@ -98,6 +105,22 @@ internal sealed class DesktopWindow : Form
     {
         if (IsAppOrigin(message.Source) && message.WebMessageAsJson == "\"close-avanevis\"")
             BeginInvoke((Action)Close);
+    }
+
+    private void OnPermissionRequest(object sender, CoreWebView2PermissionRequestedEventArgs request)
+    {
+        if (request.PermissionKind != CoreWebView2PermissionKind.Microphone) return;
+        request.SavesInProfile = false;
+        request.State = CoreWebView2PermissionState.Deny;
+        if (!IsAppOrigin(request.Uri)) return;
+        if (!microphoneAllowed)
+        {
+            microphoneAllowed = MessageBox.Show(this,
+                "به آوانویس اجازه می‌دهید برای تبدیل در لحظه از میکروفون استفاده کند؟ پردازش صدا روی این رایانه انجام می‌شود.",
+                Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2,
+                MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign) == DialogResult.Yes;
+        }
+        if (microphoneAllowed) request.State = CoreWebView2PermissionState.Allow;
     }
 
     private void OnNavigation(object sender, CoreWebView2NavigationStartingEventArgs navigation)

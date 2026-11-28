@@ -2,7 +2,7 @@
   <header class="sidebar-heading">
     <div>
       <h2 id="models-title">تنظیمات</h2>
-      <p>مدل را دانلود یا از فایل نصب کنید.</p>
+      <p>مدل‌ها و منابع پردازش را تنظیم کنید.</p>
     </div>
     <form method="dialog">
       <button class="icon-button glass sidebar-close" type="submit" aria-label="بستن تنظیمات" autofocus>×</button>
@@ -13,6 +13,7 @@
     <div class="transfer-heading">
       <p id="setup-message" role="status"></p>
       <strong id="setup-percent"></strong>
+      <button id="setup-dismiss" class="icon-button glass" type="button" aria-label="بستن پیام مدل" hidden>×</button>
     </div>
     <progress id="setup-progress" value="0" max="100" aria-label="پیشرفت دانلود یا نصب مدل"></progress>
     <p id="setup-bytes"></p>
@@ -27,14 +28,14 @@
   <div class="model-list">
     {% for model in models | reverse %}
       {% set package = catalog[model.key] %}
-      <details class="model-option" {% if loop.first and not model.available %}open{% endif %}>
+      <details class="model-option" {% if model.key == 'nava-ct2' and not model.available %}open{% endif %}>
         <summary>
-          <strong>{{ 'نوا' if loop.first else 'جیوا توربو' }}</strong>
+          <strong>{{ model.short_label }}</strong>
           <span class="model-size">{{ package.gigabytes | string | replace('.', '٫') }} گیگابایت</span>
           <span class="model-installed" data-installed="{{ model.key }}" {% if not model.available %}hidden{% endif %}>نصب شده</span>
         </summary>
         <div class="model-content">
-          <p>{{ 'مدل پیشنهادی برای گفتار فارسی' if loop.first else model.description }}</p>
+          <p>{{ model.description }}</p>
           <div class="setup-actions" data-model="{{ model.key }}" data-ready="{{ 'true' if model.available else 'false' }}">
             {% if not model.available %}
               {% if package.legacy %}<button class="primary-button" data-source="legacy" type="button">کپی مدل از نسخهٔ قبلی</button>{% endif %}
@@ -57,6 +58,50 @@
 
   <a class="model-source" href="{{ github_model_release }}" target="_blank" rel="noopener noreferrer">صفحهٔ عمومی بسته‌های مدل در گیت‌هاب</a>
 
+  <details class="sidebar-details" id="performance-settings">
+    <summary>منابع و شیوهٔ اجرا</summary>
+    <form id="performance-form" data-cpu-only-model="{{ cpu_only_model }}">
+      <p id="performance-resources" class="field-hint" role="status"></p>
+      <p id="performance-graphics" class="field-hint" role="status"></p>
+      <a id="performance-cuda-guide" class="model-source" href="https://docs.nvidia.com/cuda/archive/12.8.1/cuda-installation-guide-microsoft-windows/index.html#install-the-cuda-software" target="_blank" rel="noopener noreferrer" hidden>راهنمای رسمی نصب CUDA 12 برای ویندوز</a>
+      <label for="performance-threads">رشته‌های پردازنده</label>
+      <select id="performance-threads">
+        <option value="0">خودکار</option>
+      </select>
+      <p class="field-hint">سقف رشته‌ها از تعداد پردازنده‌های منطقی و رم دستگاه محاسبه می‌شود. رشته‌های کمتر فضای بیشتری برای کار هم‌زمان باقی می‌گذارد. تنظیم جدید در تبدیل بعدی اعمال می‌شود.</p>
+      <label><input id="performance-gpu" type="checkbox" disabled> اجازهٔ استفاده از گرافیک برای مدل‌های سریع‌تر در آزمون</label>
+      <div class="setup-actions">
+        <button class="secondary-button glass" id="performance-benchmark" type="button" disabled>سنجش CPU و GPU با مدل انتخابی</button>
+        <button class="primary-button" id="performance-save" type="submit">ذخیرهٔ تنظیمات</button>
+        <button class="secondary-button glass" id="performance-report" type="button" hidden>گزارش فنی گرافیک</button>
+      </div>
+      <p id="performance-feedback" role="status"></p>
+    </form>
+  </details>
+
+  <details class="sidebar-details" id="update-settings">
+    <summary>به‌روزرسانی برنامه</summary>
+    <p id="update-current" class="field-hint"></p>
+    <p id="update-status" role="status"></p>
+    <p id="update-notes" hidden></p>
+    <progress id="update-progress" max="100" hidden aria-label="پیشرفت دریافت نصب‌کننده"></progress>
+    <div class="setup-actions">
+      <button class="secondary-button glass" id="update-check" type="button">بررسی نسخهٔ جدید در گیت‌هاب</button>
+      <button class="primary-button" id="update-install" type="button" hidden>دریافت نسخهٔ جدید</button>
+      <button class="secondary-button glass" id="update-cancel" type="button" hidden>لغو دریافت</button>
+    </div>
+  </details>
+
+  <details class="sidebar-details" id="support-settings">
+    <summary>پشتیبانی</summary>
+    <div class="setup-actions">
+      <button id="open-manual-report" class="secondary-button glass" type="button">ارسال گزارش فنی</button>
+      <button id="open-feedback" class="secondary-button glass" type="button">ارسال نظرات و پیشنهادات</button>
+      <button id="open-fault-report" class="text-button" type="button" hidden>مشاهدهٔ گزارش در انتظار</button>
+    </div>
+    <p id="support-feedback" role="status"></p>
+  </details>
+
   <details class="sidebar-details">
     <summary>سخت‌افزار موردنیاز</summary>
     <dl>
@@ -65,9 +110,9 @@
       <dt>حداقل پیشنهادی</dt>
       <dd>۸ گیگابایت رم و پردازندهٔ ۴ هسته‌ای در حد <bdi>Core i5-8250U</bdi> یا <bdi>Ryzen 5 2500U</bdi>.</dd>
       <dt>برای فایل‌های طولانی</dt>
-      <dd>۱۶ گیگابایت رم و پردازندهٔ ۶ هسته‌ای یا سریع‌تر. تبدیل روی CPU انجام می‌شود.</dd>
+      <dd>۱۶ گیگابایت رم و پردازندهٔ ۶ هسته‌ای یا سریع‌تر. گرافیک سازگار را می‌توانید در بخش منابع آزمایش کنید.</dd>
       <dt>فضای دیسک</dt>
-      <dd>۳ گیگابایت برای برنامه و دو مدل. واردکردن ZIP و نگهداری فایل‌های اصلی به فضای اضافه نیاز دارند.</dd>
+      <dd>۴ گیگابایت برای برنامه و هر سه مدل. واردکردن ZIP و نگهداری فایل‌های اصلی به فضای اضافه نیاز دارند.</dd>
     </dl>
   </details>
   <details class="sidebar-details">

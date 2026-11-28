@@ -7,11 +7,14 @@ const percent = document.querySelector("#setup-percent");
 const pause = document.querySelector("#setup-pause");
 const resume = document.querySelector("#setup-resume");
 const cancel = document.querySelector("#setup-cancel");
+const dismiss = document.querySelector("#setup-dismiss");
 const feedback = document.querySelector("#setup-control-feedback");
 const numbers = new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 1 });
 let busy = false;
 let submitting = false;
 let current = null;
+let dismissedError = "";
+let requestNumber = 0;
 let pollTimer;
 
 function setBusy(value) {
@@ -31,15 +34,23 @@ function showStatus(text, value, received = 0, total = 0) {
   bytes.textContent = total ? `${numbers.format(received / scale)} از ${numbers.format(total / scale)} ${unit}` : "";
 }
 
+function errorKey(state) {
+  return JSON.stringify([state.key, state.source, state.message]);
+}
+
 function render(state) {
   current = state;
   const online = state.source === "online" || state.source === "github";
   const working = state.state === "working";
-  const resumable = state.state === "paused" || (state.state === "error" && state.retryable !== false);
+  const error = state.state === "error";
+  const resumable = state.state === "paused" || (error && state.retryable !== false);
+  const dismissed = error && dismissedError === errorKey(state);
   const finished = ["idle", "ready"].includes(state.state);
   const focusedTransfer = statusPanel.contains(document.activeElement);
-  if (finished) statusPanel.hidden = true;
-  else showStatus(state.message, state.progress, state.received, state.total);
+  if (!error) dismissedError = "";
+  if (finished || (dismissed && !(online && resumable))) statusPanel.hidden = true;
+  else showStatus(dismissed ? "" : state.message, state.progress, state.received, state.total);
+  dismiss.hidden = !error || dismissed;
   setBusy(working);
   pause.hidden = !online || !working || Boolean(state.action);
   resume.hidden = !online || !resumable;
@@ -60,20 +71,23 @@ function render(state) {
 }
 
 async function poll() {
+  const number = requestNumber;
   try {
     const response = await fetch("/api/setup");
     if (!response.ok) throw new Error();
     const state = await response.json();
-    if (submitting) return;
+    if (submitting || number !== requestNumber) return;
     render(state);
   } catch {
-    if (!submitting) pollTimer = setTimeout(poll, 1800);
+    if (!submitting && number === requestNumber) pollTimer = setTimeout(poll, 1800);
   }
 }
 
 async function control(action) {
   if (!current?.key || submitting) return;
   clearTimeout(pollTimer);
+  requestNumber += 1;
+  dismissedError = "";
   submitting = true;
   for (const button of [pause, resume, cancel]) button.disabled = true;
   feedback.hidden = true;
@@ -97,28 +111,32 @@ async function control(action) {
 function start(key, source, archive) {
   if (busy) return;
   clearTimeout(pollTimer);
+  requestNumber += 1;
+  dismissedError = "";
+  current = null;
   submitting = true;
   setBusy(true);
   feedback.hidden = true;
+  dismiss.hidden = true;
   for (const button of [pause, resume, cancel]) button.hidden = true;
   showStatus("در حال آماده‌سازی…", 0);
   statusPanel.scrollIntoView({ block: "nearest" });
   const request = new XMLHttpRequest();
   request.open("POST", `/api/setup?key=${encodeURIComponent(key)}&source=${source}`);
   request.responseType = "json";
-  const connectionError = () => {
+  const requestError = (text) => {
     submitting = false;
     setBusy(false);
-    showStatus("ارتباط با برنامه قطع شد. دوباره تلاش کنید.", 0);
+    showStatus(text, 0);
+    dismiss.hidden = false;
   };
-  request.onerror = connectionError;
+  request.onerror = () => requestError("ارتباط با برنامه قطع شد. دوباره تلاش کنید.");
   request.onload = () => {
     submitting = false;
     if (request.status === 202) {
       poll();
     } else {
-      setBusy(false);
-      showStatus(request.response?.error || "آماده‌سازی شروع نشد. دوباره تلاش کنید.", 0);
+      requestError(request.response?.error || "آماده‌سازی شروع نشد. دوباره تلاش کنید.");
     }
   };
   if (archive) {
@@ -133,6 +151,16 @@ function start(key, source, archive) {
   }
 }
 
+dismiss.addEventListener("click", () => {
+  if (current?.state === "error") {
+    dismissedError = errorKey(current);
+    render(current);
+  } else {
+    statusPanel.hidden = true;
+  }
+  if (!statusPanel.hidden && !resume.hidden) resume.focus();
+  else document.querySelector(".sidebar-close").focus();
+});
 pause.addEventListener("click", () => control("pause"));
 resume.addEventListener("click", () => control("resume"));
 cancel.addEventListener("click", async () => {

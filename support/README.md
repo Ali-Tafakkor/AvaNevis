@@ -1,0 +1,52 @@
+# دریافت خصوصی گزارش‌های آوانویس
+
+کلاینت گزارش را پس از تأیید همان کاربر به مسیر HTTPS می‌فرستد. دریافت‌کننده فقط فیلدهای فنی تعریف‌شده را می‌پذیرد. گزارش‌ها در پایگاه خصوصی D1 ذخیره می‌شوند. کاربر برای ارسال به حساب گیت‌هاب نیاز ندارد. مسیر HTTP فقط دریافت دارد و خواندن گزارش‌ها از حساب مالک Cloudflare انجام می‌شود.
+
+Worker با نام `avanevis-report-intake` و پایگاه `avanevis-reports` در طرح رایگان راه‌اندازی شده‌اند. پذیرش گزارش جدید به ۱۲۰ مورد در ۲۴ ساعت محدود است و ارسال دوبارهٔ یک شناسه، گزارش را دوباره ذخیره نمی‌کند.
+
+گزارش دستی آوانویس از ۱٫۶٫۳ با کد `manual_report` ثبت می‌شود. نظرات و پیشنهادات از ۱٫۶٫۴ با کد `feedback` و فیلد `message` تا سقف ۵۰۰ نویسه ثبت می‌شوند. برای پذیرش هر دو، نسخهٔ فعلی `intake.mjs` را روی Worker مستقر کنید. هر دو نوع گزارش از همان مسیر به همان جدول خصوصی `reports` می‌رسند.
+
+از ۱٫۷٫۱، گزارش‌های گرافیک می‌توانند فیلد اختیاری `graphics` داشته باشند. این فیلد شامل وضعیت و مرحلهٔ آزمون، علت دسته‌بندی‌شده، نام کارت NVIDIA، نسخهٔ درایور، حافظهٔ گرافیکی، نوع پردازش و زمان‌های موجود CPU و CUDA است. گزارش خروج غیرمنتظره می‌تواند مرحلهٔ آخر و کد خروج را هم داشته باشد. در گزارش دستی، آخرین سنجش ثبت‌شده یا نتیجهٔ تشخیص اولیه درج می‌شود. گزارش گرافیک فقط داده‌های فنی پیش‌نمایش‌شده را ارسال می‌کند. اگر Worker قدیمی قالب جدید را با پاسخ ۴۰۰ رد کند، کلاینت همان اطلاعات و همان شناسه را در پیام ماشین‌خوان با پیشوند `gpu-diagnostic:` می‌فرستد. در صورت نیاز به رعایت سقف پیام، شمارهٔ خط و نام فایل کد از نسخهٔ فشرده کنار گذاشته می‌شوند. Worker تازه قالب‌های قدیمی را هم می‌پذیرد و جدول D1 به مهاجرت نیاز ندارد.
+
+حذف زمان‌بندی‌شده در استقرار فعلی فعال نیست. فعال‌سازی پاک‌سازی روزانهٔ گزارش‌های قدیمی‌تر از ۳۰ روز به تأیید مالک نیاز دارد.
+
+از پوشهٔ `support` و با حساب مالک، پایگاه را ایجاد کنید. فایل `wrangler.example.toml` را به `wrangler.toml` کپی کنید و شناسهٔ پایگاه را جایگزین کنید.
+
+```powershell
+npx wrangler d1 create avanevis-reports
+npx wrangler d1 execute avanevis-reports --remote --file schema.sql
+npx wrangler deploy
+```
+
+نشانی `https://<worker-host>/v1/reports` را برای ساخت بسته به `packaging/build_windows.py --report-url` بدهید. برای آزمون ایزوله می‌توان همان نشانی را با `WHISPER_REPORT_URL` تنظیم کرد. برنامه در نبود نشانی، ذخیرهٔ دستی گزارش را ارائه می‌کند.
+
+مالک می‌تواند آخرین گزارش‌ها را از D1 Dashboard یا با این پرس‌وجو بخواند.
+
+```powershell
+npx wrangler d1 execute avanevis-reports --remote --command "SELECT received_at, body FROM reports ORDER BY received_at DESC LIMIT 20;"
+```
+
+برای مرور خطاهای گرافیکی می‌توانید این پرس‌وجو را در کنسول D1 اجرا کنید.
+
+```sql
+WITH diagnostics AS (
+  SELECT received_at, body,
+    CASE
+      WHEN json_type(body, '$.graphics') = 'object' THEN body
+      WHEN substr(json_extract(body, '$.message'), 1, 15) = 'gpu-diagnostic:'
+        THEN substr(json_extract(body, '$.message'), 16)
+    END AS details
+  FROM reports
+)
+SELECT received_at,
+       json_extract(body, '$.version') AS version,
+       json_extract(CASE WHEN json_valid(details) THEN details END, '$.model') AS model,
+       json_extract(CASE WHEN json_valid(details) THEN details END, '$.device') AS device,
+       json_extract(CASE WHEN json_valid(details) THEN details END, '$.graphics.stage') AS stage,
+       json_extract(CASE WHEN json_valid(details) THEN details END, '$.graphics.reason') AS reason,
+       json_extract(CASE WHEN json_valid(details) THEN details END, '$.exit_code') AS exit_code
+FROM diagnostics
+WHERE json_valid(details)
+ORDER BY received_at DESC
+LIMIT 20;
+```

@@ -1,0 +1,206 @@
+"""Download verified AvaNevis releases from the public distribution repository."""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+
+from runtime_support import MIB, read_json
+
+
+REPOSITORY = "Ali-Tafakkor/AvaNevis-Downloads"
+API = f"https://api.github.com/repos/{REPOSITORY}/releases"
+DOWNLOAD = f"https://github.com/{REPOSITORY}/releases/download/"
+HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
+MAX_BYTES = 350 * MIB
+STATUS = {
+    "success": "به‌روزرسانی نصب شد.",
+    "failed": "نصب به‌روزرسانی کامل نشد. بعداً دوباره تلاش کنید.",
+    "reboot": "برای تکمیل نصب، ویندوز را دوباره راه‌اندازی کنید.",
+}
+
+
+class UpdateError(Exception):
+    pass
+
+
+def version_tuple(value: str) -> tuple[int, int, int]:
+    if not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value):
+        raise ValueError("Invalid release version")
+    return tuple(map(int, value.split(".")))
+
+
+def candidate(release: dict, current: str, pilot: bool) -> dict | None:
+    if not isinstance(release, dict) or release.get("draft") or (release.get("prerelease") and not pilot):
+        return None
+    tag = release.get("tag_name")
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        return None
+    try:
+        version = tag[1:]
+        if version_tuple(version) <= version_tuple(current):
+            return None
+    except ValueError:
+        return None
+    name = f"AvaNevis-{version}-Windows-x64-{'Pilot-' if pilot else ''}Setup.exe"
+    url = f"{DOWNLOAD}{tag}/{name}"
+    for asset in release.get("assets", []):
+        if asset.get("name") != name or asset.get("browser_download_url") != url:
+            continue
+        size = asset.get("size")
+        if type(size) is not int or not 0 < size <= MAX_BYTES:
+            return None
+        digest = re.fullmatch(r"sha256:([0-9a-f]{64})", str(asset.get("digest", "")).lower())
+        if digest:
+            return {"version": version, "url": url, "size": size, "sha256": digest[1],
+                    "notes": str(release.get("body") or "")[:2400]}
+    return None
+
+
+def download_update(client: httpx.Client, item: dict, destination: Path, cancelled: threading.Event, progress) -> None:
+    partial = destination.with_suffix(".part")
+    url = item["url"]
+    try:
+        for _ in range(5):
+            parsed = urlsplit(url)
+            if (parsed.scheme != "https" or parsed.hostname not in HOSTS or parsed.port not in (None, 443)
+                    or parsed.username or parsed.password):
+                raise UpdateError("نشانی دریافت فایل به‌روزرسانی معتبر نیست.")
+            with client.stream("GET", url, follow_redirects=False) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    url = urljoin(url, response.headers.get("Location", ""))
+                    continue
+                response.raise_for_status()
+                digest = hashlib.sha256()
+                received = 0
+                with partial.open("wb") as write:
+                    for block in response.iter_bytes(256 * 1024):
+                        if cancelled.is_set():
+                            raise UpdateError("دریافت به‌روزرسانی لغو شد.")
+                        received += len(block)
+                        if received > item["size"]:
+                            raise UpdateError("اندازهٔ فایل دریافتی با انتشار مطابقت ندارد.")
+                        digest.update(block)
+                        write.write(block)
+                        progress(received)
+                    write.flush()
+                    os.fsync(write.fileno())
+                if cancelled.is_set():
+                    raise UpdateError("دریافت به‌روزرسانی لغو شد.")
+                if received != item["size"] or digest.hexdigest() != item["sha256"]:
+                    raise UpdateError("بررسی اندازه یا چک‌سام فایل به‌روزرسانی ناموفق بود.")
+                partial.replace(destination)
+                return
+        raise UpdateError("گیت‌هاب مسیر قابل‌استفاده‌ای برای دریافت فایل نداد.")
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+class WindowsUpdate:
+    def __init__(self, root: Path, install: Path, version: str, pilot: bool):
+        self.root = root
+        self.install = install
+        self.version = version
+        self.pilot = pilot
+        self.folder = root / "updates"
+        self.setup = self.folder / "setup.exe"
+        self.lock = threading.RLock()
+        self.cancelled = threading.Event()
+        self.item: dict | None = None
+        self.state = "idle"
+        self.message = ""
+        self.received = 0
+        self.result = ""
+        try:
+            self.setup.with_suffix(".part").unlink(missing_ok=True)
+            self.result = STATUS.get((self.folder / "result.txt").read_text(encoding="ascii").strip(), "")
+            (self.folder / "result.txt").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def public(self) -> dict:
+        with self.lock:
+            return {"state": self.state, "message": self.message, "result": self.result,
+                    "received": self.received, "current": self.version,
+                    **({key: self.item[key] for key in ("version", "size", "notes")} if self.item else {})}
+
+    def check(self) -> None:
+        with self.lock:
+            if self.state in {"checking", "downloading", "installing"}:
+                raise UpdateError("یک عملیات به‌روزرسانی در جریان است.")
+            self.state, self.message, self.item = "checking", "", None
+        threading.Thread(target=self._check, name="update-check", daemon=True).start()
+
+    def _check(self) -> None:
+        try:
+            with httpx.Client(timeout=12, follow_redirects=False, headers={"Accept": "application/vnd.github+json",
+                                                                         "User-Agent": "AvaNevis-Updater"}) as client:
+                url = f"{API}?per_page=20" if self.pilot else f"{API}/latest"
+                response = client.get(url)
+                if response.status_code == 404 and not self.pilot:
+                    releases = []
+                else:
+                    response.raise_for_status()
+                    releases = response.json() if self.pilot else [response.json()]
+                items = [item for release in releases if (item := candidate(release, self.version, self.pilot))]
+            with self.lock:
+                self.item = max(items, key=lambda item: version_tuple(item["version"])) if items else None
+                self.state = "available" if self.item else "current"
+                self.message = "" if self.item else "نسخهٔ جدیدِ قابل نصب برای این نسخه پیدا نشد."
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+            with self.lock:
+                self.state, self.message = "error", "بررسی انتشارهای گیت‌هاب ممکن نشد. بعداً دوباره تلاش کنید."
+
+    def start_download(self) -> None:
+        with self.lock:
+            if not self.item or self.state not in {"available", "error", "ready"}:
+                raise UpdateError("ابتدا وجود نسخهٔ جدید را بررسی کنید.")
+            self.state, self.message, self.received = "downloading", "", 0
+            self.cancelled.clear()
+            item = self.item.copy()
+        threading.Thread(target=self._download, args=(item,), name="update-download", daemon=True).start()
+
+    def _download(self, item: dict) -> None:
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            if shutil.disk_usage(self.folder).free < item["size"] + 64 * MIB:
+                raise UpdateError("برای دریافت نصب‌کننده فضای دیسک کافی نیست.")
+            with httpx.Client(timeout=httpx.Timeout(45, connect=10), headers={"User-Agent": "AvaNevis-Updater"}) as client:
+                download_update(client, item, self.setup, self.cancelled, self._progress)
+            with self.lock:
+                self.state = "ready"
+        except (UpdateError, OSError, httpx.HTTPError) as error:
+            with self.lock:
+                self.state = "available" if self.cancelled.is_set() else "error"
+                self.message = str(error) if isinstance(error, UpdateError) else "دریافت نصب‌کننده کامل نشد. دوباره تلاش کنید."
+
+    def _progress(self, received: int) -> None:
+        with self.lock:
+            self.received = received
+
+    def begin_install(self) -> None:
+        with self.lock:
+            if self.state != "ready" or not self.item:
+                raise UpdateError("نصب‌کننده هنوز آماده نیست.")
+            try:
+                if shutil.disk_usage(self.install).free < 500 * MIB:
+                    raise UpdateError("برای نصب نسخهٔ تازه فضای دیسک کافی نیست.")
+                supervisor = read_json(self.root / "diagnostics/session.json")["pid"]
+                desktop = int((self.root / "desktop-pid").read_text(encoding="ascii").strip())
+                runner = self.folder / "AvaNevis-Update.exe"
+                shutil.copyfile(self.install / "AvaNevis-Update.exe", runner)
+                subprocess.Popen([
+                    str(runner), str(self.install), str(self.root), self.item["version"], self.item["sha256"],
+                    str(supervisor), str(desktop),
+                ], cwd=self.folder, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                   env={key: value for key, value in os.environ.items() if key != "WHISPER_LAUNCH_TOKEN"})
+            except (OSError, KeyError, ValueError) as error:
+                raise UpdateError("راه‌اندازی نصب‌کننده از پنجرهٔ آوانویس ممکن نشد.") from error
+            self.state = "installing"

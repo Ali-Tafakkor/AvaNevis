@@ -12,6 +12,8 @@ from pathlib import Path
 
 import httpx
 
+from runtime_support import SHENAVA_MODEL_KEY
+
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 BLOCK = 1024 * 1024
@@ -48,6 +50,17 @@ CATALOG = {
             "preprocessor_config.json": (340, "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"),
             "tokenizer.json": (3931381, "826d9a9e02130598d138f73598bc96821d9e05b0ef7e99f03fe9a4bcedaf6c77"),
             "vocabulary.json": (1119981, "697ee5a65726e46b4d294d1a243d98e1878f5d81caba17891b1c5ebab7a912a9"),
+        },
+    },
+    SHENAVA_MODEL_KEY: {
+        "archive": "Shenava-Koochik-v1.0-ONNX-Windows.zip",
+        "url": "https://huggingface.co/Reza2kn/Shenava-Koochik-v1.0-sherpa-onnx/resolve/8ec923790853cc3e516cbca048dfb8a5b10592d5/",
+        "source": "https://huggingface.co/Reza2kn/Shenava-Koochik-v1.0-sherpa-onnx",
+        "license": "Apache 2.0",
+        "files": {
+            "model.onnx": (458819249, "6a564b5541920ce1c37bbc91d22e4b3a6838648b9b327eb88997e8db1f90950d"),
+            "tokens.txt": (12236, "8e192963f6e666dfa5721e5cbd4710bc1ef592460a45f08cefc94b2db16a6954"),
+            "LICENSE": (11358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
         },
     },
 }
@@ -166,11 +179,11 @@ class ModelSetup:
                 "gigabytes": round(sum(size for size, _ in info["files"].values()) / DISPLAY_GB, 2),
                 "required_gb": round((sum(size for size, _ in info["files"].values()) + HEADROOM) / DISPLAY_GB, 1),
             }
-            for key, info in CATALOG.items()
+            for key, info in CATALOG.items() if key in self.paths
         }
 
     def start(self, key, source, upload=None):
-        if key not in CATALOG or source not in DOWNLOAD_SOURCES | {"nearby", "upload", "legacy"}:
+        if key not in self.paths or key not in CATALOG or source not in DOWNLOAD_SOURCES | {"nearby", "upload", "legacy"}:
             raise SetupError("بستهٔ مدل معتبر نیست.")
         archive = self.nearby(key) if source == "nearby" else None
         legacy = self.legacy_model(key) if source == "legacy" else None
@@ -203,7 +216,7 @@ class ModelSetup:
             if upload:
                 archive = target.parent / f".{target.name}.upload.zip"
                 upload.save(archive)
-            self.worker.submit(self.install, info, target, staging, archive, legacy, upload is not None, source)
+            self.worker.submit(self.install, key, target, staging, archive, legacy, upload is not None, source)
         except Exception as exc:
             if upload and archive is not None:
                 archive.unlink(missing_ok=True)
@@ -213,7 +226,8 @@ class ModelSetup:
                 logger.exception("Could not stage model package")
             raise SetupError(message) from exc
 
-    def install(self, info, target, staging, archive, legacy, uploaded, source):
+    def install(self, key, target, staging, archive, legacy, uploaded, source):
+        info = CATALOG[key]
         total = sum(size for size, _ in info["files"].values())
         completed = 0
         copying = archive is not None or legacy is not None
@@ -265,7 +279,7 @@ class ModelSetup:
                         report(completed)
             verifying_runtime = True
             self.update(message="در حال بررسی اجرای مدل روی این رایانه…")
-            self.validate(staging)
+            self.validate(staging, key)
             with self.lock:
                 if self.requested_action is not None:
                     raise TransferInterrupted()

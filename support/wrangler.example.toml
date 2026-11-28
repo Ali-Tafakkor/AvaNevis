@@ -1,0 +1,18 @@
+name = "avanevis-report-intake"
+main = "intake.mjs"
+compatibility_date = "2026-11-27"
+
+[[d1_databases]]
+binding = "REPORTS"
+database_name = "avanevis-reports"
+database_id = "REPLACE_WITH_PRIVATE_D1_DATABASE_ID"
+
+[[ratelimits]]
+name = "CLIENT_LIMIT"
+namespace_id = "1001"
+simple = { limit = 6, period = 60 }
+
+[[ratelimits]]
+name = "INTAKE_LIMIT"
+namespace_id = "1002"
+simple = { limit = 90, period = 60 }

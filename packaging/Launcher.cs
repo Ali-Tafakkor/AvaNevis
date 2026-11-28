@@ -9,19 +9,33 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.7.2")]
+
 internal static class Launcher
 {
+#if AVANEVIS_PILOT
+    private const string ProfileName = "WhisperLocalPilot";
+#else
+    private const string ProfileName = "WhisperLocal";
+#endif
     [STAThread]
     private static int Main(string[] args)
     {
         string root = Environment.GetEnvironmentVariable("WHISPER_PRODUCT_HOME");
         if (String.IsNullOrWhiteSpace(root))
-            root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WhisperLocal");
+            root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), ProfileName);
         bool noBrowser = Array.IndexOf(args, "--no-browser") >= 0;
+        AppDomain.CurrentDomain.UnhandledException += delegate { NoteFault(root, "desktop_error"); };
 
         try
         {
             Directory.CreateDirectory(root);
+            if (UpdateInProgress(root))
+            {
+                if (!noBrowser)
+                    MessageBox.Show("نصب نسخهٔ تازه در جریان است. آوانویس پس از پایان نصب باز می‌شود.", "AvaNevis");
+                return 0;
+            }
             string key = "Local\\WhisperLocalLauncher-" + WindowsIdentity.GetCurrent().User.Value;
             string address;
             EventWaitHandle focus = null;
@@ -61,6 +75,7 @@ internal static class Launcher
         }
         catch (Exception error)
         {
+            NoteFault(root, "desktop_error");
             try { File.AppendAllText(Path.Combine(root, "launcher.log"), error.ToString() + Environment.NewLine); }
             catch (IOException) { }
             if (!noBrowser)
@@ -71,11 +86,50 @@ internal static class Launcher
         }
     }
 
+    private static bool UpdateInProgress(string root)
+    {
+        try
+        {
+            string folder = Path.Combine(root, "updates");
+            int pid;
+            if (!Int32.TryParse(File.ReadAllText(Path.Combine(folder, "apply.pid")), out pid) || pid <= 0) return false;
+            using (var process = Process.GetProcessById(pid))
+                return !process.HasExited && String.Equals(process.MainModule.FileName,
+                    Path.Combine(folder, "AvaNevis-Update.exe"), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (IOException) { return false; }
+        catch (ArgumentException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+    }
+
+    internal static void NoteFault(string root, string code)
+    {
+        try
+        {
+            string directory = Path.Combine(root, "diagnostics");
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(Path.Combine(directory, "native-" + Guid.NewGuid().ToString("N") + ".txt"), code);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
     private static void RunDesktopWindow(string address, string root, EventWaitHandle focus)
     {
+        string marker = Path.Combine(root, "desktop-pid");
+        try { File.WriteAllText(marker, Process.GetCurrentProcess().Id.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new DesktopWindow(new Uri(address), root, focus));
+        try { Application.Run(new DesktopWindow(new Uri(address), root, focus)); }
+        finally
+        {
+            try { File.Delete(marker); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     private static string Hash(string value)
@@ -97,6 +151,9 @@ internal static class Launcher
         settings.UseShellExecute = false;
         settings.CreateNoWindow = true;
         settings.EnvironmentVariables["WHISPER_PRODUCT_HOME"] = root;
+#if AVANEVIS_PILOT
+        settings.EnvironmentVariables["AVANEVIS_PILOT"] = "1";
+#endif
         settings.EnvironmentVariables["WHISPER_PRODUCT_VERSION"] = Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
         settings.EnvironmentVariables["HF_HUB_DISABLE_TELEMETRY"] = "1";
         settings.EnvironmentVariables["WHISPER_LAUNCH_TOKEN"] = Token();

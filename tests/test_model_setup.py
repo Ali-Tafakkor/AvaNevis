@@ -55,7 +55,7 @@ class ModelSetupTests(unittest.TestCase):
                     streamed.clear()
                     proceed.clear()
                     target = root / action / key
-                    setup = ModelSetup({key: target}, lambda _: None)
+                    setup = ModelSetup({key: target}, lambda _path, _key: None)
                     setup.start(key, "online")
                     try:
                         self.assertTrue(streamed.wait(5))
@@ -101,7 +101,8 @@ class ModelSetupTests(unittest.TestCase):
             root = Path(temporary)
             target = root / "models" / key
 
-            def verify(staging):
+            def verify(staging, model_key):
+                self.assertEqual(model_key, key)
                 self.assertFalse(target.exists())
                 self.assertEqual((staging / "model.bin").read_bytes(), contents)
 
@@ -142,7 +143,7 @@ class ModelSetupTests(unittest.TestCase):
             "model_setup.online_client", side_effect=lambda: httpx.Client(transport=httpx.MockTransport(serve), follow_redirects=True)
         ):
             target = Path(temporary) / key
-            setup = ModelSetup({key: target}, lambda _: None)
+            setup = ModelSetup({key: target}, lambda _path, _key: None)
             setup.start(key, "github")
             setup.worker.shutdown(wait=True)
             self.assertEqual(setup.status()["state"], "ready", setup.status())
@@ -160,7 +161,7 @@ class ModelSetupTests(unittest.TestCase):
                 )
             ):
                 target = Path(temporary) / key
-                setup = ModelSetup({key: target}, lambda _: None)
+                setup = ModelSetup({key: target}, lambda _path, _key: None)
                 setup.start(key, kind)
                 setup.worker.shutdown(wait=True)
                 status = setup.status()

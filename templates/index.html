@@ -14,7 +14,7 @@
     {% endif %}
   </head>
   <body>
-    <canvas class="background-wave" data-pattern="{{ url_for('static', filename='eslimi.jpg') }}" aria-hidden="true"></canvas>
+    <canvas class="background-wave" data-quality="{{ visual_quality }}" data-pattern="{{ url_for('static', filename='eslimi.jpg') }}" aria-hidden="true"></canvas>
     <main class="shell">
       <header class="topbar glass">
         <div class="brand">
@@ -129,6 +129,15 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 7 7-7 7"/></svg>
           </button>
         </form>
+        {% if product %}
+        <button class="secondary-button glass" id="open-live" type="button" aria-controls="live-card"
+                aria-expanded="false" aria-describedby="live-model-hint"
+                {% if not (models | selectattr('key', 'equalto', cpu_only_model) | selectattr('available') | list) %}disabled{% endif %}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6"/></svg>
+          تبدیل در لحظه
+        </button>
+        <small class="field-hint" id="live-model-hint" {% if models | selectattr('key', 'equalto', cpu_only_model) | selectattr('available') | list %}hidden{% endif %}>برای تبدیل در لحظه، شیوا را از تنظیمات نصب کنید.</small>
+        {% endif %}
       </section>
 
       <section class="batch-card" id="batch-card" aria-labelledby="batch-title" hidden>
@@ -172,6 +181,7 @@
           </div>
           <div class="result-actions">
             {% if product %}<button class="secondary-button" id="save-text" type="button">ذخیرهٔ متن</button>{% endif %}
+            {% if product %}<button class="secondary-button" id="retry-result" type="button" hidden>تلاش دوباره</button>{% endif %}
             <button class="secondary-button" id="copy-button" type="button">کپی متن</button>
           </div>
         </div>
@@ -200,9 +210,34 @@
       <section class="error-card" id="error-card" hidden role="alert">
         <strong id="error-title">پردازش کامل نشد</strong>
         <p id="error-message"></p>
+        {% if product %}<button class="secondary-button" id="retry-error" type="button" hidden>تلاش دوباره</button>{% endif %}
       </section>
 
       {% if product %}
+      <section id="live-card" class="workspace-card" aria-labelledby="live-title" hidden>
+        <div class="queue-heading">
+          <div><h3 id="live-title">تبدیل در لحظه</h3><p id="live-status" role="status"></p></div>
+          <button class="icon-button glass" id="live-close" type="button" aria-label="بستن ضبط زنده">×</button>
+        </div>
+        <div id="live-device-controls" hidden>
+          <label for="live-device">میکروفون</label>
+          <div class="live-controls">
+            <select id="live-device"></select>
+            <button class="primary-button" id="live-start" type="button">شروع ضبط</button>
+          </div>
+        </div>
+        <div id="live-recording" hidden>
+          <div class="live-controls">
+            <button class="secondary-button glass" id="live-pause" type="button">توقف موقت</button>
+            <button class="primary-button" id="live-finish" type="button">اتمام</button>
+            <button class="text-button danger" id="live-cancel" type="button">لغو</button>
+            <bdi id="live-time" class="live-time">۰:۰۰</bdi>
+            <div id="live-meter" class="live-meter" aria-hidden="true"></div>
+          </div>
+          <small id="live-signal" class="field-hint" role="status"></small>
+        </div>
+        <p id="live-text" class="live-transcript" hidden></p>
+      </section>
       <details id="history-card" class="workspace-card setup-card history-card">
         <summary>تاریخچهٔ متن‌ها</summary>
         <p id="history-status" class="queue-message" role="status"></p>
@@ -211,15 +246,62 @@
       {% endif %}
       </div>
 
+      {% if not product %}
       <footer>
-        {% if product %}
-        <button id="copy-diagnostics" class="text-button" type="button">کپی اطلاعات فنی</button>
-        {% else %}
         <span>مدل قابل انتخاب · حالت CPU int8</span>
-        {% endif %}
       </footer>
+      {% endif %}
     </main>
     {% if product %}{% include "models.html" %}{% endif %}
+    {% if product %}
+    <aside id="update-toast" class="glass update-toast" aria-label="اعلان به‌روزرسانی" hidden>
+      <button id="update-toast-open" class="text-button" type="button"></button>
+      <button id="update-toast-close" class="icon-button glass" type="button" aria-label="بستن اعلان به‌روزرسانی">×</button>
+    </aside>
+    {% macro support_success() %}
+      <div class="support-success" hidden>
+        <p role="status" aria-live="polite"></p>
+        <form method="dialog" class="popup-actions">
+          <button class="primary-button" type="submit">بستن</button>
+        </form>
+      </div>
+    {% endmacro %}
+    <dialog id="fault-report" class="glass popup" aria-labelledby="fault-title">
+      <div class="support-content">
+        <h2 id="fault-title">گزارش خطای آوانویس</h2>
+        <p id="fault-message"></p>
+        <p id="fault-guidance"></p>
+        <p id="fault-consent"></p>
+        <details>
+          <summary>دیدن اطلاعات گزارش</summary>
+          <pre id="fault-preview" dir="ltr"></pre>
+        </details>
+        <p id="fault-feedback" role="status"></p>
+        <div class="popup-actions">
+          <button class="secondary-button glass" id="fault-later" type="button" autofocus>بعداً</button>
+          <button class="secondary-button glass" id="fault-discard" type="button">حذف گزارش</button>
+          <button class="text-button" id="fault-resources" type="button">تنظیمات منابع</button>
+          <a class="text-button" id="fault-file" download>ذخیرهٔ فایل گزارش</a>
+          <button class="primary-button" id="fault-send" type="button">موافقم، ارسال شود</button>
+        </div>
+      </div>
+      {{ support_success() }}
+    </dialog>
+    <dialog id="feedback-dialog" class="glass popup" aria-labelledby="feedback-title">
+      <form id="feedback-form" class="support-content" aria-describedby="feedback-consent">
+        <h2 id="feedback-title">ارسال نظرات و پیشنهادات</h2>
+        <p id="feedback-consent">متن شما به صندوق خصوصی پشتیبانی آوانویس فرستاده می‌شود. اطلاعات شخصی را در متن وارد نکنید.</p>
+        <label for="feedback-message">نظر یا پیشنهاد شما</label>
+        <textarea id="feedback-message" dir="auto" maxlength="{{ feedback_max_length }}" rows="5" required autofocus></textarea>
+        <p id="feedback-status" role="status"></p>
+        <div class="popup-actions">
+          <button id="feedback-cancel" class="secondary-button glass" type="button">انصراف</button>
+          <button id="feedback-send" class="primary-button" type="submit">ارسال</button>
+        </div>
+      </form>
+      {{ support_success() }}
+    </dialog>
+    {% endif %}
     <dialog id="help-dialog" class="glass popup" aria-labelledby="help-title">
       <form method="dialog">
         <div class="popup-heading">
@@ -227,11 +309,17 @@
           <button class="icon-button glass" type="submit" aria-label="بستن راهنما" autofocus>×</button>
         </div>
         <ol class="help-steps">
-          {% if product %}<li>از تنظیمات، نوا یا جیوا را آماده کنید. برای نصب آفلاین می‌توانید بستهٔ ZIP مدل را انتخاب کنید.</li>{% endif %}
+          {% if product %}<li><strong>نصب مدل.</strong> در تنظیمات، نوا، جیوا توربو یا شیوا را باز کنید. اگر بسته در هاگینگ‌فیس یا گیت‌هاب موجود نبود، پیام را با × ببندید و منبع دیگری را امتحان کنید یا بستهٔ ZIP سازگار را انتخاب کنید. شیوا روی پردازنده اجرا می‌شود.</li>{% endif %}
           <li>یک یا چند فایل صوتی یا ویدیویی انتخاب کنید. اگر چند فایل دارید، با فلش‌ها ترتیب پردازش را مشخص کنید.</li>
           <li>«شروع تبدیل به متن» را بزنید. متن هر فایل جداگانه قابل مشاهده، کپی و دریافت در قالب PDF یا Markdown است.</li>
-          {% if product %}<li>برای نگه داشتن متن پس از حذف صف، «ذخیرهٔ متن» را بزنید. بعداً آن را در «تاریخچهٔ متن‌ها» پیدا می‌کنید.</li>{% endif %}
-          {% if product %}<li>با لغو تبدیل، متن آماده‌شده در «تاریخچهٔ متن‌ها» ذخیره می‌شود.</li><li>با بستن پنجره از نوار عنوان، پردازش ادامه پیدا می‌کند. برای بازگشت از آیکون AvaNevis استفاده کنید.</li>{% endif %}
+          {% if product %}
+          <li><strong>تاریخچه و ادامهٔ کار.</strong> برای نگه داشتن نتیجه پس از حذف صف، «ذخیرهٔ متن» را بزنید. هنگام لغو تبدیل، بخش آماده‌شده در تاریخچه ذخیره می‌شود. برای فایل متوقف‌شده می‌توانید از صف «تلاش دوباره» را بزنید.</li>
+          <li><strong>منابع و شیوهٔ اجرا.</strong> حالت خودکار تعداد رشته‌ها را با توجه به منابع انتخاب می‌کند. می‌توانید دستی تا سقف نمایش‌داده‌شده رشته انتخاب کنید. اگر کار هم‌زمان کند شد، تعداد را کمتر کنید. آزمون CPU و GPU برای نوا و جیوا در دسترس است.</li>
+          <li><strong>تبدیل در لحظه.</strong> پس از نصب شیوا، دکمهٔ «تبدیل در لحظه» را بزنید، اجازهٔ میکروفون را بدهید و ورودی صدا را انتخاب کنید. متن هم‌زمان با ضبط نمایش داده می‌شود. «اتمام» صدا و متن را در تاریخچه ذخیره می‌کند.</li>
+          <li><strong>به‌روزرسانی.</strong> برنامه هنگام بازشدن نسخهٔ جدید را بررسی می‌کند. از اعلان گوشهٔ پنجره یا بخش به‌روزرسانی تنظیمات می‌توانید تغییرات را ببینید و نسخهٔ تازه را دریافت کنید. بعد از دانلود، زمان شروع نصب را تأیید کنید.</li>
+          <li><strong>پشتیبانی.</strong> از «تنظیمات ← پشتیبانی» گزارش فنی بسازید یا با «ارسال نظرات و پیشنهادات» پیام بنویسید و بفرستید. اگر برنامه پس از خطا گزارش آماده کرد، پیش از تأیید ارسال می‌توانید محتوا را بررسی کنید یا فایل گزارش را ذخیره کنید.</li>
+          <li><strong>بستن پنجره.</strong> با بستن پنجره از نوار عنوان، پردازش در پس‌زمینه ادامه دارد و با آیکون AvaNevis برمی‌گردید. «خروج» برنامه و پردازشگر را می‌بندد.</li>
+          {% endif %}
         </ol>
         <button class="secondary-button glass" type="submit">بستن</button>
       </form>
@@ -249,6 +337,9 @@
     <script src="{{ url_for('static', filename='interface.js') }}" defer></script>
     <script src="{{ url_for('static', filename='background-wave.js') }}" defer></script>
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+    {% if product %}<script src="{{ url_for('static', filename='support.js') }}" defer></script>{% endif %}
+    {% if product %}<script src="{{ url_for('static', filename='update.js') }}" defer></script>{% endif %}
+    {% if product %}<script src="{{ url_for('static', filename='live.js') }}" defer></script>{% endif %}
     {% if product %}<script src="{{ url_for('static', filename='setup.js') }}" type="module"></script>{% endif %}
   </body>
 </html>

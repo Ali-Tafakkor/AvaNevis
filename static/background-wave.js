@@ -9,10 +9,11 @@
   const backdrop = document.createElement('canvas');
   const backdropContext = backdrop.getContext('2d', { alpha: false });
   if (!context || !glow || !backdropContext) return;
-  const glowScale = .25;
+  const light = canvas.dataset.quality === 'light';
+  const glowScale = light ? .22 : .45;
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const TAU = Math.PI * 2;
-  const samples = 150;
+  const samples = light ? 90 : 150;
   const loopDuration = 16000;
   const activeSpeed = 3.7;
   const accelerationMs = 1000;
@@ -80,8 +81,9 @@
   }
 
   function paintBackdrop() {
-    backdrop.width = width;
-    backdrop.height = height;
+    backdrop.width = canvas.width;
+    backdrop.height = canvas.height;
+    backdropContext.setTransform(backdrop.width / width, 0, 0, backdrop.height / height, 0, 0);
     backdropContext.fillStyle = palette[0];
     backdropContext.fillRect(0, 0, width, height);
     if (pattern) {
@@ -202,7 +204,7 @@
       targetSpeed = target;
       rampStartSpeed = speed;
       rampElapsed = 0;
-      rampDuration = target === activeSpeed ? accelerationMs : decelerationMs;
+      rampDuration = target > speed ? accelerationMs : decelerationMs;
     }
     if (rampElapsed >= rampDuration) return speed * elapsed;
 
@@ -219,10 +221,12 @@
   function animate(now) {
     const elapsed = now - (lastFrame ?? now);
     lastFrame = now;
-    const target = document.body.classList.contains('is-transcribing') ? activeSpeed : 1;
+    const classes = document.body.classList;
+    const shenavaActive = classes.contains('is-live-transcribing') || classes.contains('is-shenava-transcribing');
+    const target = shenavaActive ? 5 : classes.contains('is-transcribing') ? activeSpeed : 1;
     const distance = advanceSpeed(elapsed, target);
     phase = (phase + TAU * distance / loopDuration) % TAU;
-    if (lastPaint == null || now - lastPaint >= 30) {
+    if (lastPaint == null || now - lastPaint >= (light ? 50 : 30)) {
       draw(phase);
       lastPaint = now;
     }
@@ -234,12 +238,12 @@
     height = canvas.clientHeight;
     if (!width || !height) return;
     span = Math.min(width, height);
-    const density = Math.min(devicePixelRatio || 1, 1.5);
+    const density = light ? 1 : Math.min(devicePixelRatio || 1, Math.sqrt(12_000_000 / (width * height)));
     canvas.width = Math.round(width * density);
     canvas.height = Math.round(height * density);
-    context.setTransform(density, 0, 0, density, 0, 0);
-    glowCanvas.width = Math.ceil(width * glowScale);
-    glowCanvas.height = Math.ceil(height * glowScale);
+    context.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
+    glowCanvas.width = Math.ceil(canvas.width * glowScale);
+    glowCanvas.height = Math.ceil(canvas.height * glowScale);
     glow.setTransform(glowCanvas.width / width, 0, 0, glowCanvas.height / height, 0, 0);
     glow.lineJoin = 'round';
     glow.lineCap = 'round';
@@ -263,6 +267,14 @@
   });
   ornament.src = canvas.dataset.pattern;
   addEventListener('resize', resize);
+  function watchScale() {
+    const resolution = matchMedia(`(resolution: ${devicePixelRatio || 1}dppx)`);
+    resolution.addEventListener('change', () => {
+      resize();
+      watchScale();
+    }, { once: true });
+  }
+  watchScale();
   reducedMotion.addEventListener('change', updateMotion);
   document.addEventListener('visibilitychange', updateMotion);
   resize();

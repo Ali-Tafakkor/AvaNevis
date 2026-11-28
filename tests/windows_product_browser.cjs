@@ -20,6 +20,9 @@ async function verify() {
   const browser = await chromium.launch({ executablePath: edge });
   const context = await browser.newContext({ viewport: { width: 1280, height: 880 } });
   const page = await context.newPage();
+  await page.addInitScript(() => {
+    window.chrome.webview = { postMessage: (message) => { window.lastNativeMessage = message; } };
+  });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
 
@@ -29,7 +32,9 @@ async function verify() {
     const previousSetup = await page.request.get(address + "/setup", { maxRedirects: 0 });
     assert.equal(previousSetup.headers().location, "/#models");
     assert.equal(await page.locator("#install-model-prompt").isVisible(), true);
+    assert.equal(await page.locator("#open-live").isDisabled(), true);
     assert.equal(await page.locator("header #exit-product").isVisible(), true);
+    assert.equal(await page.locator("#copy-diagnostics").count(), 0);
     const system = await (await page.request.get(address + "/api/system")).json();
     assert.equal(await page.locator(".brand-version").textContent(), system.version);
     assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(8, 26, 35)");
@@ -53,6 +58,16 @@ async function verify() {
     await page.screenshot({ path: path.join(profile, "first-run.png"), fullPage: true });
     await modelButton.click();
     await drawer.waitFor();
+    const shenava = drawer.locator(".model-option").filter({ has: page.getByText("شیوا", { exact: true }) });
+    await shenava.locator("summary").click();
+    assert.equal(await shenava.locator('[data-source="online"]').isVisible(), true);
+    assert.equal(await shenava.locator('[data-source="github"]').isVisible(), true);
+    await shenava.locator("summary").click();
+    await drawer.locator("#performance-settings summary").click();
+    const performance = await (await page.request.get(address + "/api/performance")).json();
+    await drawer.locator(`#performance-threads option[value="${performance.maximum_threads}"]`).waitFor({ state: "attached" });
+    assert.equal(await drawer.locator("#performance-threads option").count(), performance.maximum_threads + 1);
+    await drawer.locator("#performance-settings summary").click();
     const hardware = drawer.locator("summary").filter({ hasText: "سخت‌افزار موردنیاز" });
     await hardware.click();
     assert.equal((await page.locator("#models").textContent()).includes("AVX2"), false);
@@ -99,6 +114,100 @@ async function verify() {
     await page.locator("#confirm-submit").click();
     await page.locator("#setup-cancel").waitFor({ state: "hidden" });
     await page.unroute(setupApi);
+    await page.route(setupApi, async (route) => {
+      const post = route.request().method() === "POST";
+      await route.fulfill({ status: post ? 202 : 200, json: {
+        key: "nava-ct2", source: "online", state: "error", retryable: false, action: null,
+        progress: 0, received: 0, total: 0, message: "بستهٔ سازگار موجود نیست.",
+      } });
+    });
+    const download = page.locator('[data-model="nava-ct2"] [data-source="online"]');
+    await download.click();
+    await page.locator("#setup-dismiss").click();
+    await page.locator("#setup-status").waitFor({ state: "hidden" });
+    await page.getByRole("button", { name: "بستن تنظیمات" }).click();
+    await modelButton.click();
+    assert.equal(await page.locator("#setup-status").isVisible(), false);
+    await download.click();
+    await page.locator("#setup-dismiss").waitFor();
+    await page.locator("#setup-dismiss").click();
+    await page.unroute(setupApi);
+
+    const reportActions = [];
+    await page.route(/\/api\/reports\/[a-f0-9]{32}$/, async (route) => {
+      reportActions.push(route.request().postDataJSON());
+      await route.continue();
+    });
+    await drawer.locator("#support-settings summary").click();
+    await drawer.locator("#open-manual-report").click();
+    const reportDialog = page.getByRole("dialog", { name: "گزارش فنی آوانویس" });
+    await reportDialog.locator("summary").click();
+    assert.match(await reportDialog.locator("#fault-preview").textContent(), /"code": "manual_report"/);
+    assert.deepEqual(reportActions, []);
+    await reportDialog.locator("#fault-later").click();
+    await drawer.locator("#open-fault-report").click();
+    await reportDialog.locator("#fault-discard").click();
+    await drawer.locator("#support-feedback").getByText("گزارش حذف شد.").waitFor();
+    assert.deepEqual(reportActions, [{ action: "discard", confirmed: false }]);
+
+    await page.unroute(/\/api\/reports\/[a-f0-9]{32}$/);
+    await page.route(/\/api\/reports\/[a-f0-9]{32}$/, async (route) => {
+      reportActions.push(route.request().postDataJSON());
+      const removal = await page.request.post(route.request().url(), { data: { action: "discard" } });
+      assert.equal(removal.status(), 204);
+      await route.fulfill({ status: 204 });
+    });
+    await drawer.locator("#open-manual-report").click();
+    await reportDialog.locator("#fault-send").click();
+    await reportDialog.getByText("گزارش فنی با موفقیت ارسال شد.").waitFor();
+    assert.equal(await reportDialog.locator("#fault-preview").isVisible(), false);
+    await reportDialog.getByRole("button", { name: "بستن", exact: true }).click();
+    assert.deepEqual(reportActions.at(-1), { action: "send", confirmed: true });
+
+    const suggestions = [];
+    await page.route("**/api/reports/feedback", async (route) => {
+      suggestions.push(route.request().postDataJSON());
+      if (suggestions.length === 1) return route.fulfill({ status: 502, json: { error: "قطع ارتباط آزمایشی" } });
+      await route.fulfill({ status: 204 });
+    });
+    await drawer.locator("#open-feedback").click();
+    const feedbackDialog = page.locator("#feedback-dialog");
+    await feedbackDialog.locator("textarea").fill("پیشنهاد آزمایشی");
+    await feedbackDialog.locator("#feedback-send").click();
+    await feedbackDialog.getByText("قطع ارتباط آزمایشی").waitFor();
+    assert.equal(await feedbackDialog.locator("textarea").inputValue(), "پیشنهاد آزمایشی");
+    await feedbackDialog.locator("#feedback-send").click();
+    await feedbackDialog.getByText("نظر یا پیشنهاد شما با موفقیت ارسال شد.").waitFor();
+    assert.equal(await feedbackDialog.locator("textarea").isVisible(), false);
+    assert.deepEqual(suggestions[0], suggestions[1]);
+    assert.equal(suggestions[1].confirmed, true);
+    await feedbackDialog.waitFor({ state: "hidden", timeout: 6500 });
+    await drawer.waitFor();
+
+    const updateActions = [];
+    let updateState = "available";
+    await page.route("**/api/update", async (route) => {
+      if (route.request().method() === "POST") {
+        const action = route.request().postDataJSON();
+        updateActions.push(action);
+        updateState = action.action === "download" ? "downloading" : "installing";
+      } else if (updateState === "downloading") {
+        updateState = "ready";
+      }
+      await route.fulfill({ json: { state: updateState, current: system.version, version: "9.9.0", received: 10, size: 10 } });
+    });
+    await drawer.locator("#update-settings summary").click();
+    await drawer.getByRole("button", { name: "دریافت نسخهٔ جدید", exact: true }).click();
+    const confirm = page.locator("#confirm-dialog");
+    await confirm.getByText(/تا بازشدن خودکار نسخهٔ جدید صبر کنید/).waitFor();
+    assert.deepEqual(updateActions, [{ action: "download", confirmed: true }]);
+    await confirm.getByRole("button", { name: "انصراف", exact: true }).click();
+    assert.equal(await page.evaluate(() => window.lastNativeMessage), undefined);
+    await drawer.getByRole("button", { name: "نصب و بازکردن دوبارهٔ آوانویس", exact: true }).click();
+    await confirm.getByRole("button", { name: "شروع نصب", exact: true }).click();
+    await page.waitForFunction(() => window.lastNativeMessage === "close-avanevis");
+    assert.deepEqual(updateActions, [{ action: "download", confirmed: true }, { action: "install", confirmed: true }]);
+    await page.unroute("**/api/update");
     await page.reload();
 
     const audio = path.join(__dirname, "..", "tmp", "persian-asr-benchmark", "audio");

@@ -53,7 +53,7 @@ const elements = {
 const selectedFiles = [];
 const queueRows = new Map();
 const persianDigits = new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 0 });
-const terminalStatuses = new Set(["completed", "failed", "cancelled"]);
+const terminalStatuses = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const statusLabels = {
   queued: "در صف",
   loading_model: "بارگذاری مدل",
@@ -61,6 +61,7 @@ const statusLabels = {
   completed: "مشاهدهٔ متن",
   failed: "مشاهدهٔ خطا",
   cancelled: "لغو شد",
+  interrupted: "مشاهدهٔ توقف",
 };
 
 let uploading = false;
@@ -237,6 +238,7 @@ function setProgress(value) {
 function updateProgress(job) {
   activeJobId = job?.id || null;
   if (batchId) document.body.classList.toggle("is-transcribing", Boolean(job));
+  if (batchId) document.body.classList.toggle("is-shenava-transcribing", job?.requested_model === "shenava-koochik");
   elements.progressCard.hidden = !job;
   if (!job) return;
   setProgress(Math.min(100, Math.max(0, Number(job.progress || 0))));
@@ -293,6 +295,14 @@ async function showResult(job, navigate = false) {
   elements.resultCard.hidden = true;
   elements.errorCard.hidden = true;
   setMessage(elements.copyFeedback, "");
+  const retryError = $("#retry-error");
+  const retryResult = $("#retry-result");
+  for (const button of [retryError, retryResult]) {
+    if (button) {
+      button.hidden = !job.can_retry;
+      button.onclick = () => retryResultFile(job.id, button);
+    }
+  }
   for (const [id, button] of queueRows) button.setAttribute("aria-pressed", String(id === job.id));
 
   if (job.status !== "completed" && !job.has_partial_text) {
@@ -308,7 +318,8 @@ async function showResult(job, navigate = false) {
     const result = await response.json();
     if (batchId !== currentBatch || selectedResultId !== job.id) return;
     displayedResult = result;
-    elements.resultStatus.textContent = result.status === "cancelled" ? "متن ناتمام" : "تکمیل شد";
+    elements.resultStatus.textContent = result.status === "completed" ? "تکمیل شد" : "متن ناتمام";
+    if (retryResult) retryResult.hidden = !result.can_retry;
     elements.resultTitle.textContent = result.original_name;
     elements.transcript.textContent = result.transcript || "متنی در فایل تشخیص داده نشد.";
     const probability = result.language_probability
@@ -329,6 +340,31 @@ async function showResult(job, navigate = false) {
     if (batchId === currentBatch && selectedResultId === job.id) {
       showError(job.original_name, "نتیجه دریافت نشد. دوباره همین فایل را در صف انتخاب کنید.");
     }
+  }
+}
+
+async function retryResultFile(id, button) {
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/jobs/${id}/retry`, { method: "POST" });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || "شروع دوباره انجام نشد.");
+    }
+    const job = await response.json();
+    if (job.batch_id && job.batch_id !== batchId) {
+      navigateToBatch(job.batch_id);
+      return;
+    }
+    selectedResultId = null;
+    elements.resultCard.hidden = elements.errorCard.hidden = true;
+    clearTimeout(pollTimer);
+    pollBatch();
+    window.dispatchEvent(new Event("history-changed"));
+  } catch (error) {
+    showError(displayedResult?.original_name || "تلاش دوباره", error.message);
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -580,7 +616,10 @@ async function refreshSystem() {
     const installPrompt = $("#install-model-prompt");
     if (installPrompt) installPrompt.hidden = availableCount > 0;
     syncModelSettings();
-    if (!batchId) document.body.classList.toggle("is-transcribing", uploading || Boolean(data.transcription_active));
+    if (!batchId) {
+      document.body.classList.toggle("is-transcribing", uploading || Boolean(data.transcription_active));
+      document.body.classList.toggle("is-shenava-transcribing", data.active_model === "shenava-koochik");
+    }
     if (!batchId || state === "loading") systemTimer = setTimeout(refreshSystem, 2200);
   } catch {
     if (!request.signal.aborted && !batchId) systemTimer = setTimeout(refreshSystem, 3500);
@@ -618,12 +657,12 @@ if (historyCard) {
         title.textContent = result.original_name;
         title.addEventListener("click", () => {
           if (batchId && !queueRows.has(result.id)) navigateToBatch(null);
-          showResult({ ...result, has_partial_text: result.status === "cancelled" }, true);
+          showResult({ ...result, has_partial_text: result.status !== "completed" }, true);
         });
         const date = document.createElement("small");
         if (result.history_saved_at) {
           const savedAt = dates.format(new Date(result.history_saved_at));
-          date.textContent = result.status === "cancelled" ? `متن ناتمام · ${savedAt}` : savedAt;
+          date.textContent = result.status !== "completed" ? `متن ناتمام · ${savedAt}` : savedAt;
         }
         const remove = document.createElement("button");
         remove.type = "button";
@@ -702,21 +741,6 @@ if (historyCard) {
     feedback.hidden = !message;
     if (confirmExit) exitNo.focus();
   }
-
-  $("#copy-diagnostics").addEventListener("click", async () => {
-    try {
-      const response = await fetch("/api/system");
-      if (!response.ok) throw new Error();
-      const info = await response.json();
-      const installed = info.models.filter((model) => model.available).map((model) => model.key).join(", ");
-      await navigator.clipboard.writeText(
-        `AvaNevis ${info.version}\n${info.device} / ${info.compute_type} / ${info.cpu_threads} threads\nInstalled: ${installed}\nEngine: ${info.model_state.state}`
-      );
-      showProductMessage("اطلاعات فنی کپی شد.");
-    } catch {
-      showProductMessage("کپی اطلاعات فنی انجام نشد.");
-    }
-  });
 
   async function exitApp(confirmed) {
     if (exitButton.disabled) return;
