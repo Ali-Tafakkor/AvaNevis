@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from runtime_support import Reports, read_json, write_json
+from runtime_support import MODELS, Reports, read_json, write_json
 
 
 class DesktopWatch:
@@ -65,12 +65,14 @@ def start_engine(root: Path) -> None:
 
 
 def supervise(root: Path) -> int:
-    reports = Reports(root, Path(__file__).resolve().parent, os.environ.get("WHISPER_PRODUCT_VERSION", "1.7.1"))
+    reports = Reports(root, Path(__file__).resolve().parent, os.environ.get("WHISPER_PRODUCT_VERSION", "1.7.3"))
     marker = reports.folder / "session.json"
     active = reports.folder / "active.json"
     if marker.is_file():
         context = read_json(active)
-        reports.record("interrupted", context.get("phase", "startup"), context)
+        model = context.get("model")
+        if context.get("phase") in ("load", "decode", "transcribe") and isinstance(model, str) and model in MODELS:
+            reports.record("interrupted", context["phase"], context)
     try:
         marker.unlink(missing_ok=True)
         active.unlink(missing_ok=True)

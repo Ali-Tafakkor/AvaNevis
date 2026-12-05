@@ -40,24 +40,27 @@ DATA_DIR = USER_ROOT / "data"
 JOBS_DIR = DATA_DIR / "jobs"
 VIEW_FILE = DATA_DIR / "workspace.json"
 LOG_DIR = USER_ROOT / "logs"
-APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION", "1.7.1")
+APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION", "1.7.6")
 FONT_PROFILE = USER_ROOT if PRODUCT_HOME else Path(os.environ.get("LOCALAPPDATA", BASE_DIR)) / "WhisperLocal"
 LAUNCH_TOKEN = os.environ.get("WHISPER_LAUNCH_TOKEN", "")
 local_address = ""
 NAVA_MODEL_KEY = "nava-ct2"
 SHENAVA_MODEL_KEY = runtime.SHENAVA_MODEL_KEY
+TINYASR_MODEL_KEY = runtime.TINYASR_MODEL_KEY
+TINYASR_ARABIC_PACKAGE = runtime.TINYASR_ARABIC_PACKAGE
+GOYA_LANGUAGES = ("fa", "en", "ar")
 LEGACY_MODEL_KEY = "large-v3"
 LEGACY_MODEL_LABEL = "Faster-Whisper large-v3"
 MODEL_SPECS: dict[str, dict[str, Any]] = {
     "givia-persian-turbo": {
-        "label": "Givia Persian Turbo (large-v3-turbo)",
-        "short_label": "جیوا توربو",
+        "label": "جیوا",
+        "short_label": "جیوا",
         "description": "دقت خوب اما سبک‌تر از نوا",
         "path": MODELS_DIR / "faster-whisper-large-v3-turbo-persian",
         "forced_language": "fa",
     },
     NAVA_MODEL_KEY: {
-        "label": "نوا (Nava CT2)",
+        "label": "نوا",
         "short_label": "نوا",
         "description": "بیشترین دقت",
         "path": MODELS_DIR / "nava-ct2",
@@ -72,7 +75,14 @@ if ISOLATE_INFERENCE:
         "path": MODELS_DIR / SHENAVA_MODEL_KEY,
         "forced_language": "fa",
     }
-DEFAULT_MODEL_KEY = NAVA_MODEL_KEY if PRODUCT_HOME else "givia-persian-turbo"
+    MODEL_SPECS[TINYASR_MODEL_KEY] = {
+        "label": "گویا",
+        "short_label": "گویا",
+        "description": "سرعت و دقت بالا و قابل تنظیم",
+        "path": MODELS_DIR / TINYASR_MODEL_KEY,
+        "forced_language": None,
+    }
+DEFAULT_MODEL_KEY = TINYASR_MODEL_KEY if PRODUCT_HOME else "givia-persian-turbo"
 
 for directory in (JOBS_DIR, LOG_DIR):
     directory.mkdir(parents=True, exist_ok=True)
@@ -116,7 +126,7 @@ ALLOWED_EXTENSIONS = {
 }
 ACTIVE_JOB_STATUSES = {"queued", "loading_model", "transcribing"}
 JOB_RUNTIME_FIELDS = {"cancel_event", "pending_segments", "transcription_started", "live_input"}
-LANGUAGES = {"auto": None, "fa": "fa", "en": "en"}
+LANGUAGES = {"auto": None, "fa": "fa", "en": "en", "ar": "ar"}
 CPU_THREADS = runtime.effective_threads(USER_ROOT) if ISOLATE_INFERENCE else max(
     1, int(os.environ.get("WHISPER_CPU_THREADS", "8")) if os.environ.get("WHISPER_CPU_THREADS", "8").isdecimal() else 8,
 )
@@ -131,9 +141,7 @@ stopping = False
 uploads_active = 0
 reports = runtime.Reports(USER_ROOT, BASE_DIR, APP_VERSION) if ISOLATE_INFERENCE else None
 updater = WindowsUpdate(USER_ROOT, BASE_DIR, APP_VERSION, os.environ.get("AVANEVIS_PILOT") == "1") if ISOLATE_INFERENCE else None
-benchmark_state: dict[str, Any] = {"state": "idle"}
-gpu_probe: dict[str, Any] = {"state": "idle"}
-benchmark_stop = threading.Event()
+setup_worker_stop = threading.Event()
 model_state: dict[str, Any] = {
     "state": "idle",
     "message": "مدل انتخابی هنگام شروع پردازش بارگذاری می‌شود",
@@ -146,11 +154,15 @@ model_state: dict[str, Any] = {
 def verify_model_load(path: Path, model: str) -> None:
     global model_instance, loaded_model_key
     if ISOLATE_INFERENCE:
+        language = "ar" if model == TINYASR_ARABIC_PACKAGE else "fa"
+        if model == TINYASR_ARABIC_PACKAGE:
+            model = TINYASR_MODEL_KEY
         try:
             verified = False
             for event in runtime.worker_events(
-                {"action": "verify", "model": model, "model_path": str(path), "device": "cpu",
-                 "threads": runtime.effective_threads(USER_ROOT)}, benchmark_stop, timeout=180,
+                {"action": "verify", "model": model, "model_path": str(path), "device": "cpu", "language": language,
+                 "threads": 1 if model == TINYASR_MODEL_KEY else runtime.effective_threads(USER_ROOT)},
+                setup_worker_stop, timeout=180,
             ):
                 if event.get("kind") == "done":
                     verified = True
@@ -169,8 +181,11 @@ def verify_model_load(path: Path, model: str) -> None:
         WhisperModel(str(path), device="cpu", compute_type="int8", cpu_threads=CPU_THREADS)
 
 
+model_paths = {key: item["path"] for key, item in MODEL_SPECS.items()}
+if ISOLATE_INFERENCE:
+    model_paths[TINYASR_ARABIC_PACKAGE] = MODELS_DIR / TINYASR_ARABIC_PACKAGE
 model_setup = ModelSetup(
-    {key: item["path"] for key, item in MODEL_SPECS.items()},
+    model_paths,
     verify_model_load,
     legacy_root=USER_ROOT / "models" if PRODUCT_HOME else None,
 )
@@ -178,7 +193,8 @@ model_setup = ModelSetup(
 
 def selected_default_model() -> str:
     if PRODUCT_HOME and not model_is_available(DEFAULT_MODEL_KEY):
-        return next((key for key in MODEL_SPECS if model_is_available(key)), DEFAULT_MODEL_KEY)
+        choices = (NAVA_MODEL_KEY, "givia-persian-turbo", SHENAVA_MODEL_KEY)
+        return next((key for key in choices if model_is_available(key)), DEFAULT_MODEL_KEY)
     return DEFAULT_MODEL_KEY
 
 
@@ -308,6 +324,12 @@ def job_has_result(job: dict[str, Any]) -> bool:
     )
 
 
+def mark_history(job: dict[str, Any]) -> None:
+    text = job.get("transcript")
+    if PRODUCT_HOME and job_has_result(job) and isinstance(text, str) and text.strip() and not job.get("history_saved_at"):
+        job["history_saved_at"] = job.get("finished_at") or job.get("created_at") or utc_now()
+
+
 def public_job(job: dict[str, Any]) -> dict[str, Any]:
     hidden = JOB_RUNTIME_FIELDS | {"upload_path"}
     result = {key: value for key, value in job.items() if key not in hidden}
@@ -329,14 +351,31 @@ def remove_upload(path: Path) -> None:
         logger.warning("Could not remove temporary upload %s", path)
 
 
-def model_is_available(model_key: str) -> bool:
+def goya_package_for(language: str) -> str:
+    return TINYASR_ARABIC_PACKAGE if language == "ar" else TINYASR_MODEL_KEY
+
+
+def catalog_files_ready(path: Path, package: str) -> bool:
+    try:
+        return all((path / name).stat().st_size == size and (path / name).is_file()
+                   for name, (size, _) in CATALOG[package]["files"].items())
+    except OSError:
+        return False
+
+
+def goya_languages_ready() -> dict[str, bool]:
+    persian_english = catalog_files_ready(Path(MODEL_SPECS[TINYASR_MODEL_KEY]["path"]), TINYASR_MODEL_KEY)
+    return {"fa": persian_english, "en": persian_english,
+            "ar": catalog_files_ready(model_setup.paths[TINYASR_ARABIC_PACKAGE], TINYASR_ARABIC_PACKAGE)}
+
+
+def model_is_available(model_key: str, language: str | None = None) -> bool:
+    if model_key == TINYASR_MODEL_KEY:
+        readiness = goya_languages_ready()
+        return any(readiness.values()) if language is None else readiness.get(language, readiness["fa"])
     model_path = Path(MODEL_SPECS[model_key]["path"])
     if model_key == SHENAVA_MODEL_KEY:
-        try:
-            return all((model_path / name).stat().st_size == size and (model_path / name).is_file()
-                       for name, (size, _) in CATALOG[model_key]["files"].items())
-        except OSError:
-            return False
+        return catalog_files_ready(model_path, model_key)
     for name in ("config.json", "model.bin", "tokenizer.json", "vocabulary.json"):
         path = model_path / name
         if not path.is_file() or path.stat().st_size == 0:
@@ -353,6 +392,8 @@ def public_model_specs() -> list[dict[str, Any]]:
             "description": spec["description"],
             "forced_language": spec["forced_language"],
             "available": model_is_available(key),
+            "recommended": key == TINYASR_MODEL_KEY,
+            **({"languages": goya_languages_ready()} if key == TINYASR_MODEL_KEY else {}),
         }
         for key, spec in MODEL_SPECS.items()
     ]
@@ -362,6 +403,8 @@ def job_model_label(job: dict[str, Any]) -> str:
     model_key = job.get("requested_model", DEFAULT_MODEL_KEY)
     if model_key == LEGACY_MODEL_KEY:
         return str(job.get("model_label") or LEGACY_MODEL_LABEL)
+    if model_key == TINYASR_MODEL_KEY and model_key in MODEL_SPECS:
+        return MODEL_SPECS[model_key]["label"]
     return str(
         job.get("model_label")
         or MODEL_SPECS.get(model_key, MODEL_SPECS[DEFAULT_MODEL_KEY])["label"]
@@ -422,8 +465,7 @@ def load_saved_jobs() -> None:
                 model_key = DEFAULT_MODEL_KEY
             job["requested_model"] = model_key
             job["model_label"] = job_model_label(job)
-            if PRODUCT_HOME and job["status"] == "completed":
-                job.setdefault("history_saved_at", job.get("finished_at") or job.get("created_at") or utc_now())
+            mark_history(job)
             if job != previous:
                 persist_job(job)
             if PRODUCT_HOME and job["status"] not in ACTIVE_JOB_STATUSES:
@@ -440,6 +482,7 @@ def update_job(job_id: str, *, processing: bool = False, **changes: Any) -> dict
         if processing and job["cancel_event"].is_set():
             raise JobCancelled()
         updated = dict(job, **changes, updated_at=utc_now())
+        mark_history(updated)
         persist_job(updated)
         job.update(updated)
         return public_job(job)
@@ -743,7 +786,7 @@ def run_transcription(job_id: str) -> None:
 FAULT_MESSAGES = {
     "worker_exit": "موتور تبدیل ناگهان متوقف شد. می‌توانید همین فایل را دوباره امتحان کنید.",
     "engine_exit": "در اجرای قبلی بخش پردازش برنامه متوقف شد.",
-    "interrupted": "اجرای قبلی برنامه پیش از پایان قطع شد.",
+    "interrupted": "پردازش در اجرای قبلی نیمه‌تمام ماند.",
     "desktop_error": "پنجرهٔ آوانویس با خطا روبه‌رو شد.",
     "webview_error": "اجزای نمایش پنجرهٔ آوانویس با خطا روبه‌رو شدند.",
     "low_memory": "حافظهٔ در دسترس هنگام پردازش کم شد.",
@@ -768,33 +811,11 @@ def report_guidance(report: dict) -> str:
         return "فایل را در پخش‌کننده باز کنید. اگر صدا پخش می‌شود، یک نسخهٔ WAV یا MP3 را امتحان کنید."
     if code == "model_error":
         return "وضعیت مدل را در تنظیمات بررسی کنید و در صورت نیاز، با مدل نصب‌شدهٔ دیگر آزمون کنید."
-    if code == "gpu_error":
-        return "برای علت و راه‌حل، وضعیت گرافیک را در «تنظیمات ← منابع و شیوهٔ اجرا» بررسی کنید."
     if code in {"webview_error", "desktop_error"}:
         return "آوانویس را دوباره باز کنید. در صورت تکرار، Microsoft Edge WebView2 Runtime را بررسی کنید."
     if code == "low_memory" or report.get("min_available_mib", 1024) < 500:
-        return "حافظهٔ در دسترس پایین بوده است. برنامه‌های سنگین را ببندید و در تنظیمات منابع، حالت ۲ یا ۴ رشته را امتحان کنید."
-    return "اگر کندی تکرار شد، در تنظیمات منابع تعداد رشته‌ها را کمتر کنید و همان فایل را دوباره امتحان کنید."
-
-
-def gpu_results() -> dict:
-    return runtime.read_json(USER_ROOT / "gpu-results.json")
-
-
-def model_signature(model: str) -> str:
-    weight = (Path(MODEL_SPECS[model]["path"]) / "model.bin").stat()
-    return f"{weight.st_size}:{weight.st_mtime_ns}:{APP_VERSION}:benchmark-v2"
-
-
-def gpu_valid(model: str, threads: int) -> bool:
-    if model == SHENAVA_MODEL_KEY:
-        return False
-    result = gpu_results().get(model)
-    try:
-        return bool(isinstance(result, dict) and result.get("faster") is True
-                    and result.get("threads") == threads and result.get("signature") == model_signature(model))
-    except OSError:
-        return False
+        return "حافظهٔ در دسترس پایین بوده است. برنامه‌های سنگین را ببندید و دوباره تلاش کنید."
+    return "اگر کندی تکرار شد، همان فایل را بعد از بستن برنامه‌های سنگین دوباره امتحان کنید."
 
 
 def run_isolated_transcription(job_id: str) -> None:
@@ -802,13 +823,15 @@ def run_isolated_transcription(job_id: str) -> None:
         job = jobs[job_id]
         stop = job["cancel_event"]
         model = job["requested_model"]
+        requested_language = job.get("requested_language")
         media = job_media(job)
         live = job.get("live_input")
         collected = []
         job["pending_segments"] = collected
-    threads = runtime.effective_threads(USER_ROOT)
-    device = "cuda" if runtime.settings(USER_ROOT)["gpu"] and gpu_valid(model, threads) else "cpu"
-    context = {"model": model, "threads": threads, "device": device}
+    goya = runtime.goya_profile(USER_ROOT, runtime.resources(USER_ROOT)) if model == TINYASR_MODEL_KEY else None
+    language = requested_language if goya and requested_language in GOYA_LANGUAGES else "fa"
+    threads = goya["threads"]["effective"] if goya else runtime.effective_threads(USER_ROOT)
+    context = {"model": model, "threads": threads, "device": "cpu"}
     active_file = reports.folder / "active.json"
     phase = "load"
     duration = processed = 0.0
@@ -856,73 +879,47 @@ def run_isolated_transcription(job_id: str) -> None:
                    stage=f"بارگذاری {job_model_label(job)}", progress=7, started_at=utc_now())
         observe(phase)
         with checkpoint_file(job_id).open("w", encoding="utf-8", buffering=1) as checkpoint:
-            for selected in (("cuda", "cpu") if device == "cuda" else ("cpu",)):
-                context["device"] = selected
-                if selected == "cuda":
-                    context["graphics"] = {"status": "running", "stage": "probe"}
-                else:
-                    context.pop("graphics", None)
-                payload = {"action": "live" if live else "convert", "model": model, "model_path": str(MODEL_SPECS[model]["path"]),
-                           "media": str(media), "threads": threads, "device": selected}
-                try:
-                    options = {"live": live} if live else {}
-                    for event in runtime.worker_events(payload, stop, observe, **options):
-                        kind = event["kind"]
-                        if kind == "phase":
-                            phase = event["phase"]
-                            if selected == "cuda" and phase in {"load", "transcribe"}:
-                                context["graphics"]["stage"] = "load" if phase == "load" else "inference"
-                        elif kind == "graphics":
-                            context["graphics"].update(runtime.graphics_diagnostic(event))
-                        elif kind == "loaded":
-                            started = time.monotonic()
-                            with jobs_lock:
-                                update_job(job_id, processing=True, status="transcribing",
-                                           stage="تحلیل صدا و تشخیص گفتار", progress=10, eta_seconds=None,
-                                           transcription_started=started, detected_language="fa")
-                                model_state.update(state="ready", model_key=model, model_label=job_model_label(job),
-                                                   loaded_at=utc_now(), message="مدل آماده است")
-                            if selected == "cpu":
-                                logger.info("%s loaded on CPU with int8 and %s threads", model, threads)
-                            else:
-                                logger.info("%s loaded on CUDA", model)
-                        elif kind in {"audio", "done"}:
-                            duration = float(event["duration"])
-                        elif kind == "segment":
-                            with jobs_lock:
-                                if stop.is_set():
-                                    raise JobCancelled()
-                                part = {"start": round(event["start"], 3), "end": round(event["end"], 3),
-                                        "text": event["text"]}
-                                checkpoint.write(json.dumps(part, ensure_ascii=False) + "\n")
-                                collected.append(part)
-                                processed = max(processed, event["end"])
-                        elif kind == "progress":
-                            processed = max(processed, event["seconds"])
-                        observe(phase)
-                        if kind in {"audio", "segment", "progress"}:
-                            progress()
-                    break
-                except runtime.WorkerFailure as error:
-                    if selected != "cuda" or stop.is_set():
-                        raise
-                    context["graphics"].update(status="failed", reason=error.reason or error.code)
-                    if error.code in {"disk_full", "media_error"}:
-                        raise
-                    try:
-                        with runtime.CONFIG_LOCK:
-                            results = gpu_results()
-                            results.pop(model, None)
-                            runtime.write_json(USER_ROOT / "gpu-results.json", results)
-                    except OSError:
-                        logger.exception("Could not disable GPU for the current model")
-                    if collected:
-                        raise runtime.WorkerFailure("gpu_error", error.phase, error.exit_code, error.location,
-                                                    reason=error.reason) from error
-                    reports.record("gpu_error", error.phase, {**context, **error.location}, error.exit_code)
-                    phase = "load"
-                    update_job(job_id, processing=True, status="loading_model", progress=7,
-                               stage="گرافیک در دسترس نبود، تلاش دوباره با پردازنده")
+            payload = {"action": "live" if live else "convert", "model": model,
+                       "model_path": str(MODEL_SPECS[model]["path"]), "media": str(media),
+                       "threads": threads, "device": "cpu"}
+            if goya:
+                payload["beam"] = goya["beam"]["effective"]
+                payload["language"] = language
+                if language == "ar":
+                    payload["model_path"] = str(model_setup.paths[TINYASR_ARABIC_PACKAGE])
+            options = {"live": live} if live else {}
+            for event in runtime.worker_events(payload, stop, observe, **options):
+                kind = event["kind"]
+                if kind == "phase":
+                    phase = event["phase"]
+                elif kind == "loaded":
+                    started = time.monotonic()
+                    with jobs_lock:
+                        update_job(job_id, processing=True, status="transcribing",
+                                   stage="تحلیل صدا و تشخیص گفتار", progress=10, eta_seconds=None,
+                                   transcription_started=started, detected_language=language)
+                        model_state.update(state="ready", model_key=model, model_label=job_model_label(job),
+                                           loaded_at=utc_now(), message="مدل آماده است")
+                    if goya:
+                        logger.info("%s loaded on CPU with %s threads and beam %s", model, threads, payload["beam"])
+                    else:
+                        logger.info("%s loaded on CPU with %s threads", model, threads)
+                elif kind in {"audio", "done"}:
+                    duration = float(event["duration"])
+                elif kind == "segment":
+                    with jobs_lock:
+                        if stop.is_set():
+                            raise JobCancelled()
+                        part = {"start": round(event["start"], 3), "end": round(event["end"], 3),
+                                "text": event["text"]}
+                        checkpoint.write(json.dumps(part, ensure_ascii=False) + "\n")
+                        collected.append(part)
+                        processed = max(processed, event["end"])
+                elif kind == "progress":
+                    processed = max(processed, event["seconds"])
+                observe(phase)
+                if kind in {"audio", "segment", "progress"}:
+                    progress()
         if stop.is_set():
             raise JobCancelled()
         text = " ".join(item["text"] for item in collected).strip()
@@ -949,7 +946,7 @@ def run_isolated_transcription(job_id: str) -> None:
                 code, phase, exit_code = error.code, error.phase, error.exit_code
                 context.update(error.location)
             else:
-                code, exit_code = runtime.fault_code(error, phase, context["device"]), None
+                code, exit_code = runtime.fault_code(error, phase), None
                 context.update(runtime.fault_location(error))
                 logger.exception("Unexpected transcription error")
             reports.record(code, phase, context, exit_code)
@@ -1138,11 +1135,14 @@ def index():
         has_models=any(model["available"] for model in models),
         default_model=selected_default_model(),
         product=bool(PRODUCT_HOME),
-        cpu_only_model=SHENAVA_MODEL_KEY,
         feedback_max_length=runtime.FEEDBACK_MAX_LENGTH,
         version=APP_VERSION,
+        cpu_thread_limit=runtime.thread_limit(hardware) if hardware else 0,
+        cpu_thread_choice=runtime.configured_threads(USER_ROOT, hardware) if hardware else 0,
+        goya_profile=runtime.goya_profile(USER_ROOT, hardware) if hardware else {},
         catalog=model_setup.catalog() if PRODUCT_HOME else {},
         github_model_release=GITHUB_RELEASE,
+        live_model_key=SHENAVA_MODEL_KEY,
         models_dir=MODELS_DIR,
         has_iransans=interface_font() is not None,
         visual_quality=visual_quality,
@@ -1180,24 +1180,42 @@ def system_info():
     )
 
 
-@app.get("/api/performance")
-def performance():
+@app.put("/api/hardware/threads")
+def save_cpu_threads():
+    if not ISOLATE_INFERENCE:
+        abort(404)
+    payload = request.get_json(silent=True)
+    threads = payload.get("threads") if isinstance(payload, dict) else None
+    system = runtime.resources(USER_ROOT)
+    if type(threads) is not int or not 0 <= threads <= runtime.thread_limit(system):
+        return jsonify(error="تعداد رشته‌های پردازنده برای این دستگاه معتبر نیست."), 400
+    try:
+        runtime.write_json(USER_ROOT / "performance.json", {"threads": threads})
+    except OSError:
+        return jsonify(error="تنظیم ذخیره نشد. دوباره تلاش کنید."), 503
+    return jsonify(threads=threads, effective=runtime.effective_threads(USER_ROOT, system))
+
+
+@app.route("/api/hardware/goya", methods=["GET", "PUT"])
+def goya_hardware():
     if not ISOLATE_INFERENCE:
         abort(404)
     system = runtime.resources(USER_ROOT)
-    maximum = runtime.thread_limit(system)
-    threads = runtime.effective_threads(USER_ROOT, system)
-    settings = runtime.settings(USER_ROOT)
-    settings["threads"] = min(settings["threads"], maximum)
-    with jobs_lock:
-        if gpu_probe["state"] == "idle":
-            gpu_probe["state"] = "checking"
-            threading.Thread(target=probe_graphics, name="graphics-capability", daemon=True).start()
-        return jsonify(resources=system, recommended=runtime.recommendation(system), threads=threads,
-                       maximum_threads=maximum, settings=settings, benchmark=benchmark_state.copy(),
-                       graphics=gpu_probe.copy(),
-                       gpu_ready=[key for key in MODEL_SPECS if gpu_valid(key, threads)],
-                       override=bool(re.fullmatch(r"[1-9][0-9]?", os.environ.get("WHISPER_CPU_THREADS", ""))))
+    if request.method == "PUT":
+        changes = request.get_json(silent=True)
+        limits = runtime.goya_limits(system)
+        if not isinstance(changes, dict) or not changes or any(
+            field not in limits or type(value) is not int or not 0 <= value <= limits[field]
+            for field, value in changes.items()
+        ):
+            return jsonify(error="تنظیم گویا با منابع فعلی دستگاه سازگار نیست."), 400
+        try:
+            with jobs_lock:
+                path = USER_ROOT / "goya-performance.json"
+                runtime.write_json(path, {**runtime.read_json(path), **changes})
+        except OSError:
+            return jsonify(error="تنظیم ذخیره نشد. دوباره تلاش کنید."), 503
+    return jsonify(runtime.goya_profile(USER_ROOT, system))
 
 
 @app.route("/api/update", methods=["GET", "POST"])
@@ -1218,13 +1236,13 @@ def product_update():
             updater.cancelled.set()
         elif action == "install" and payload.get("confirmed") is True:
             with jobs_lock:
-                if stopping or uploads_active or benchmark_state["state"] == "running" or model_setup.status()["state"] == "working" or any(
+                if stopping or uploads_active or model_setup.status()["state"] == "working" or any(
                     job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()
                 ):
                     raise UpdateError("پس از پایان بارگذاری فایل‌ها یا پردازش جاری، نسخهٔ تازه را نصب کنید.")
                 updater.begin_install()
                 stopping = True
-                benchmark_stop.set()
+                setup_worker_stop.set()
             threading.Timer(1, os._exit, args=(0,)).start()
         else:
             abort(400)
@@ -1233,167 +1251,15 @@ def product_update():
     return jsonify(updater.public()), 202
 
 
-@app.put("/api/performance")
-def save_performance():
-    if not ISOLATE_INFERENCE:
-        abort(404)
-    payload = request.get_json(silent=True)
-    if not isinstance(payload, dict) or type(payload.get("threads")) is not int or type(payload.get("gpu")) is not bool:
-        abort(400)
-    system = runtime.resources(USER_ROOT)
-    if not 0 <= payload["threads"] <= runtime.thread_limit(system):
-        return jsonify(error="تعداد رشته‌ها را در محدودهٔ نمایش‌داده‌شده برای این دستگاه انتخاب کنید."), 400
-    with runtime.CONFIG_LOCK:
-        threads = runtime.effective_threads(USER_ROOT, system, configured=payload["threads"])
-        if payload["gpu"] and not any(gpu_valid(key, threads) for key in MODEL_SPECS):
-            return jsonify(error="ابتدا آزمون شتاب گرافیک را برای یک مدل با موفقیت انجام دهید."), 409
-        runtime.write_json(USER_ROOT / "performance.json", {"threads": payload["threads"], "gpu": payload["gpu"]})
-    return performance()
-
-
-def probe_graphics() -> None:
-    capability = {"state": "unavailable"}
-    try:
-        for event in runtime.worker_events(
-            {"action": "capability", "device": "cuda"}, threading.Event(), timeout=25,
-        ):
-            if event["kind"] == "graphics":
-                capability.update(runtime.graphics_diagnostic(event))
-            if event["kind"] == "done":
-                capability.update(runtime.graphics_diagnostic(event))
-                capability["state"] = "available" if event["supported"] else "unavailable"
-    except runtime.WorkerFailure as error:
-        capability.update(state="unavailable", reason=error.reason or error.code)
-    except OSError:
-        capability.update(state="unavailable", reason="unexpected_error")
-    with jobs_lock:
-        gpu_probe.clear()
-        gpu_probe.update(capability)
-
-
-def run_gpu_benchmark(model: str, threads: int, configured_threads: int) -> None:
-    graphics = {"status": "running", "stage": "probe"}
-    context = {"phase": "benchmark", "model": model, "threads": threads, "device": "cuda", "graphics": graphics}
-    active = reports.folder / "active.json"
-    result = {"state": "unavailable", "model": model, "device": "cuda"}
-    exit_code = None
-
-    def checkpoint() -> None:
-        try:
-            runtime.write_json(active, context)
-        except OSError:
-            pass
-
-    try:
-        checkpoint()
-        signature = model_signature(model)
-        base = {"action": "benchmark", "model": model,
-                "model_path": str(MODEL_SPECS[model]["path"]), "threads": threads}
-        timings = {}
-        for device in ("cuda", "cpu"):
-            context["device"] = device
-            graphics["stage"] = "probe" if device == "cuda" else "load"
-            checkpoint()
-            for event in runtime.worker_events({**base, "device": device}, benchmark_stop, timeout=160):
-                kind = event["kind"]
-                if kind == "graphics":
-                    graphics.update(runtime.graphics_diagnostic(event))
-                elif kind == "phase" and event["phase"] == "load":
-                    graphics["stage"] = "load"
-                elif kind == "loaded":
-                    graphics["stage"] = "inference"
-                elif kind == "done":
-                    timings[device] = event["seconds"]
-                    graphics.update(stage="cleanup", **{f"{device}_ms": round(event["seconds"] * 1000)})
-                checkpoint()
-            if benchmark_stop.is_set():
-                return
-        graphics.update(stage="compare")
-        faster = 0 < timings["cuda"] <= timings["cpu"] * 0.85
-        completed = {"state": "completed", "model": model, "faster": faster, "threads": threads,
-                     "signature": signature, "cpu_seconds": timings["cpu"], "gpu_seconds": timings["cuda"],
-                     "configured_threads": configured_threads}
-        with runtime.CONFIG_LOCK:
-            results = gpu_results()
-            results[model] = completed
-            runtime.write_json(USER_ROOT / "gpu-results.json", results)
-        context["device"] = "cuda"
-        graphics.update(status="completed")
-        result = completed
-    except runtime.WorkerFailure as error:
-        if benchmark_stop.is_set():
-            return
-        reason = error.reason or error.code
-        result.update(device=context["device"], reason=reason)
-        graphics.update(status="failed", reason=reason)
-        context.update(error.location)
-        exit_code = error.exit_code
-        if error.reason not in {"no_cuda_device", "unsupported_cuda"}:
-            reports.record(error.code, "benchmark", context, exit_code)
-    except Exception as error:
-        logger.exception("GPU benchmark failed")
-        result.update(device=context["device"], reason="unexpected_error")
-        graphics.update(status="failed", reason="unexpected_error")
-        context.update(runtime.fault_location(error))
-        reports.record("unexpected_error", "benchmark", context)
-    finally:
-        try:
-            if not benchmark_stop.is_set():
-                runtime.write_json(reports.folder / "graphics-benchmark.json", {**context, "exit_code": exit_code})
-        except OSError:
-            logger.exception("Could not save the latest graphics diagnostic")
-        finally:
-            try:
-                active.unlink(missing_ok=True)
-            except OSError:
-                logger.exception("Could not clear the graphics benchmark checkpoint")
-    if result["state"] == "unavailable":
-        try:
-            with runtime.CONFIG_LOCK:
-                results = gpu_results()
-                if results.pop(model, None):
-                    runtime.write_json(USER_ROOT / "gpu-results.json", results)
-        except OSError:
-            logger.exception("Could not invalidate graphics benchmark")
-    with jobs_lock:
-        benchmark_state.clear()
-        benchmark_state.update(result)
-
-
-@app.post("/api/performance/benchmark")
-def start_gpu_benchmark():
-    if not ISOLATE_INFERENCE:
-        abort(404)
-    payload = request.get_json(silent=True)
-    model = payload.get("model") if isinstance(payload, dict) else None
-    if not isinstance(model, str) or model not in MODEL_SPECS or not model_is_available(model):
-        return jsonify(error="ابتدا مدل انتخاب‌شده را نصب کنید."), 400
-    if model == SHENAVA_MODEL_KEY:
-        return jsonify(error="شیوا در این نسخه روی پردازنده اجرا می‌شود."), 400
-    system = runtime.resources(USER_ROOT)
-    maximum = runtime.thread_limit(system)
-    configured = payload.get("threads", min(runtime.settings(USER_ROOT)["threads"], maximum))
-    if type(configured) is not int or not 0 <= configured <= maximum:
-        return jsonify(error="تعداد رشته‌ها را در محدودهٔ نمایش‌داده‌شده برای این دستگاه انتخاب کنید."), 400
-    threads = runtime.effective_threads(USER_ROOT, system, configured=configured)
-    with jobs_lock:
-        if stopping or benchmark_state["state"] == "running" or model_setup.status()["state"] == "working" or any(
-            job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()
-        ):
-            return jsonify(error="پس از پایان تبدیل یا آماده‌سازی مدل، آزمون گرافیک را شروع کنید."), 409
-        benchmark_state.clear()
-        benchmark_state.update(state="running", model=model, threads=threads)
-        benchmark_stop.clear()
-        executor.submit(run_gpu_benchmark, model, threads, configured)
-    return jsonify(ok=True), 202
-
-
 def describe_report(report):
     if not report:
         return jsonify(report=None)
     manual = report["code"] == "manual_report"
+    message = "گزارش فنی به درخواست شما آماده شد." if manual else fault_message(report["code"])
+    if report["code"] == "interrupted" and report.get("phase") == "startup":
+        message = "پایان اجرای قبلی ثبت نشده است. دلیل وقفه مشخص نیست."
     return jsonify(report=report,
-                   message="گزارش فنی به درخواست شما آماده شد." if manual else fault_message(report["code"]),
+                   message=message,
                    guidance="" if manual else report_guidance(report),
                    online=bool(reports.endpoint), destination=runtime.urlsplit(reports.endpoint).hostname if reports.endpoint else None)
 
@@ -1409,16 +1275,7 @@ def pending_report():
 def manual_report():
     if not reports:
         abort(404)
-    with jobs_lock:
-        context = runtime.read_json(reports.folder / "graphics-benchmark.json")
-        if not context:
-            context = {"threads": runtime.effective_threads(USER_ROOT)}
-            if gpu_probe["state"] in {"available", "unavailable"}:
-                context.update(device="cuda", graphics={
-                    **gpu_probe, "stage": "probe", "status": "ready" if gpu_probe["state"] == "available" else "unavailable",
-                })
-    exit_code = context.get("exit_code")
-    report = reports.record("manual_report", "request", context, exit_code if type(exit_code) is int else None)
+    report = reports.record("manual_report", "request", {"threads": runtime.effective_threads(USER_ROOT)})
     if not report:
         return jsonify(error="آماده‌سازی گزارش انجام نشد. فضای خالی دیسک را بررسی کنید و دوباره تلاش کنید."), 507
     return describe_report(report), 201
@@ -1520,7 +1377,7 @@ def model_setup_status():
             if not upload or not upload.filename.lower().endswith(".zip"):
                 raise SetupError("فایل ZIP مدل را انتخاب کنید.")
         with jobs_lock:
-            if stopping or benchmark_state["state"] == "running" or any(job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()):
+            if stopping or any(job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()):
                 raise SetupError("برای نصب مدل ابتدا منتظر پایان صف پردازش بمانید.")
             model_setup.start(request.args.get("key"), source, upload)
     except SetupError as exc:
@@ -1534,7 +1391,7 @@ def control_model_setup():
         abort(404)
     action = request.args.get("action")
     with jobs_lock:
-        if action == "resume" and (stopping or benchmark_state["state"] == "running" or any(
+        if action == "resume" and (stopping or any(
             job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()
         )):
             return jsonify(error="پس از پایان پردازش فایل‌ها دانلود را ادامه دهید."), 409
@@ -1578,11 +1435,10 @@ def exit_product():
         active = [job for job in jobs.values() if job["status"] in ACTIVE_JOB_STATUSES]
         setup = model_setup.status()
         setting_up = setup["state"] == "working"
-        benchmarking = benchmark_state["state"] == "running"
-        if not confirmed and (active or setting_up or benchmarking):
+        if not confirmed and (active or setting_up):
             message = (
                 "تبدیل در جریان است و متن آماده‌شده در تاریخچه ذخیره می‌شود. از برنامه خارج می‌شوید؟"
-                if active else "آماده‌سازی مدل یا آزمون گرافیک هنوز در جریان است. از برنامه خارج می‌شوید؟"
+                if active else "آماده‌سازی مدل هنوز در جریان است. از برنامه خارج می‌شوید؟"
             )
             return jsonify(confirm_exit=True, error=message), 409
         for job in active:
@@ -1596,7 +1452,7 @@ def exit_product():
         remember_view()
         stopping = True
         if ISOLATE_INFERENCE:
-            benchmark_stop.set()
+            setup_worker_stop.set()
     threading.Timer(1, os._exit, args=(0,)).start()
     return jsonify(ok=True)
 
@@ -1663,9 +1519,10 @@ def remove_result(job_id: str) -> bool:
 
 
 def remove_from_batch(job: dict[str, Any]) -> bool:
-    if not job.get("history_saved_at"):
-        return remove_result(job["id"])
     archived = job.copy()
+    mark_history(archived)
+    if not archived.get("history_saved_at"):
+        return remove_result(job["id"])
     for field in ("batch_id", "batch_index", "upload_path"):
         archived.pop(field, None)
     try:
@@ -1728,7 +1585,7 @@ def start_live_capture():
     with jobs_lock:
         if not model_is_available(SHENAVA_MODEL_KEY):
             return jsonify(error="برای تبدیل در لحظه ابتدا مدل شیوا را نصب کنید."), 409
-        if stopping or uploads_active or model_setup.status()["state"] == "working" or benchmark_state["state"] == "running" or any(
+        if stopping or uploads_active or model_setup.status()["state"] == "working" or any(
             job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()
         ):
             return jsonify(error="پس از پایان پردازش جاری می‌توانید ضبط را شروع کنید."), 409
@@ -1815,7 +1672,11 @@ def queue_uploads(uploads: list[FileStorage], batch_id: str | None = None) -> li
     requested_model = request.form.get("model", selected_default_model())
     if requested_model not in MODEL_SPECS:
         raise ValueError("مدل انتخاب‌شده معتبر نیست.")
-    if not model_is_available(requested_model):
+    if requested_model == TINYASR_MODEL_KEY:
+        requested_language = requested_language if requested_language in GOYA_LANGUAGES else "fa"
+        if not model_is_available(requested_model, requested_language):
+            raise ValueError("ابتدا بستهٔ زبان انتخابی گویا را دریافت کنید.")
+    elif not model_is_available(requested_model):
         raise ValueError("فایل‌های مدل انتخاب‌شده کامل یا در دسترس نیستند.")
 
     directories: list[Path] = []
@@ -1836,7 +1697,7 @@ def queue_uploads(uploads: list[FileStorage], batch_id: str | None = None) -> li
             pending[job["id"]] = job
 
         with jobs_lock:
-            if PRODUCT_HOME and (stopping or model_setup.status()["state"] == "working" or benchmark_state["state"] == "running"):
+            if PRODUCT_HOME and (stopping or model_setup.status()["state"] == "working"):
                 raise ValueError("پردازشگر در حال خروج یا آماده‌سازی مدل است. پس از آماده شدن برنامه دوباره تلاش کنید.")
             jobs.update(pending)
             try:
@@ -1862,6 +1723,7 @@ def batch_response(batch_id: str, members: list[dict[str, Any]]) -> dict[str, An
     )
     return {"id": batch_id, "jobs": [
         {**{field: job[field] for field in fields},
+         "history_saved_at": job.get("history_saved_at"),
          "has_partial_text": job["status"] in {"cancelled", "interrupted"} and job_has_result(job),
          "can_retry": bool(PRODUCT_HOME and job["status"] == "interrupted" and job_media(job).is_file())}
         for job in members
@@ -1928,9 +1790,9 @@ def retry_job(job_id):
         if job["status"] != "interrupted" or not job_media(job).is_file():
             return jsonify(error="فایل اولیه برای تلاش دوباره در دسترس نیست."), 409
         model = job.get("requested_model")
-        if model not in MODEL_SPECS or not model_is_available(model):
+        if model not in MODEL_SPECS or not model_is_available(model, job.get("requested_language")):
             return jsonify(error="ابتدا مدل این فایل را آماده کنید."), 409
-        if stopping or benchmark_state["state"] == "running" or model_setup.status()["state"] == "working":
+        if stopping or model_setup.status()["state"] == "working":
             return jsonify(error="پس از آماده شدن برنامه دوباره تلاش کنید."), 409
         if job_has_result(job):
             history_id = uuid.uuid5(uuid.UUID(job_id), job["finished_at"]).hex

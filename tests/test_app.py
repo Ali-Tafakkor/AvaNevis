@@ -52,8 +52,8 @@ class AppTests(unittest.TestCase):
         home = self.client.get("/")
         self.assertEqual(home.status_code, 200)
         self.assertNotIn('value="large-v3"', home.get_data(as_text=True))
-        self.assertIn("Givia Persian Turbo", home.get_data(as_text=True))
-        self.assertIn("Nava CT2", home.get_data(as_text=True))
+        self.assertRegex(home.get_data(as_text=True), r">جیوا</option>")
+        self.assertRegex(home.get_data(as_text=True), r">نوا</option>")
         self.assertIn('id="model"', home.get_data(as_text=True))
         system = self.client.get("/api/system")
         self.assertEqual(system.status_code, 200)
@@ -153,41 +153,51 @@ class AppTests(unittest.TestCase):
             self.assertFalse(whisper_app.jobs)
             self.assertEqual(list(Path(directory).iterdir()), [])
 
-    def test_history_keeps_only_saved_text_after_queue_deletion_and_restart(self) -> None:
+    def test_history_saves_all_text_and_keeps_it_after_queue_deletion_and_restart(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with patch.multiple(whisper_app, PRODUCT_HOME=str(root), JOBS_DIR=root,
                                 VIEW_FILE=root / "workspace.json", jobs={}), \
                     patch.object(whisper_app.executor, "submit"):
                 batch = self.client.post("/api/batches", data={
-                    "files": [(BytesIO(b"first"), "first.wav"), (BytesIO(b"second"), "second.wav")],
+                    "files": [(BytesIO(b"first"), "first.wav"), (BytesIO(b"second"), "second.wav"),
+                              (BytesIO(b"silence"), "silence.wav")],
                 }).json
-                first, second = [item["id"] for item in batch["jobs"]]
+                first, second, silence = [item["id"] for item in batch["jobs"]]
                 self.assertTrue(self.client.get("/api/system").json["transcription_active"])
                 self.assertEqual(self.client.put(f"/api/history/{first}").status_code, 409)
-                whisper_app.update_job(first, status="completed", transcript="Saved transcript")
-                whisper_app.update_job(second, status="completed", transcript="Unsaved transcript")
+                whisper_app.update_job(first, status="completed", transcript="First transcript")
+                whisper_app.update_job(second, status="completed", transcript="Second transcript")
+                whisper_app.update_job(silence, status="completed", transcript="")
                 self.assertFalse(self.client.get("/api/system").json["transcription_active"])
-                self.assertEqual(self.client.get("/api/history").json, [])
-                self.assertEqual(self.client.delete(f"/api/jobs/{second}").status_code, 404)
+                history = {item["id"]: item for item in self.client.get("/api/history").json}
+                self.assertEqual(set(history), {first, second})
+                first_saved_at = history[first]["history_saved_at"]
 
                 saved_url = f"/api/history/{first}"
                 self.assertEqual(self.client.put(saved_url).status_code, 204)
-                first_saved_at = self.client.get("/api/history").json[0]["history_saved_at"]
                 self.assertEqual(self.client.put(saved_url).status_code, 204)
-                self.assertEqual(self.client.get("/api/history").json[0]["history_saved_at"], first_saved_at)
+                stored = self.client.get(f"/api/jobs/{first}").json
+                self.assertEqual(stored["history_saved_at"], first_saved_at)
+
+                # Older builds wrote completed transcripts with a null history timestamp.
+                whisper_app.jobs[second]["history_saved_at"] = None
+                whisper_app.persist_job(whisper_app.jobs[second])
+                whisper_app.jobs.clear()
+                whisper_app.load_saved_jobs()
+                self.assertEqual({item["id"] for item in self.client.get("/api/history").json}, {first, second})
                 self.assertEqual(self.client.delete(f"/api/batches/{batch['id']}").status_code, 204)
 
                 whisper_app.jobs.clear()
                 whisper_app.load_saved_jobs()
                 self.assertEqual(self.client.get(f"/api/batches/{batch['id']}").status_code, 404)
-                self.assertEqual(self.client.get(f"/api/jobs/{second}").status_code, 404)
-                self.assertEqual(self.client.get(f"/api/jobs/{first}/media").status_code, 404)
-                self.assertEqual(self.client.get(f"/api/jobs/{first}").json["transcript"], "Saved transcript")
+                for job_id, transcript in [(first, "First transcript"), (second, "Second transcript")]:
+                    self.assertEqual(self.client.get(f"/api/jobs/{job_id}/media").status_code, 404)
+                    self.assertEqual(self.client.get(f"/api/jobs/{job_id}").json["transcript"], transcript)
                 self.assertEqual(self.client.get(f"/api/jobs/{first}/download/md").status_code, 200)
-                self.assertEqual([item["id"] for item in self.client.get("/api/history").json], [first])
+                self.assertEqual(self.client.get(f"/api/jobs/{silence}").status_code, 404)
                 self.assertEqual(self.client.delete(f"/api/jobs/{first}").status_code, 204)
-                self.assertEqual(self.client.get("/api/history").json, [])
+                self.assertEqual([item["id"] for item in self.client.get("/api/history").json], [second])
                 self.assertFalse((root / first).exists())
 
     def test_cancel_keeps_all_finished_segments_and_distinguishes_no_text(self) -> None:

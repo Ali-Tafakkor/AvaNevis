@@ -68,6 +68,19 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), b"installer")
             self.assertFalse(destination.with_suffix(".part").exists())
 
+    def test_notes_hide_checksum_while_asset_verification_keeps_it(self):
+        metadata = release()
+        digest = metadata["assets"][0]["digest"].split(":")[1]
+        for checksum in (f"SHA-256\n\n`{digest}`", f"## SHA-256\n\n```text\n{digest}\n```",
+                         f"**SHA-256**: {digest}"):
+            with self.subTest(checksum=checksum):
+                metadata["body"] = f"- جزئیات به‌روزرسانی\n\n{checksum}\n\n## بخش بعدی"
+                item = candidate(metadata, "1.6.1", False)
+                self.assertNotIn("SHA-256", item["notes"])
+                self.assertNotIn(digest, item["notes"])
+                self.assertIn("## بخش بعدی", item["notes"])
+                self.assertEqual(item["sha256"], digest)
+
     def test_download_checks_cancel_and_rejects_foreign_redirect(self):
         item = candidate(release(), "1.6.1", False)
         with tempfile.TemporaryDirectory() as directory:

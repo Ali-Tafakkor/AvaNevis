@@ -27,6 +27,10 @@ async function verify() {
   page.on("pageerror", (error) => errors.push(error.message));
 
   try {
+    await page.route("**/api/reports/pending", route => route.fulfill({ json: {
+      report: { id: "a".repeat(32), code: "interrupted", phase: "startup", at: "2026-11-29T12:00:00Z" },
+      message: "پایان اجرای قبلی ثبت نشده است.", guidance: "", online: false,
+    } }));
     await page.goto(`${address}/open?key=${token}`);
     assert.equal(new URL(page.url()).pathname, "/");
     const previousSetup = await page.request.get(address + "/setup", { maxRedirects: 0 });
@@ -35,6 +39,17 @@ async function verify() {
     assert.equal(await page.locator("#open-live").isDisabled(), true);
     assert.equal(await page.locator("header #exit-product").isVisible(), true);
     assert.equal(await page.locator("#copy-diagnostics").count(), 0);
+    const reportNotice = page.locator("#report-notice");
+    await reportNotice.waitFor();
+    assert.equal(await page.locator("#fault-report").isVisible(), false);
+    await reportNotice.click();
+    await page.locator("#fault-time").waitFor();
+    await page.locator("#fault-later").click();
+    await page.reload();
+    await reportNotice.waitFor();
+    assert.equal(await page.locator("#fault-report").isVisible(), false);
+    await page.unroute("**/api/reports/pending");
+    await reportNotice.waitFor({ state: "hidden" });
     const system = await (await page.request.get(address + "/api/system")).json();
     assert.equal(await page.locator(".brand-version").textContent(), system.version);
     assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(8, 26, 35)");
@@ -63,14 +78,19 @@ async function verify() {
     assert.equal(await shenava.locator('[data-source="online"]').isVisible(), true);
     assert.equal(await shenava.locator('[data-source="github"]').isVisible(), true);
     await shenava.locator("summary").click();
-    await drawer.locator("#performance-settings summary").click();
-    const performance = await (await page.request.get(address + "/api/performance")).json();
-    await drawer.locator(`#performance-threads option[value="${performance.maximum_threads}"]`).waitFor({ state: "attached" });
-    assert.equal(await drawer.locator("#performance-threads option").count(), performance.maximum_threads + 1);
-    await drawer.locator("#performance-settings summary").click();
-    const hardware = drawer.locator("summary").filter({ hasText: "سخت‌افزار موردنیاز" });
+    const hardware = drawer.locator("summary").filter({ hasText: "تنظیمات سخت‌افزار" });
     await hardware.click();
     assert.equal((await page.locator("#models").textContent()).includes("AVX2"), false);
+    const threads = drawer.locator("#cpu-threads");
+    await threads.selectOption("1");
+    await drawer.locator("#cpu-thread-status").getByText(/ذخیره شد/).waitFor();
+    assert.equal((await (await page.request.get(address + "/api/system")).json()).cpu_threads, 1);
+    await page.reload();
+    await modelButton.click();
+    await hardware.click();
+    assert.equal(await threads.inputValue(), "1");
+    await threads.selectOption("0");
+    await drawer.locator("#cpu-thread-status").getByText(/ذخیره شد/).waitFor();
     await hardware.click();
     await page.waitForFunction(() => document.querySelector("#models").getBoundingClientRect().left > 0);
     await page.screenshot({ path: path.join(profile, "drawer.png"), animations: "disabled" });
@@ -253,7 +273,7 @@ async function verify() {
     await reopened.locator("#history-card summary").click();
     await reopened.locator("#history-list").getByText(names[1], { exact: true }).waitFor();
     await reopened.getByRole("button", { name: "تنظیمات", exact: true }).click();
-    await reopened.locator(".model-option summary").filter({ hasText: "جیوا توربو" }).click();
+    await reopened.locator(".model-option summary").filter({ hasText: "جیوا" }).click();
     await reopened.locator('[data-model="givia-persian-turbo"] input').setInputFiles(path.join(models, "Givia-Persian-Turbo-CT2-Windows.zip"));
     await reopened.waitForFunction(() => !document.querySelector('#model option[value="givia-persian-turbo"]').disabled, null, { timeout: 180000 });
     await reopened.getByRole("button", { name: "بستن تنظیمات" }).click();

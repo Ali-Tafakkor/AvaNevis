@@ -13,7 +13,7 @@ MODELS = {
 
 
 def main() -> None:
-    packages = ["faster-whisper", "ctranslate2", "av", "Flask", "waitress", "fpdf2", "uharfbuzz"]
+    packages = ["faster-whisper", "ctranslate2", "av", "Flask", "waitress", "fpdf2", "uharfbuzz", "wasmtime"]
     versions = {name: importlib.metadata.version(name) for name in packages}
     from faster_whisper import WhisperModel
 

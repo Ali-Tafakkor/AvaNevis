@@ -16,6 +16,7 @@ const elements = {
   modelDescription: $("#model-description"),
   language: $("#language"),
   languageHint: $("#language-hint"),
+  goyaLanguageDownload: $("#goya-language-download"),
   batchCard: $("#batch-card"),
   batchSummary: $("#batch-summary"),
   batchFiles: $("#batch-files"),
@@ -53,6 +54,7 @@ const elements = {
 const selectedFiles = [];
 const queueRows = new Map();
 const persianDigits = new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 0 });
+const languageNames = { fa: "فارسی", en: "انگلیسی", ar: "عربی" };
 const terminalStatuses = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const statusLabels = {
   queued: "در صف",
@@ -117,13 +119,24 @@ function showError(title, message) {
 function syncModelSettings() {
   const option = elements.model.selectedOptions[0];
   const forcedLanguage = option?.dataset.forcedLanguage;
+  const goya = option?.dataset.goyaLanguages ? JSON.parse(option.dataset.goyaLanguages) : null;
   elements.modelDescription.textContent = option?.dataset.description || "";
+  for (const language of elements.language.options) {
+    language.disabled = (language.value === "auto" && Boolean(goya)) || (language.value === "ar" && !goya);
+  }
   if (forcedLanguage) elements.language.value = forcedLanguage;
+  if (goya && elements.language.value === "auto") elements.language.value = "fa";
+  const language = elements.language.value;
+  const needsDownload = Boolean(goya && !goya[language]);
   elements.language.disabled = Boolean(uploading || forcedLanguage);
-  elements.submit.disabled = uploading || selectedFiles.length === 0 || !option || option.disabled;
+  elements.submit.disabled = uploading || selectedFiles.length === 0 || !option || option.disabled || needsDownload;
   elements.languageHint.textContent = forcedLanguage
-    ? "این مدل مخصوص فارسی است؛ زبان به‌طور خودکار روی فارسی تنظیم شد."
-    : "زبان را می‌توانید دستی مشخص کنید.";
+    ? "زبان این مدل فارسی است."
+    : needsDownload ? `برای تبدیل به ${languageNames[language]} بستهٔ زبان را دریافت کنید.` : "زبان را می‌توانید دستی مشخص کنید.";
+  if (elements.goyaLanguageDownload) {
+    elements.goyaLanguageDownload.hidden = !needsDownload;
+    elements.goyaLanguageDownload.disabled = uploading;
+  }
 }
 
 function queueRow(name, index) {
@@ -205,7 +218,20 @@ function addFiles(files) {
   renderSelection();
 }
 
-elements.model.addEventListener("change", syncModelSettings);
+let modelWasSelected = false;
+elements.model.addEventListener("change", () => {
+  modelWasSelected = true;
+  syncModelSettings();
+});
+function prepareGoyaLanguage() {
+  syncModelSettings();
+  if (elements.goyaLanguageDownload?.hidden === false && !uploading) {
+    const key = elements.language.value === "ar" ? "tinyasr-ar" : "tinyasr-en-fa";
+    window.dispatchEvent(new CustomEvent("goya-language-requested", { detail: key }));
+  }
+}
+elements.language.addEventListener("change", prepareGoyaLanguage);
+elements.goyaLanguageDownload?.addEventListener("click", prepareGoyaLanguage);
 elements.file.addEventListener("change", () => {
   addFiles([...elements.file.files]);
   elements.file.value = "";
@@ -325,7 +351,8 @@ async function showResult(job, navigate = false) {
     const probability = result.language_probability
       ? ` · اطمینان زبان ${persianDigits.format(Math.round(result.language_probability * 100))}٪`
       : "";
-    elements.resultMeta.textContent = `مدل: ${result.model_label} · زبان: ${result.detected_language || "نامشخص"} · مدت فایل ${formatDuration(result.duration_seconds)} · زمان پردازش ${formatDuration(result.transcription_seconds)}${probability}`;
+    const language = languageNames[result.detected_language] || result.detected_language || "نامشخص";
+    elements.resultMeta.textContent = `مدل: ${result.model_label} · زبان: ${language} · مدت فایل ${formatDuration(result.duration_seconds)} · زمان پردازش ${formatDuration(result.transcription_seconds)}${probability}`;
     elements.copy.disabled = !result.transcript;
     if (elements.saveText) {
       elements.saveText.disabled = !result.transcript || Boolean(result.history_saved_at);
@@ -405,7 +432,7 @@ function renderBatch(batch) {
       button.setAttribute("aria-label", `${label} ${job.original_name}`);
       button.dataset.status = job.status;
       button.dataset.partial = String(job.has_partial_text);
-      if (job.has_partial_text) historyChanged = true;
+      if (job.history_saved_at) historyChanged = true;
       button.disabled = !terminalStatuses.has(job.status);
       button.onclick = button.disabled ? null : () => showResult(job, true);
       button.setAttribute("aria-pressed", String(job.id === selectedResultId));
@@ -498,7 +525,7 @@ function readBatchFromAddress() {
 
 elements.form.addEventListener("submit", (event) => {
   event.preventDefault();
-  if (!selectedFiles.length || uploading || batchId) return;
+  if (!selectedFiles.length || uploading || batchId || elements.submit.disabled) return;
   const form = new FormData();
   for (const file of selectedFiles) form.append("files", file);
   form.append("model", elements.model.value);
@@ -608,11 +635,12 @@ async function refreshSystem() {
     for (const model of data.models) {
       const option = [...elements.model.options].find((item) => item.value === model.key);
       if (!option) continue;
-      option.disabled = !model.available;
-      option.textContent = model.label + (model.available ? "" : " — نصب نشده");
+      option.disabled = !model.available && !model.recommended;
+      if (model.languages) option.dataset.goyaLanguages = JSON.stringify(model.languages);
+      option.textContent = model.label + (model.recommended ? " (پیشنهادی)" : "") + (model.available ? "" : " — نصب نشده");
     }
-    const isCurrentAvailable = data.models.some((model) => model.key === currentModel && model.available);
-    if (!isCurrentAvailable && availableCount) elements.model.value = data.default_model;
+    const isCurrentAvailable = data.models.some((model) => model.key === currentModel && (model.available || model.recommended));
+    if ((!modelWasSelected || !isCurrentAvailable) && availableCount) elements.model.value = data.default_model;
     const installPrompt = $("#install-model-prompt");
     if (installPrompt) installPrompt.hidden = availableCount > 0;
     syncModelSettings();

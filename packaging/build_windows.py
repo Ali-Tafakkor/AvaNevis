@@ -22,17 +22,21 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "packaging"
 sys.path.insert(0, str(ROOT))
-from model_setup import CATALOG, verify_file
+from model_setup import CATALOG, TINYASR_REVISION, verify_file
 
-VERSION = "1.7.1"
+VERSION = "1.7.6"
 WEBVIEW2_SDK = "1.0.3912.50"
 WEBVIEW2_SHA256 = "8dd696301d8e5ad8389f26b636329bbf35754b793974e82168b1f6dda234eb07"
 MODELS = {"nava-ct2": "nava-ct2", "givia-persian-turbo": "faster-whisper-large-v3-turbo-persian"}
+TINYASR_RUNTIME = {
+    "tinyasr-mt.wasm": ("web/tinyasr-mt.wasm", 729227, "eef276a2f33653355744d6952ddf3299eeaa74dfcd649e6efb78bd15ded7d033"),
+    "LICENSE": ("LICENSE", 35149, "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"),
+}
 
 
 def copy_dependencies(libraries: Path) -> None:
     source = ROOT / ".venv" / "Lib" / "site-packages"
-    pending = ["flask", "waitress", "faster-whisper", "fpdf2", "uharfbuzz", "httpx", "sherpa-onnx"]
+    pending = ["flask", "waitress", "faster-whisper", "fpdf2", "uharfbuzz", "httpx", "sherpa-onnx", "wasmtime"]
     copied = set()
     resolved = []
     while pending:
@@ -47,7 +51,8 @@ def copy_dependencies(libraries: Path) -> None:
             if requirement.marker is None or requirement.marker.evaluate({"extra": ""}):
                 pending.append(requirement.name)
         for item in distribution.files or ():
-            if ".." in item.parts or "__pycache__" in item.parts or item.suffix == ".pyc":
+            if (".." in item.parts or "__pycache__" in item.parts or item.suffix == ".pyc"
+                    or item.as_posix() == "ctranslate2/cudnn64_9.dll"):
                 continue
             original = source / item
             if original.is_file():
@@ -85,21 +90,49 @@ def stage_webview2(stage: Path) -> list[Path]:
     return assemblies
 
 
+def stage_tinyasr(stage: Path) -> None:
+    cache = ROOT / "tmp" / "tinyasr-runtime"
+    cache.mkdir(parents=True, exist_ok=True)
+    target = stage / "tinyasr-runtime"
+    target.mkdir()
+    for name, (upstream, size, digest) in TINYASR_RUNTIME.items():
+        cached = cache / name
+        if not verify_file(cached, size, digest):
+            url = f"https://raw.githubusercontent.com/dkaraush/tinyasr/{TINYASR_REVISION}/{upstream}"
+            with urlopen(url, timeout=30) as response:
+                data = response.read(size + 1)
+            if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+                raise SystemExit(f"TinyASR runtime file did not match the catalog: {name}")
+            with tempfile.TemporaryDirectory(prefix="tinyasr-", dir=cache) as download:
+                path = Path(download) / name
+                path.write_bytes(data)
+                path.replace(cached)
+        shutil.copy2(cached, target / name)
+    (target / "SOURCE.txt").write_text(
+        f"TinyASR, GPL-3.0-or-later\nhttps://github.com/dkaraush/tinyasr/tree/{TINYASR_REVISION}\n",
+        encoding="ascii",
+    )
+
+
 def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: str | None = None,
                   pilot: bool = False) -> None:
     runtime = stage / "runtime"
     shutil.copytree(ROOT / ".runtime", runtime, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     (runtime / "python313._pth").write_text("python313.zip\n.\n..\n..\\libraries\n", encoding="ascii")
     for source in (ROOT / "app.py", ROOT / "model_setup.py", ROOT / "runtime_support.py",
-                   ROOT / "inference_worker.py", ROOT / "windows_update.py", SOURCES / "product_start.py"):
+                   ROOT / "inference_worker.py", ROOT / "tinyasr_engine.py", ROOT / "windows_update.py",
+                   SOURCES / "product_start.py"):
         py_compile.compile(str(source), cfile=str(stage / source.with_suffix(".pyc").name),
                            dfile=source.name, doraise=True)
     (stage / "support.json").write_text(json.dumps({"report_url": report_url}), encoding="utf-8")
+    shutil.copy2(ROOT / "LICENSE", stage / "AvaNevis-LICENSE.txt")
+    shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", stage)
     shutil.copy2(SOURCES / "راهنمای آوانویس.txt", stage)
     shutil.copy2(SOURCES / "AvaNevis.exe.config", stage)
     for folder in ("static", "templates"):
         shutil.copytree(ROOT / folder, stage / folder)
     copy_dependencies(stage / "libraries")
+    stage_tinyasr(stage)
     if crt_dir:
         for item in crt_dir.glob("*.dll"):
             if item.name.startswith(("msvcp140", "vcruntime140", "concrt140")) and "_clr" not in item.name:
@@ -128,10 +161,11 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: s
                     "/codepage:65001", "/reference:System.Windows.Forms.dll", f"/win32icon:{icon}",
                     f"/out:{stage / 'AvaNevis-Update.exe'}", str(SOURCES / "UpdateRunner.cs")], check=True)
     subprocess.run([str(runtime / "python.exe"), "-B", "-c",
-                    "import av, faster_whisper, flask, fpdf, httpx, onnxruntime, uharfbuzz, waitress; "
+                    "import av, faster_whisper, flask, fpdf, httpx, onnxruntime, uharfbuzz, waitress, wasmtime; "
                     "from importlib.util import find_spec; "
                     "assert all(find_spec(name).origin.endswith('.pyc') for name in "
-                    "('product_start', 'app', 'model_setup', 'runtime_support', 'inference_worker', 'windows_update'))"],
+                    "('product_start', 'app', 'model_setup', 'runtime_support', 'inference_worker', "
+                    "'tinyasr_engine', 'windows_update'))"],
                    cwd=stage, check=True)
     subprocess.run([str(runtime / "python.exe"), "-B", "-c",
                     "from sherpa_onnx import OfflineRecognizer; assert callable(OfflineRecognizer.from_nemo_ctc)"],
@@ -195,7 +229,7 @@ def main():
     shutil.copy2(SOURCES / "راهنمای آوانویس.txt", destination)
     artifacts = [destination / f"AvaNevis-{args.version}-Windows-x64-{'Pilot-' if args.pilot else ''}Setup.exe"]
     if args.models:
-        artifacts.extend(destination / model["archive"] for model in CATALOG.values())
+        artifacts.extend(destination / model["archive"] for model in CATALOG.values() if model.get("github", True))
     checksums = []
     for item in artifacts:
         with item.open("rb") as stream:

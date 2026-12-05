@@ -1,4 +1,6 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param([switch]$SkipModelCheck)
+
+$ErrorActionPreference = "Stop"
 
 $Runtime = Join-Path $PSScriptRoot ".runtime"
 $Python = Join-Path $Runtime "python.exe"
@@ -32,7 +34,7 @@ if (-not (Test-Path -LiteralPath $Python) -or -not (Test-Path -LiteralPath (Join
 @("python313.zip", ".", "..", "..\.venv\Lib\site-packages") |
     Set-Content -LiteralPath (Join-Path $Runtime "python313._pth") -Encoding ASCII
 
-& $Python -c "import av, faster_whisper, flask, fpdf, httpx, huggingface_hub, pypdf, uharfbuzz, waitress"
+& $Python -c "import av, faster_whisper, flask, fpdf, httpx, huggingface_hub, pypdf, uharfbuzz, waitress, wasmtime"
 if ($LASTEXITCODE -eq 0) {
     & $Python -c "from sherpa_onnx import OfflineRecognizer"
 }
@@ -46,6 +48,11 @@ if ($LASTEXITCODE -ne 0) {
     if ($LASTEXITCODE -ne 0) {
         throw "نصب بسته‌های پایتون کامل نشد."
     }
+}
+
+if ($SkipModelCheck) {
+    Write-Host "محیط پایتون برای ساخت آوانویس آماده است." -ForegroundColor Green
+    return
 }
 
 & $Python (Join-Path $PSScriptRoot "verify_install.py")

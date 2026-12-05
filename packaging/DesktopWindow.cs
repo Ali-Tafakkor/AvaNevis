@@ -54,7 +54,7 @@ internal sealed class DesktopWindow : Form
             view.ZoomFactor = 1.0;
             view.CoreWebView2.WebMessageReceived += OnWebMessage;
             view.CoreWebView2.PermissionRequested += OnPermissionRequest;
-            view.CoreWebView2.ProcessFailed += delegate { Launcher.NoteFault(profile, "webview_error"); };
+            view.CoreWebView2.ProcessFailed += OnProcessFailed;
             view.CoreWebView2.NavigationStarting += OnNavigation;
             view.CoreWebView2.NewWindowRequested += (sender, request) =>
             {
@@ -92,6 +92,22 @@ internal sealed class DesktopWindow : Form
     {
         if (disposing) focusTimer.Dispose();
         base.Dispose(disposing);
+    }
+
+    private void OnProcessFailed(object sender, CoreWebView2ProcessFailedEventArgs failure)
+    {
+        try
+        {
+            File.AppendAllText(Path.Combine(profile, "launcher.log"), String.Format(
+                "{0:O} WebView2 {1} {2} 0x{3:X8}{4}", DateTime.UtcNow,
+                failure.ProcessFailedKind, failure.Reason, failure.ExitCode, Environment.NewLine));
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+
+        if (failure.ProcessFailedKind != CoreWebView2ProcessFailedKind.GpuProcessExited &&
+            failure.ProcessFailedKind != CoreWebView2ProcessFailedKind.UtilityProcessExited)
+            Launcher.NoteFault(profile, "webview_error");
     }
 
     private bool IsAppOrigin(string uri)

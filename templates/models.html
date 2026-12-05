@@ -2,7 +2,7 @@
   <header class="sidebar-heading">
     <div>
       <h2 id="models-title">تنظیمات</h2>
-      <p>مدل‌ها و منابع پردازش را تنظیم کنید.</p>
+      <p>مدل‌ها، به‌روزرسانی و پشتیبانی.</p>
     </div>
     <form method="dialog">
       <button class="icon-button glass sidebar-close" type="submit" aria-label="بستن تنظیمات" autofocus>×</button>
@@ -28,28 +28,64 @@
   <div class="model-list">
     {% for model in models | reverse %}
       {% set package = catalog[model.key] %}
-      <details class="model-option" {% if model.key == 'nava-ct2' and not model.available %}open{% endif %}>
+      {% set primary_ready = model.languages.fa if model.recommended else model.available %}
+      <details class="model-option" {% if model.recommended and not model.available %}open{% endif %}>
         <summary>
-          <strong>{{ model.short_label }}</strong>
-          <span class="model-size">{{ package.gigabytes | string | replace('.', '٫') }} گیگابایت</span>
+          <strong>{{ model.short_label }}{% if model.recommended %} (پیشنهادی){% endif %}</strong>
+          <span class="model-size">{% if package.gigabytes < 0.1 %}{{ package.megabytes }} مگابایت{% else %}{{ package.gigabytes | string | replace('.', '٫') }} گیگابایت{% endif %}</span>
           <span class="model-installed" data-installed="{{ model.key }}" {% if not model.available %}hidden{% endif %}>نصب شده</span>
         </summary>
         <div class="model-content">
           <p>{{ model.description }}</p>
-          <div class="setup-actions" data-model="{{ model.key }}" data-ready="{{ 'true' if model.available else 'false' }}">
-            {% if not model.available %}
+          <div class="setup-actions" data-model="{{ model.key }}" data-ready="{{ 'true' if primary_ready else 'false' }}">
+            {% if not primary_ready %}
               {% if package.legacy %}<button class="primary-button" data-source="legacy" type="button">کپی مدل از نسخهٔ قبلی</button>{% endif %}
               {% if package.nearby %}<button class="{{ 'secondary-button glass' if package.legacy else 'primary-button' }}" data-source="nearby" type="button">نصب از بستهٔ کنار نصب‌کننده</button>{% endif %}
             {% endif %}
             {% if package.online %}
-              <button class="{{ 'secondary-button glass' if package.nearby or package.legacy else 'primary-button' }}" data-source="online" type="button" {% if model.available %}disabled{% endif %}>دانلود از هاگینگ‌فیس</button>
+              <button class="{{ 'secondary-button glass' if package.nearby or package.legacy else 'primary-button' }}" data-source="online" type="button" {% if primary_ready %}disabled{% endif %}>{{ 'دانلود فارسی و انگلیسی' if model.recommended else package.online_label }}</button>
             {% endif %}
-            <button class="secondary-button glass" data-source="github" type="button" {% if model.available %}disabled{% endif %}>دانلود از گیت‌هاب</button>
-            {% if not model.available %}
+            {% if package.github %}
+              <button class="secondary-button glass" data-source="github" type="button" {% if primary_ready %}disabled{% endif %}>دانلود از گیت‌هاب</button>
+            {% endif %}
+            {% if not primary_ready %}
               <button class="secondary-button glass" data-source="upload" type="button">انتخاب فایل ZIP</button>
               <input type="file" accept=".zip" hidden aria-label="فایل ZIP مدل">
             {% endif %}
           </div>
+          {% if model.recommended %}
+          <div class="setup-actions" data-model="tinyasr-ar" data-ready="{{ 'true' if model.languages.ar else 'false' }}">
+            <button class="secondary-button glass" data-source="online" type="button" {% if model.languages.ar %}disabled{% endif %}>دانلود عربی</button>
+            <span class="model-installed" data-installed="tinyasr-ar" {% if not model.languages.ar %}hidden{% endif %}>عربی نصب شده</span>
+          </div>
+          <details id="goya-performance" class="goya-performance">
+            <summary>تنظیم سرعت و دقت</summary>
+            <div class="goya-settings">
+              {% for field, label, hint in [
+                ('threads', 'تنظیم سرعت', 'تعداد رشته‌های پردازنده را برای تبدیل فایل تغییر می‌دهد.'),
+                ('beam', 'تنظیم دقت', 'Beam تعداد مسیرهای احتمالی متن را تعیین می‌کند. مقدار بالاتر ممکن است زمان تبدیل را افزایش دهد.')
+              ] %}
+              {% set setting = goya_profile[field] %}
+              <div class="goya-setting">
+                <div>
+                  <label for="goya-{{ field }}">{{ label }}</label>
+                  <p id="goya-{{ field }}-hint" class="field-hint">{{ hint }}</p>
+                </div>
+                <select id="goya-{{ field }}" data-goya-field="{{ field }}" aria-describedby="goya-{{ field }}-hint goya-effective">
+                  <option value="0">خودکار ({{ setting.auto }})</option>
+                  {% for value in range(1, setting.limit + 1) %}
+                  <option value="{{ value }}" {% if value == setting.choice %}selected{% endif %}>{{ value }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+              {% endfor %}
+              <div class="goya-setting-status">
+                <p id="goya-effective" class="field-hint">اجرای بعدی با {{ goya_profile.threads.effective }} رشته و Beam {{ goya_profile.beam.effective }}.</p>
+                <p id="goya-status" class="field-hint" role="status"></p>
+              </div>
+            </div>
+          </details>
+          {% endif %}
           <a class="model-source" href="{{ package.source }}" target="_blank" rel="noopener noreferrer">سازنده و مجوز {{ package.license }}</a>
         </div>
       </details>
@@ -57,27 +93,6 @@
   </div>
 
   <a class="model-source" href="{{ github_model_release }}" target="_blank" rel="noopener noreferrer">صفحهٔ عمومی بسته‌های مدل در گیت‌هاب</a>
-
-  <details class="sidebar-details" id="performance-settings">
-    <summary>منابع و شیوهٔ اجرا</summary>
-    <form id="performance-form" data-cpu-only-model="{{ cpu_only_model }}">
-      <p id="performance-resources" class="field-hint" role="status"></p>
-      <p id="performance-graphics" class="field-hint" role="status"></p>
-      <a id="performance-cuda-guide" class="model-source" href="https://docs.nvidia.com/cuda/archive/12.8.1/cuda-installation-guide-microsoft-windows/index.html#install-the-cuda-software" target="_blank" rel="noopener noreferrer" hidden>راهنمای رسمی نصب CUDA 12 برای ویندوز</a>
-      <label for="performance-threads">رشته‌های پردازنده</label>
-      <select id="performance-threads">
-        <option value="0">خودکار</option>
-      </select>
-      <p class="field-hint">سقف رشته‌ها از تعداد پردازنده‌های منطقی و رم دستگاه محاسبه می‌شود. رشته‌های کمتر فضای بیشتری برای کار هم‌زمان باقی می‌گذارد. تنظیم جدید در تبدیل بعدی اعمال می‌شود.</p>
-      <label><input id="performance-gpu" type="checkbox" disabled> اجازهٔ استفاده از گرافیک برای مدل‌های سریع‌تر در آزمون</label>
-      <div class="setup-actions">
-        <button class="secondary-button glass" id="performance-benchmark" type="button" disabled>سنجش CPU و GPU با مدل انتخابی</button>
-        <button class="primary-button" id="performance-save" type="submit">ذخیرهٔ تنظیمات</button>
-        <button class="secondary-button glass" id="performance-report" type="button" hidden>گزارش فنی گرافیک</button>
-      </div>
-      <p id="performance-feedback" role="status"></p>
-    </form>
-  </details>
 
   <details class="sidebar-details" id="update-settings">
     <summary>به‌روزرسانی برنامه</summary>
@@ -103,16 +118,25 @@
   </details>
 
   <details class="sidebar-details">
-    <summary>سخت‌افزار موردنیاز</summary>
+    <summary>تنظیمات سخت‌افزار</summary>
+    <label for="cpu-threads">تعداد رشته‌های پردازنده برای مدل</label>
+    <select id="cpu-threads" aria-describedby="cpu-thread-hint cpu-thread-status">
+      <option value="0" {% if not cpu_thread_choice %}selected{% endif %}>خودکار</option>
+      {% for threads in range(1, cpu_thread_limit + 1) %}
+      <option value="{{ threads }}" {% if threads == cpu_thread_choice %}selected{% endif %}>{{ threads }}</option>
+      {% endfor %}
+    </select>
+    <p id="cpu-thread-hint" class="field-hint">آوانویس در حالت خودکار با توجه به منابع دستگاه انتخاب می‌کند. تعداد رشتهٔ گویا در بخش «تنظیم سرعت و دقت» تعیین می‌شود.</p>
+    <p id="cpu-thread-status" class="field-hint" role="status"></p>
     <dl>
       <dt>سیستم‌عامل</dt>
       <dd>ویندوز ۱۰ یا ۱۱ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.</dd>
       <dt>حداقل پیشنهادی</dt>
       <dd>۸ گیگابایت رم و پردازندهٔ ۴ هسته‌ای در حد <bdi>Core i5-8250U</bdi> یا <bdi>Ryzen 5 2500U</bdi>.</dd>
       <dt>برای فایل‌های طولانی</dt>
-      <dd>۱۶ گیگابایت رم و پردازندهٔ ۶ هسته‌ای یا سریع‌تر. گرافیک سازگار را می‌توانید در بخش منابع آزمایش کنید.</dd>
+      <dd>۱۶ گیگابایت رم و پردازندهٔ ۶ هسته‌ای یا سریع‌تر.</dd>
       <dt>فضای دیسک</dt>
-      <dd>۴ گیگابایت برای برنامه و هر سه مدل. واردکردن ZIP و نگهداری فایل‌های اصلی به فضای اضافه نیاز دارند.</dd>
+      <dd>۴ گیگابایت برای برنامه و همهٔ مدل‌ها. واردکردن ZIP و نگهداری فایل‌های اصلی به فضای اضافه نیاز دارند.</dd>
     </dl>
   </details>
   <details class="sidebar-details">

@@ -44,14 +44,14 @@ SetupIconFile={#Stage}\AvaNevis-Wave.ico
 Name: "farsi"; MessagesFile: "{#FarsiMessages}"
 
 [Messages]
-WelcomeLabel2=آوانویس روی حساب کاربری شما نصب می‌شود.%n%nپس از نصب، برای دانلود مدل نوا یا انتخاب یک بستهٔ آفلاین، برنامه را باز کنید.
+WelcomeLabel2=آوانویس روی حساب کاربری شما نصب می‌شود.%n%nپس از نصب، برای دانلود مدل پیشنهادی گویا یا انتخاب یک بستهٔ آفلاین، برنامه را باز کنید.
 SelectDirDesc=محل ذخیرهٔ برنامه و مدل‌ها را انتخاب کنید.
 SelectDirLabel3=مدل‌ها در زیرپوشهٔ models همین مسیر ذخیره می‌شوند.
 SelectDirBrowseLabel=برای انتخاب پوشهٔ دیگر روی «تغییر…» بزنید.
 ButtonWizardBrowse=تغییر...
 ButtonBrowse=تغییر...
-DiskSpaceGBLabel=برای برنامه و هر سه مدل، ۴ گیگابایت فضای آزاد در نظر بگیرید.
-DiskSpaceMBLabel=برای برنامه و هر سه مدل، ۴ گیگابایت فضای آزاد در نظر بگیرید.
+DiskSpaceGBLabel=برای برنامه و همهٔ مدل‌ها، ۴ گیگابایت فضای آزاد در نظر بگیرید.
+DiskSpaceMBLabel=برای برنامه و همهٔ مدل‌ها، ۴ گیگابایت فضای آزاد در نظر بگیرید.
 SetupAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج» بزنید و سپس نصب را ادامه دهید.
 UninstallAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج» بزنید و سپس حذف را ادامه دهید.
 
@@ -82,11 +82,29 @@ Filename: "{app}\AvaNevis.exe"; Description: "باز کردن آوانویس"; F
 var
   RefreshingInstalledProgram: Boolean;
 
+#if !FileExists(Stage + "\runtime\msvcp140.dll")
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ErrorCode: Integer;
+begin
+  Result := '';
+  if FileExists(ExpandConstant('{sys}\msvcp140.dll')) or
+     FileExists(ExpandConstant('{app}\runtime\msvcp140.dll')) then Exit;
+
+  Result := 'ابتدا بستهٔ Microsoft Visual C++ Redistributable نسخهٔ x64 را نصب کنید و سپس نصب آوانویس را دوباره اجرا کنید.';
+  if not WizardSilent then begin
+    if MsgBox(Result + #13#10 + 'صفحهٔ دانلود رسمی مایکروسافت باز شود؟', mbConfirmation, MB_YESNO) = IDYES then
+      ShellExec('open', 'https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+  end;
+end;
+#endif
+
 function HasNearbyModel: Boolean;
 begin
   Result := FileExists(AddBackslash(ExpandConstant('{src}')) + 'Nava-CT2-Windows.zip') or
             FileExists(AddBackslash(ExpandConstant('{src}')) + 'Givia-Persian-Turbo-CT2-Windows.zip') or
-            FileExists(AddBackslash(ExpandConstant('{src}')) + 'Shenava-Koochik-v1.0-ONNX-Windows.zip');
+            FileExists(AddBackslash(ExpandConstant('{src}')) + 'Shenava-Koochik-v1.0-ONNX-Windows.zip') or
+            FileExists(AddBackslash(ExpandConstant('{src}')) + 'TinyASR-en-fa-Windows.zip');
 end;
 
 procedure RemoveOldShortcut(const Link, Target: String);
@@ -129,6 +147,7 @@ begin
     RemoveReplacedSource('inference_worker');
     RemoveReplacedSource('windows_update');
     RemoveReplacedSource('product_start');
+    DeleteFile(ExpandConstant('{app}\libraries\ctranslate2\cudnn64_9.dll'));
   end;
 #ifdef Pilot
   RemoveOldShortcut(ExpandConstant('{userprograms}\AvaNevis Pilot 1.6.0.lnk'), ExpandConstant('{app}\AvaNevis.exe'));

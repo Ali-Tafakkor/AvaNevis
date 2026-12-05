@@ -1,4 +1,6 @@
 const actions = [...document.querySelectorAll(".setup-actions[data-model]")];
+const cpuThreads = document.querySelector("#cpu-threads");
+const cpuThreadStatus = document.querySelector("#cpu-thread-status");
 const statusPanel = document.querySelector("#setup-status");
 const progress = document.querySelector("#setup-progress");
 const message = document.querySelector("#setup-message");
@@ -16,6 +18,89 @@ let current = null;
 let dismissedError = "";
 let requestNumber = 0;
 let pollTimer;
+
+if (cpuThreads) {
+  let saved = cpuThreads.value;
+  cpuThreads.addEventListener("change", async () => {
+    cpuThreads.disabled = true;
+    cpuThreadStatus.textContent = "در حال ذخیره…";
+    try {
+      const response = await fetch("/api/hardware/threads", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ threads: Number(cpuThreads.value) }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "تنظیم ذخیره نشد.");
+      saved = String(data.threads);
+      cpuThreadStatus.textContent = `ذخیره شد. تعداد فعلی برای اجرای بعدی: ${numbers.format(data.effective)} رشته.`;
+    } catch (error) {
+      cpuThreads.value = saved;
+      cpuThreadStatus.textContent = error instanceof TypeError ? "ارتباط با برنامه برقرار نشد. دوباره تلاش کنید." : error.message;
+    } finally {
+      cpuThreads.disabled = false;
+    }
+  });
+}
+
+const goyaPerformance = document.querySelector("#goya-performance");
+if (goyaPerformance) {
+  const controls = [...goyaPerformance.querySelectorAll("[data-goya-field]")];
+  const status = document.querySelector("#goya-status");
+  const effective = document.querySelector("#goya-effective");
+  const saved = new Map(controls.map((control) => [control, control.value]));
+
+  async function loadProfile(options) {
+    const response = await fetch("/api/hardware/goya", options);
+    const profile = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(profile.error || "خواندن تنظیم گویا انجام نشد.");
+    for (const control of controls) {
+      const { choice, limit, auto } = profile[control.dataset.goyaField];
+      control.replaceChildren(new Option(`خودکار (${numbers.format(auto)})`, "0"));
+      for (let value = 1; value <= limit; value++) control.add(new Option(numbers.format(value), String(value)));
+      control.value = String(choice);
+      saved.set(control, control.value);
+    }
+    effective.textContent = `اجرای بعدی با ${numbers.format(profile.threads.effective)} رشته و Beam ${numbers.format(profile.beam.effective)}.`;
+  }
+
+  async function refreshGoyaProfile() {
+    if (!goyaPerformance.open || controls.some((control) => control.disabled)) return;
+    for (const control of controls) control.disabled = true;
+    try {
+      await loadProfile();
+      status.textContent = "";
+    } catch (error) {
+      status.textContent = error instanceof TypeError ? "ارتباط با برنامه برقرار نشد." : error.message;
+    } finally {
+      for (const control of controls) control.disabled = false;
+    }
+  }
+  goyaPerformance.addEventListener("toggle", refreshGoyaProfile);
+  const drawer = goyaPerformance.closest("dialog");
+  new MutationObserver(() => {
+    if (drawer.open) refreshGoyaProfile();
+  }).observe(drawer, { attributes: true, attributeFilter: ["open"] });
+
+  for (const control of controls) {
+    control.addEventListener("change", async () => {
+      for (const item of controls) item.disabled = true;
+      try {
+        await loadProfile({
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ [control.dataset.goyaField]: Number(control.value) }),
+        });
+        status.textContent = "ذخیره شد.";
+      } catch (error) {
+        control.value = saved.get(control);
+        status.textContent = error instanceof TypeError ? "ارتباط با برنامه برقرار نشد." : error.message;
+      } finally {
+        for (const item of controls) item.disabled = false;
+      }
+    });
+  }
+}
 
 function setBusy(value) {
   busy = value;
@@ -64,6 +149,7 @@ function render(state) {
       setBusy(false);
       const installed = document.querySelector(`[data-installed="${state.key}"]`);
       if (installed) installed.hidden = false;
+      if (state.key === "tinyasr-ar") document.querySelector('[data-installed="tinyasr-en-fa"]').hidden = false;
       if (focused) group.closest("details")?.querySelector("summary")?.focus();
       window.dispatchEvent(new Event("models-changed"));
     }
@@ -180,4 +266,12 @@ for (const group of actions) {
     });
   }
 }
+window.addEventListener("goya-language-requested", ({ detail: key }) => {
+  const group = actions.find((item) => item.dataset.model === key);
+  if (!group || group.dataset.ready === "true") return;
+  const drawer = document.querySelector("#models");
+  if (!drawer.open) drawer.showModal();
+  group.closest("details").open = true;
+  if (!busy && !submitting) start(key, "online");
+});
 poll();

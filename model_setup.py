@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx
 
-from runtime_support import SHENAVA_MODEL_KEY
+from runtime_support import SHENAVA_MODEL_KEY, TINYASR_ARABIC_PACKAGE, TINYASR_MODEL_KEY
 
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -21,9 +21,9 @@ HEADROOM = 256 * BLOCK
 DISPLAY_GB = 10**9
 GITHUB_DOWNLOAD_REPO = "Ali-Tafakkor/AvaNevis-Downloads"
 GITHUB_RELEASE = f"https://github.com/{GITHUB_DOWNLOAD_REPO}/releases/tag/models"
-GITHUB_MODEL_DOWNLOAD = f"https://github.com/{GITHUB_DOWNLOAD_REPO}/releases/download/models"
-GITHUB_API = f"https://api.github.com/repos/{GITHUB_DOWNLOAD_REPO}/releases"
 DOWNLOAD_SOURCES = {"online", "github"}
+TINYASR_UPSTREAM = "https://github.com/dkaraush/tinyasr"
+TINYASR_REVISION = "fd5849b95a9bc7512f0c834158451aae219191fe"
 CATALOG = {
     "nava-ct2": {
         "archive": "Nava-CT2-Windows.zip",
@@ -63,6 +63,35 @@ CATALOG = {
             "LICENSE": (11358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
         },
     },
+    TINYASR_MODEL_KEY: {
+        "archive": "TinyASR-en-fa-Windows.zip",
+        "url": f"https://raw.githubusercontent.com/dkaraush/tinyasr/{TINYASR_REVISION}/",
+        "source": f"{TINYASR_UPSTREAM}/tree/{TINYASR_REVISION}",
+        "license": "GPL-3.0-or-later",
+        "online_label": "دانلود از گیت‌هاب سازنده",
+        "online_unavailable": "فایل‌های مدل فعلاً در گیت‌هاب سازنده در دسترس نیستند.",
+        "github": False,
+        "upstream_paths": {
+            "en-fa.tzf.gz": "models/en-fa.tzf.gz",
+            "silero_vad.onnx.gz": "models/silero_vad.onnx.gz",
+            "tinyasr.wasm": "web/tinyasr.wasm",
+        },
+        "files": {
+            "en-fa.tzf.gz": (30111631, "026ec5da9f9eede7619f2c18e1fe2766a389dd6368f998572d2edc7cb9e36411"),
+            "silero_vad.onnx.gz": (1936861, "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"),
+            "tinyasr.wasm": (686448, "1fd707f881907f75b5be5838a8dd3ba1260d53a5065ed6b1aebaa7e93f7ba215"),
+            "LICENSE": (35149, "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"),
+        },
+    },
+}
+goya_package = CATALOG[TINYASR_MODEL_KEY]
+CATALOG[TINYASR_ARABIC_PACKAGE] = {
+    **goya_package,
+    "archive": "TinyASR-Ar-Windows.zip",
+    "upstream_paths": {name: upstream for name, upstream in goya_package["upstream_paths"].items()
+                       if name != "en-fa.tzf.gz"} | {"ar.tzf.gz": "models/ar.tzf.gz"},
+    "files": {name: value for name, value in goya_package["files"].items() if name != "en-fa.tzf.gz"}
+             | {"ar.tzf.gz": (31288207, "5fe1ead077de58c3ad899b9ca8f25bf64797872ca8f8a380d41a8ed927e8cbb4")},
 }
 
 
@@ -173,9 +202,12 @@ class ModelSetup:
         return {
             key: {
                 "archive": info["archive"], "online": bool(info["url"]),
+                "online_label": info.get("online_label", "دانلود از هاگینگ‌فیس"),
+                "github": info.get("github", True),
                 "nearby": self.nearby(key) is not None, "source": info["source"],
                 "legacy": self.legacy_model(key) is not None,
                 "license": info["license"],
+                "megabytes": round(sum(size for size, _ in info["files"].values()) / 10**6),
                 "gigabytes": round(sum(size for size, _ in info["files"].values()) / DISPLAY_GB, 2),
                 "required_gb": round((sum(size for size, _ in info["files"].values()) + HEADROOM) / DISPLAY_GB, 1),
             }
@@ -188,6 +220,7 @@ class ModelSetup:
         archive = self.nearby(key) if source == "nearby" else None
         legacy = self.legacy_model(key) if source == "legacy" else None
         if ((source == "online" and not CATALOG[key]["url"])
+                or (source == "github" and not CATALOG[key].get("github", True))
                 or (source == "nearby" and archive is None)
                 or (source == "legacy" and legacy is None)
                 or (source == "upload" and upload is None)):
@@ -269,7 +302,8 @@ class ModelSetup:
                             with stream as data, path.open("wb") as output:
                                 copy_blocks(iter(lambda: data.read(BLOCK), b""), output, 0, size, progress)
                         else:
-                            download(client, info["url"] + name, path, size, progress, self.check_transfer)
+                            upstream = info.get("upstream_paths", {}).get(name, name)
+                            download(client, info["url"] + upstream, path, size, progress, self.check_transfer)
                         if not verify_file(path, size, sha256):
                             if copying or path.stat().st_size >= size:
                                 path.unlink(missing_ok=True)
@@ -306,7 +340,7 @@ class ModelSetup:
                     elif source == "github":
                         message = "دانلود از گیت‌هاب کامل نشد. اتصال اینترنت را بررسی کنید و دوباره تلاش کنید."
                     elif isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {401, 403, 404}:
-                        message = "فایل‌های سازگار مدل در هاگینگ‌فیس در دسترس نیستند."
+                        message = info.get("online_unavailable", "فایل‌های سازگار مدل در هاگینگ‌فیس در دسترس نیستند.")
                     else:
                         message = "دانلود کامل نشد. اتصال اینترنت را بررسی کنید و «ادامهٔ دانلود» را بزنید."
                     unavailable = isinstance(exc, SourceUnavailable)
@@ -322,12 +356,12 @@ class ModelSetup:
 
     def download_github(self, client, info, staging):
         headers = {"X-GitHub-Api-Version": "2022-11-28", "Accept": "application/vnd.github+json"}
-        release = client.get(f"{GITHUB_API}/tags/models", headers=headers)
+        release = client.get(f"https://api.github.com/repos/{GITHUB_DOWNLOAD_REPO}/releases/tags/models", headers=headers)
         self.check_transfer()
         check_github_response(release)
         asset = next((item for item in release.json().get("assets", [])
                       if item.get("name") == info["archive"] and item.get("state") == "uploaded"), None)
-        if not asset:
+        if asset is None:
             raise SourceUnavailable("فعلاً این امکان موجود نیست.")
         asset_id, size = asset["id"], asset["size"]
         if type(asset_id) is not int or type(size) is not int or not 0 < size < 2 * 1024**3:
@@ -351,7 +385,7 @@ class ModelSetup:
 
         report(received)
         if received != size:
-            url = f"{GITHUB_MODEL_DOWNLOAD}/{info['archive']}"
+            url = f"https://github.com/{GITHUB_DOWNLOAD_REPO}/releases/download/models/{info['archive']}"
             download(client, url, archive, size, report, self.check_transfer, check_response=check_github_response)
         if not archive.is_file() or archive.stat().st_size != size:
             raise SetupError("بستهٔ گیت‌هاب کامل دریافت نشد. دوباره تلاش کنید.")

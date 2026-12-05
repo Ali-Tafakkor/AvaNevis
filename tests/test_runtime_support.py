@@ -1,14 +1,12 @@
 import json
-import os
+import runpy
 import tempfile
-import threading
 import unittest
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import app
-import inference_worker
 import runtime_support as runtime
 
 
@@ -21,9 +19,28 @@ class RuntimeSupportTests(unittest.TestCase):
         self.client = app.app.test_client()
         scope = patch.multiple(app, ISOLATE_INFERENCE=True, PRODUCT_HOME=str(self.root), USER_ROOT=self.root,
                                JOBS_DIR=self.root, VIEW_FILE=self.root / "workspace.json",
-                               reports=self.reports, jobs={}, benchmark_state={"state": "idle"}, stopping=False)
+                               reports=self.reports, jobs={}, stopping=False)
         scope.start()
         self.addCleanup(scope.stop)
+
+    def test_goya_profile_limits_recover_after_temporary_memory_pressure(self):
+        ample = {"logical_cpus": 16, "ram_mib": 16000, "available_mib": 5500, "commit_available_mib": 8000}
+        low = {**ample, "available_mib": 600}
+        url = "/api/hardware/goya"
+        with patch.object(runtime, "resources", return_value=ample):
+            automatic = self.client.get(url).json
+            self.assertEqual((automatic["threads"]["effective"], automatic["beam"]["effective"]), (4, 4))
+            self.assertEqual(self.client.put(url, json={"threads": 15}).status_code, 400)
+            self.assertEqual(self.client.put(url, json={"beam": True}).status_code, 400)
+            manual = self.client.put(url, json={"threads": 10, "beam": 8}).json
+            self.assertEqual((manual["threads"]["effective"], manual["beam"]["effective"]), (10, 8))
+        with patch.object(runtime, "resources", return_value=low):
+            limited = self.client.get(url).json
+            self.assertEqual((limited["threads"]["effective"], limited["beam"]["effective"]), (1, 1))
+        with patch.object(runtime, "resources", return_value=ample):
+            self.assertEqual(self.client.get(url).json, manual)
+            reset = self.client.put(url, json={"beam": 0}).json
+            self.assertEqual((reset["threads"]["effective"], reset["beam"]["effective"]), (10, 4))
 
     def test_fails_without_consent_and_preserves_report_when_send_fails(self):
         self.reports.endpoint = "https://support.example/v1/reports"
@@ -135,126 +152,39 @@ class RuntimeSupportTests(unittest.TestCase):
         self.assertEqual([job["status"] for job in response], ["interrupted", "interrupted"])
         self.assertEqual([job["can_retry"] for job in response], [True, True])
 
-    def test_automatic_threads_and_consent_to_gpu(self):
-        self.assertEqual(runtime.recommendation({"logical_cpus": 12, "available_mib": 7000, "ram_mib": 16000}), 6)
-        self.assertEqual(runtime.recommendation({"logical_cpus": 8, "available_mib": 1000, "ram_mib": 8000}), 2)
-        with patch.object(app, "gpu_valid", return_value=False):
-            self.assertEqual(self.client.put("/api/performance", json={"threads": 4, "gpu": True}).status_code, 409)
-        with patch.object(app, "gpu_probe", {"state": "unavailable"}):
-            self.assertEqual(self.client.put("/api/performance", json={"threads": 4, "gpu": False}).status_code, 200)
-        self.assertEqual(runtime.settings(self.root), {"threads": 4, "gpu": False})
-
-    def test_thread_choices_scale_with_cpu_and_memory_without_changing_auto(self):
-        strong = {"logical_cpus": 16, "ram_mib": 15569, "available_mib": 4819}
+    def test_manual_threads_persist_and_respect_hardware_limit(self):
+        strong = {"logical_cpus": 16, "ram_mib": 16000, "available_mib": 7000}
         weak = {"logical_cpus": 8, "ram_mib": 4096, "available_mib": 900}
-        self.assertEqual(runtime.thread_limit(strong), 14)
-        self.assertEqual(runtime.thread_limit(weak), 4)
-        self.assertEqual(runtime.thread_limit({"logical_cpus": 1}), 1)
-        with patch.object(runtime, "resources", return_value=strong), patch.object(app, "gpu_probe", {"state": "unavailable"}):
-            info = self.client.get("/api/performance").json
-            self.assertEqual(info["maximum_threads"], 14)
-            self.assertEqual(info["threads"], info["recommended"])
-            self.assertEqual(self.client.put("/api/performance", json={"threads": 15, "gpu": False}).status_code, 400)
-            saved = self.client.put("/api/performance", json={"threads": 12, "gpu": False}).json
-            self.assertEqual(saved["threads"], 12)
-        self.assertEqual(runtime.settings(self.root)["threads"], 12)
-        self.assertEqual(runtime.effective_threads(self.root, weak), 4)
+        route = "/api/hardware/threads"
+        with patch.dict("os.environ", {"WHISPER_CPU_THREADS": ""}), patch.object(runtime, "resources", return_value=strong):
+            self.assertEqual(runtime.effective_threads(self.root, strong), 6)
+            self.assertEqual(runtime.effective_threads(self.root, weak), 2)
+            runtime.write_json(self.root / "performance.json", {"threads": 1, "gpu": True})
+            self.assertEqual(runtime.effective_threads(self.root, strong), 1)
+            for value in (True, "4", -1, 15, None):
+                self.assertEqual(self.client.put(route, json={"threads": value}).status_code, 400)
+            self.assertEqual(self.client.put(route, json={"threads": 12}).json, {"threads": 12, "effective": 12})
+            self.assertEqual(self.client.get("/api/system").json["cpu_threads"], 12)
+            self.assertEqual(runtime.effective_threads(self.root, weak), 4)
+            self.assertEqual(self.client.put(route, json={"threads": 0}).json, {"threads": 0, "effective": 6})
+        self.assertEqual(self.client.get("/api/performance").status_code, 404)
+        self.assertEqual(self.client.post("/api/performance/benchmark").status_code, 404)
 
-    def test_windows_gpu_loads_cublas_from_an_installed_toolkit(self):
-        toolkit = self.root / "CUDA" / "v12.8"
-        dll = toolkit / "bin" / "cublas64_12.dll"
-        dll.parent.mkdir(parents=True)
-        dll.touch()
-        with patch.dict(os.environ, {"CUDA_PATH": str(toolkit), "PATH": ""}, clear=True), patch(
-            "inference_worker.ctypes.WinDLL",
-        ) as load:
-            self.assertTrue(inference_worker.load_windows_cublas())
-            load.assert_called_once_with(str(dll))
-            load.side_effect = OSError("missing dependency")
-            self.assertFalse(inference_worker.load_windows_cublas())
-
-    def test_gpu_benchmark_reports_cuda_failure_without_running_cpu(self):
-        error = runtime.WorkerFailure("gpu_error", "load", location={"source": "inference_worker.py", "line": 86},
-                                      reason="cuda_libraries")
-        def fail_worker(*_args, **_kwargs):
-            yield {"kind": "graphics", "name": "NVIDIA GeForce RTX 3060 Laptop GPU", "driver_version": "572.61",
-                   "vram_available_mib": 5940, "vram_total_mib": 6144, "note": r"C:\Users\private\recording.wav"}
-            raise error
-        with patch.object(app, "model_signature", return_value="signature"), patch.object(
-            app, "benchmark_stop", threading.Event(),
-        ), patch.object(runtime, "worker_events", side_effect=fail_worker) as worker:
-            app.run_gpu_benchmark("nava-ct2", 4, 4)
-        self.assertEqual(worker.call_count, 1)
-        self.assertEqual(worker.call_args.args[0]["device"], "cuda")
-        self.assertEqual(app.benchmark_state["reason"], "cuda_libraries")
-        report = self.reports.oldest()
-        self.assertEqual((report["code"], report["phase"], report["device"], report["source"]),
-                         ("gpu_error", "benchmark", "cuda", "inference_worker.py"))
-        self.assertEqual(report["graphics"], {
-            "status": "failed", "stage": "probe", "reason": "cuda_libraries",
-            "name": "NVIDIA GeForce RTX 3060 Laptop GPU", "driver_version": "572.61",
-            "vram_available_mib": 5940, "vram_total_mib": 6144,
-        })
-        self.assertFalse((self.reports.folder / "active.json").exists())
-        with patch("httpx.post") as send:
-            manual = self.client.post("/api/reports/manual").json["report"]
-            send.assert_not_called()
-        self.assertEqual(manual["graphics"], report["graphics"])
-        self.assertEqual(manual["model"], "nava-ct2")
-
-    def test_manual_graphics_report_includes_probe_before_benchmark(self):
-        probe = {"state": "unavailable", "reason": "cuda_libraries", "driver_version": "572.61",
-                 "name": r"NVIDIA C:\Users\private\name", "vram_available_mib": -1}
-        with patch.object(app, "gpu_probe", probe):
-            response = self.client.post("/api/reports/manual").json
-        self.assertEqual(response["report"]["graphics"], {"status": "unavailable", "stage": "probe",
-                                                            "reason": "cuda_libraries", "driver_version": "572.61"})
-        self.assertEqual(response["report"]["device"], "cuda")
-
-    def test_graphics_report_retries_with_legacy_intake_envelope_after_consent(self):
-        self.reports.endpoint = "https://support.example/v1/reports"
-        report = self.reports.record("gpu_error", "benchmark", {
-            "model": "nava-ct2", "device": "cuda", "source": "inference_worker.py", "line": 121,
-            "graphics": {"status": "failed", "stage": "probe", "reason": "cuda_libraries"},
-        })
-        url = f"/api/reports/{report['id']}"
-        with patch("httpx.post", side_effect=[
-            Mock(status_code=400), Mock(status_code=201, **{"json.return_value": {"id": report["id"]}}),
-        ]) as send:
-            self.assertEqual(self.client.post(url, json={"action": "send"}).status_code, 400)
-            send.assert_not_called()
-            self.assertEqual(self.client.post(url, json={"action": "send", "confirmed": True}).status_code, 204)
-        envelope = send.call_args.kwargs["json"]
-        self.assertEqual(envelope["id"], report["id"])
-        self.assertEqual(envelope["code"], "feedback")
-        details = json.loads(envelope["message"].removeprefix(runtime.GRAPHICS_REPORT_PREFIX))
-        self.assertEqual(details["graphics"], report["graphics"])
-        self.assertEqual(details["source"], report["source"])
-
-    def test_gpu_benchmark_compares_requested_threads_and_requires_consent(self):
-        def run_worker(payload, *_args, **_options):
-            self.assertEqual(payload["threads"], 4)
-            yield {"kind": "done", "seconds": {"cuda": 1.0, "cpu": 2.0}[payload["device"]]}
-
-        system = {"logical_cpus": 16, "ram_mib": 16000, "available_mib": 7000}
-        with patch.object(app, "model_signature", return_value="signature"), patch.object(
-            app, "model_is_available", return_value=True,
-        ), patch.object(runtime, "resources", return_value=system), patch.object(
-            app, "benchmark_stop", threading.Event(),
-        ), patch.object(app.executor, "submit", side_effect=lambda callback, *args: callback(*args)), patch.object(
-            runtime, "worker_events", side_effect=run_worker,
-        ) as worker, patch.object(app, "gpu_probe", {"state": "available"}):
-            model = "givia-persian-turbo"
-            self.assertEqual(self.client.post("/api/performance/benchmark", json={"model": model, "threads": 4}).status_code, 202)
-            self.assertEqual([call.args[0]["device"] for call in worker.call_args_list], ["cuda", "cpu"])
-            self.assertEqual(app.benchmark_state["configured_threads"], 4)
-            self.assertTrue(app.benchmark_state["faster"])
-            report = self.client.post("/api/reports/manual").json["report"]
-            self.assertEqual(report["graphics"], {"status": "completed", "stage": "compare", "cuda_ms": 1000,
-                                                  "cpu_ms": 2000})
-            self.assertFalse(runtime.settings(self.root)["gpu"])
-            self.assertEqual(self.client.put("/api/performance", json={"threads": 6, "gpu": True}).status_code, 409)
-            self.assertEqual(self.client.put("/api/performance", json={"threads": 4, "gpu": True}).status_code, 200)
+    def test_supervisor_reports_interruption_only_with_active_conversion(self):
+        marker = self.reports.folder / "session.json"
+        active = self.reports.folder / "active.json"
+        supervise = runpy.run_path(str(Path(__file__).resolve().parents[1] / "packaging" / "product_start.py"))["supervise"]
+        with patch.dict(supervise.__globals__, {"DesktopWatch": Mock()}), patch("subprocess.Popen") as launch:
+            engine = launch.return_value.__enter__.return_value
+            engine.poll.return_value = engine.returncode = 0
+            runtime.write_json(marker, {"pid": 1})
+            self.assertEqual(supervise(self.root), 0)
+            self.assertFalse(self.reports.oldest())
+            runtime.write_json(marker, {"pid": 1})
+            runtime.write_json(active, {"phase": "transcribe", "model": "nava-ct2", "threads": 4})
+            self.assertEqual(supervise(self.root), 0)
+            self.assertEqual(self.reports.oldest()["code"], "interrupted")
+            self.assertEqual(self.reports.oldest()["model"], "nava-ct2")
 
     def test_live_audio_requires_shenava_and_handles_retried_packets_in_order(self):
         with patch.object(app, "model_is_available", return_value=False):

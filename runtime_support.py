@@ -24,9 +24,12 @@ MIB = 1024 * 1024
 LIVE_CHUNK_BYTES = 4 * 16000 * 2
 LIVE_MAX_BYTES = 2 * 60 * 60 * 16000 * 2
 FEEDBACK_MAX_LENGTH = 500
-GRAPHICS_REPORT_PREFIX = "gpu-diagnostic:"
 SHENAVA_MODEL_KEY = "shenava-koochik"
-MODELS = {"nava-ct2", "givia-persian-turbo", SHENAVA_MODEL_KEY}
+TINYASR_MODEL_KEY = "tinyasr-en-fa"
+TINYASR_ARABIC_PACKAGE = "tinyasr-ar"
+# Keep schema-1 reports compatible with the deployed intake's model allowlist.
+REPORT_MODELS = {"nava-ct2", "givia-persian-turbo", SHENAVA_MODEL_KEY}
+MODELS = REPORT_MODELS | {TINYASR_MODEL_KEY}
 FAULTS = {
     "worker_exit", "engine_exit", "interrupted", "desktop_error", "webview_error",
     "low_memory", "disk_full", "media_error", "model_error", "gpu_error",
@@ -35,17 +38,6 @@ FAULTS = {
 PHASES = {"startup", "load", "decode", "transcribe", "setup", "request", "desktop", "benchmark"}
 REPORT_SOURCES = {"app.py", "runtime_support.py", "inference_worker.py", "model_setup.py",
                   "product_start.py", "transcribe.py", "audio.py", "vad.py", "feature_extractor.py"}
-GRAPHICS_STAGES = {"probe", "load", "inference", "cleanup", "compare"}
-GRAPHICS_REASONS = {
-    "no_cuda_device", "unsupported_cuda", "cuda_driver", "cuda_libraries", "gpu_memory",
-    "cuda_kernel", "cuda_error", "worker_exit", "slow_operation", "low_memory", "model_error",
-    "disk_full", "unexpected_error",
-}
-GRAPHICS_COMPUTE_TYPES = {"int8_float16", "float16", "int8_float32"}
-GRAPHICS_NUMBERS = ("vram_available_mib", "vram_total_mib", "cuda_ms", "cpu_ms")
-GRAPHICS_TEXT = {"name": r"(?:NVIDIA|GeForce|Quadro|Tesla) [A-Za-z0-9 ._+()/-]{1,72}",
-                 "driver_version": r"[0-9]{1,4}(?:\.[0-9]{1,4}){1,3}"}
-CONFIG_LOCK = threading.RLock()
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -117,6 +109,31 @@ def thread_limit(system: dict) -> int:
     return max(1, min(cpu_limit, memory_limit))
 
 
+def goya_limits(system: dict) -> dict[str, int]:
+    available = system.get("available_mib", 2048)
+    available = min(available, system.get("commit_available_mib", available))
+    cpus = system["logical_cpus"]
+    if available < 768:
+        return {"threads": 1, "beam": 1}
+    if available < 1536:
+        return {"threads": min(3, thread_limit(system)), "beam": 1 if cpus <= 2 else 2}
+    cap = min(thread_limit(system), 16 if available >= 3072 else 6)
+    beam = 1 if cpus <= 2 else 2 if cpus <= 4 else 4 if cpus <= 8 or available < 3072 else 8
+    return {"threads": cap, "beam": beam}
+
+
+def goya_profile(root: Path, system: dict) -> dict:
+    limits = goya_limits(system)
+    saved = read_json(root / "goya-performance.json")
+    automatic = {"threads": min(4, limits["threads"], recommendation(system)), "beam": max(1, limits["beam"] // 2)}
+    profile = {}
+    for field, limit in limits.items():
+        preference = saved.get(field)
+        choice = min(preference, limit) if type(preference) is int and preference > 0 else 0
+        profile[field] = {"choice": choice, "limit": limit, "auto": automatic[field], "effective": choice or automatic[field]}
+    return profile
+
+
 def report_endpoint(base: Path) -> str | None:
     raw = os.environ.get("WHISPER_REPORT_URL") or read_json(base / "support.json").get("report_url")
     if not isinstance(raw, str):
@@ -132,16 +149,14 @@ def report_endpoint(base: Path) -> str | None:
     return None
 
 
-def fault_code(error: Exception, phase: str, device: str) -> str:
+def fault_code(error: Exception, phase: str) -> str:
     message = str(error).lower()
     if isinstance(error, OSError) and (error.errno == errno.ENOSPC or getattr(error, "winerror", 0) == 112):
         return "disk_full"
     if isinstance(error, MemoryError) or any(token in message for token in (
         "mkl_malloc", "bad_alloc", "out of memory", "failed to allocate", "paging file is too small",
     )):
-        return "gpu_error" if device == "cuda" and "cuda" in message else "low_memory"
-    if device == "cuda" and any(token in message for token in ("cuda", "cudnn", "cublas")):
-        return "gpu_error"
+        return "low_memory"
     if phase == "decode" or type(error).__module__.startswith("av."):
         return "media_error"
     return "model_error" if phase in {"load", "setup"} else "unexpected_error"
@@ -153,26 +168,6 @@ def fault_location(error: Exception) -> dict:
         if name in REPORT_SOURCES:
             return {"source": name, "line": frame.lineno}
     return {}
-
-
-def graphics_diagnostic(values: dict) -> dict:
-    result = {}
-    for key, allowed in (
-        ("stage", GRAPHICS_STAGES), ("reason", GRAPHICS_REASONS), ("compute_type", GRAPHICS_COMPUTE_TYPES),
-        ("status", {"running", "ready", "unavailable", "failed", "completed"}),
-    ):
-        value = values.get(key)
-        if isinstance(value, str) and value in allowed:
-            result[key] = value
-    for key, pattern in GRAPHICS_TEXT.items():
-        value = values.get(key)
-        if isinstance(value, str) and re.fullmatch(pattern, value):
-            result[key] = value
-    for key in GRAPHICS_NUMBERS:
-        value = values.get(key)
-        if type(value) is int and 0 <= value <= 100_000_000:
-            result[key] = value
-    return result
 
 
 class Reports:
@@ -191,13 +186,12 @@ class Reports:
             with self.lock:
                 files = sorted(self.pending.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
                 model = context.get("model")
+                if not isinstance(model, str) or model not in REPORT_MODELS:
+                    model = None
                 device = context.get("device")
-                graphics = context.get("graphics")
-                graphics = graphics_diagnostic(graphics) if isinstance(graphics, dict) else {}
                 if code != "manual_report" and files and time.time() - files[0].stat().st_mtime < 45:
                     last = read_json(files[0])
-                    if (last.get("code"), last.get("phase"), last.get("model"), last.get("device"),
-                        last.get("graphics")) == (code, phase, model, device, graphics or None):
+                    if (last.get("code"), last.get("phase"), last.get("model"), last.get("device")) == (code, phase, model, device):
                         return
                 report_id = uuid.uuid4().hex
                 report = {
@@ -207,12 +201,10 @@ class Reports:
                     "phase": phase if phase in PHASES else "request",
                     **values,
                 }
-                if model in MODELS:
+                if model:
                     report["model"] = model
                 if device in {"cpu", "cuda"}:
                     report["device"] = device
-                if graphics:
-                    report["graphics"] = graphics
                 if context.get("source") in REPORT_SOURCES:
                     report["source"] = context["source"]
                 for key in ("threads", "duration_seconds", "processed_seconds", "min_available_mib", "line"):
@@ -264,22 +256,6 @@ class Reports:
 
         try:
             response = httpx.post(self.endpoint, json=report, timeout=8.0, follow_redirects=False)
-            if response.status_code == 400 and isinstance(report.get("graphics"), dict):
-                # Older intake deployments accept the same approved data in the feedback envelope.
-                details = {key: report[key] for key in (
-                    "code", "phase", "model", "device", "threads", "source", "line", "exit_code", "graphics",
-                ) if key in report}
-                message = GRAPHICS_REPORT_PREFIX + json.dumps(details, ensure_ascii=False, separators=(",", ":"))
-                if len(message) > FEEDBACK_MAX_LENGTH:
-                    details.pop("source", None)
-                    details.pop("line", None)
-                    message = GRAPHICS_REPORT_PREFIX + json.dumps(details, ensure_ascii=False, separators=(",", ":"))
-                if len(message) > FEEDBACK_MAX_LENGTH:
-                    return False
-                envelope = {key: report[key] for key in ("schema", "id", "version", "at")}
-                response = httpx.post(self.endpoint, json={
-                    **envelope, "code": "feedback", "phase": "request", "message": message,
-                }, timeout=8.0, follow_redirects=False)
             return response.status_code in (200, 201, 202) and response.json().get("id") == report["id"]
         except (httpx.HTTPError, ValueError, AttributeError):
             return False
@@ -300,20 +276,19 @@ class Reports:
             return True
 
 
-def settings(root: Path) -> dict:
-    config = read_json(root / "performance.json")
-    threads = config.get("threads", 0)
-    return {"threads": threads if type(threads) is int and threads >= 0 else 0,
-            "gpu": config.get("gpu") is True}
+def configured_threads(root: Path, system: dict) -> int:
+    value = read_json(root / "performance.json").get("threads")
+    return min(value, thread_limit(system)) if type(value) is int and value > 0 else 0
 
 
-def effective_threads(root: Path, system: dict | None = None, configured: int | None = None) -> int:
+def effective_threads(root: Path, system: dict | None = None) -> int:
     system = system or resources(root)
+    if chosen := configured_threads(root, system):
+        return chosen
     override = os.environ.get("WHISPER_CPU_THREADS", "")
-    chosen = settings(root)["threads"] if configured is None else configured
     if re.fullmatch(r"[0-9]{1,2}", override) and int(override):
         return min(int(override), system["logical_cpus"])
-    return min(chosen or recommendation(system), thread_limit(system))
+    return recommendation(system)
 
 
 def child_command(module: str) -> list[str]:
@@ -323,14 +298,12 @@ def child_command(module: str) -> list[str]:
 
 
 class WorkerFailure(Exception):
-    def __init__(self, code: str, phase: str, exit_code: int | None = None, location: dict | None = None,
-                 *, reason: str | None = None) -> None:
+    def __init__(self, code: str, phase: str, exit_code: int | None = None, location: dict | None = None) -> None:
         super().__init__(code)
         self.code = code
         self.phase = phase
         self.exit_code = exit_code
         self.location = location or {}
-        self.reason = reason
 
 
 class LiveAudio:
@@ -428,7 +401,7 @@ def worker_events(payload: dict, stop: threading.Event, on_wait=None, timeout: i
                 if event.get("kind") == "phase":
                     phase = event["phase"]
                 if event.get("kind") == "error":
-                    raise WorkerFailure(event["code"], phase, location=event.get("location"), reason=event.get("reason"))
+                    raise WorkerFailure(event["code"], phase, location=event.get("location"))
                 yield event
                 if event.get("kind") == "done":
                     # Failure during native cleanup is still a failed worker run.

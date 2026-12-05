@@ -10,10 +10,44 @@ from unittest.mock import patch
 
 import httpx
 
-from model_setup import BLOCK, ModelSetup, download
+from model_setup import BLOCK, CATALOG, ModelSetup, SetupError, download
+from runtime_support import TINYASR_MODEL_KEY
 
 
 class ModelSetupTests(unittest.TestCase):
+    def test_tinyasr_downloads_pinned_upstream_files_without_a_release_archive(self):
+        key = TINYASR_MODEL_KEY
+        data = b"verified upstream fixture"
+        info = {**CATALOG[key], "files": {"tinyasr.wasm": (len(data), hashlib.sha256(data).hexdigest())}}
+        requested = []
+        verified = threading.Event()
+
+        def serve(request):
+            requested.append(str(request.url))
+            return httpx.Response(200, stream=httpx.ByteStream(data))
+
+        def validate(directory, model):
+            self.assertEqual(model, key)
+            self.assertEqual((directory / "tinyasr.wasm").read_bytes(), data)
+            verified.set()
+
+        with tempfile.TemporaryDirectory() as temporary, patch("model_setup.CATALOG", {key: info}), patch(
+            "model_setup.online_client", side_effect=lambda: httpx.Client(transport=httpx.MockTransport(serve))
+        ):
+            target = Path(temporary) / key
+            setup = ModelSetup({key: target}, validate)
+            try:
+                self.assertFalse(setup.catalog()[key]["github"])
+                with self.assertRaises(SetupError):
+                    setup.start(key, "github")
+                setup.start(key, "online")
+                self.assertTrue(verified.wait(5))
+            finally:
+                setup.worker.shutdown(wait=True)
+            self.assertEqual(setup.status()["state"], "ready")
+            self.assertEqual(requested, [info["url"] + "web/tinyasr.wasm"])
+            self.assertEqual((target / "tinyasr.wasm").read_bytes(), data)
+
     def test_online_pause_resume_and_cancel_keep_consistent_partial_files(self):
         key = "nava-ct2"
         payload = b"a" * BLOCK + b"remainder"

@@ -37,6 +37,15 @@ def version_tuple(value: str) -> tuple[int, int, int]:
     return tuple(map(int, value.split(".")))
 
 
+def release_notes(value: str) -> str:
+    checksum = re.compile(
+        r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?SHA[-‑ ]?256(?:\*\*)?:?[ \t]*"
+        r"(?:\r?\n[ \t]*)*(?:```[^\r\n]*\r?\n[ \t]*)?`?[0-9a-f]{64}`?[ \t]*"
+        r"(?:\r?\n[ \t]*```[ \t]*)?(?=\r?$)"
+    )
+    return checksum.sub("", value).strip()[:2400]
+
+
 def candidate(release: dict, current: str, pilot: bool) -> dict | None:
     if not isinstance(release, dict) or release.get("draft") or (release.get("prerelease") and not pilot):
         return None
@@ -60,7 +69,7 @@ def candidate(release: dict, current: str, pilot: bool) -> dict | None:
         digest = re.fullmatch(r"sha256:([0-9a-f]{64})", str(asset.get("digest", "")).lower())
         if digest:
             return {"version": version, "url": url, "size": size, "sha256": digest[1],
-                    "notes": str(release.get("body") or "")[:2400]}
+                    "notes": release_notes(str(release.get("body") or ""))}
     return None
 
 

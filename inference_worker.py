@@ -5,15 +5,13 @@ import base64
 import ctypes
 import json
 import os
-import shutil
-import subprocess
 import sys
 import threading
 import time
 import wave
 from pathlib import Path
 
-from runtime_support import LIVE_CHUNK_BYTES, SHENAVA_MODEL_KEY, fault_code, fault_location, graphics_diagnostic
+from runtime_support import LIVE_CHUNK_BYTES, SHENAVA_MODEL_KEY, TINYASR_MODEL_KEY, fault_code, fault_location
 
 
 SAMPLE_RATE = 16000
@@ -47,74 +45,12 @@ def phase_event(phase: str) -> None:
     emit("phase", phase=phase)
 
 
-class CudaUnavailable(RuntimeError):
-    def __init__(self, reason: str) -> None:
-        super().__init__(f"CUDA: {reason}")
-        self.reason = reason
+def load_model(payload: dict):
+    if payload.get("model") == TINYASR_MODEL_KEY:
+        from tinyasr_engine import TinyASR
 
-
-def load_windows_cublas() -> bool:
-    # CTranslate2 opens cuBLAS by basename. Preload it from its installed
-    # directory so Windows can also resolve its dependencies there.
-    library = "cublas64_12.dll"
-    toolkits = [Path(value) for key, value in os.environ.items()
-                if value and (key == "CUDA_PATH" or key.startswith("CUDA_PATH_V12_"))]
-    if program_files := os.environ.get("ProgramFiles"):
-        installed = Path(program_files) / "NVIDIA GPU Computing Toolkit" / "CUDA"
-        toolkits.extend(sorted(installed.glob("v12.*"), reverse=True))
-    directories = [root / "bin" for root in toolkits]
-    directories.extend(Path(value.strip('"')) for value in os.get_exec_path() if value)
-    for directory in dict.fromkeys(directories):
-        if directory.is_absolute() and (path := directory / library).is_file():
-            try:
-                ctypes.WinDLL(str(path))
-            except OSError:
-                continue
-            return True
-    try:
-        ctypes.WinDLL(library, winmode=0x1000)  # LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
-    except OSError:
-        return False
-    return True
-
-
-def cuda_info() -> dict:
-    info = {"supported": False}
-    smi = shutil.which("nvidia-smi")
-    if smi:
-        try:
-            output = subprocess.check_output(
-                [smi, "--id=0", "--query-gpu=name,driver_version,memory.free,memory.total",
-                 "--format=csv,noheader,nounits"],
-                text=True, timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                stderr=subprocess.DEVNULL,
-            )
-            name, driver, free, total = (part.strip() for part in output.splitlines()[0].rsplit(",", 3))
-            info.update(graphics_diagnostic({"name": name, "driver_version": driver}))
-            for key, value in (("vram_available_mib", free), ("vram_total_mib", total)):
-                if value.isascii() and value.isdecimal() and len(value) <= 8:
-                    info[key] = int(value)
-        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-            pass
-    emit("graphics", **info)
-    import ctranslate2
-
-    try:
-        if ctranslate2.get_cuda_device_count() < 1:
-            return {**info, "reason": "cuda_driver" if "driver_version" in info else "no_cuda_device"}
-        supported = ctranslate2.get_supported_compute_types("cuda", 0)
-    except RuntimeError:
-        return {**info, "reason": "cuda_driver"}
-    compute = next((value for value in ("int8_float16", "float16", "int8_float32") if value in supported), None)
-    if compute is None:
-        return {**info, "reason": "unsupported_cuda"}
-    info.update(supported=True, compute_type=compute)
-    if os.name == "nt" and not load_windows_cublas():
-        info.update(supported=False, reason="cuda_libraries")
-    return info
-
-
-def load_model(payload: dict, set_phase):
+        return TinyASR(Path(payload["model_path"]), threads=payload["threads"], beam=payload.get("beam", 1),
+                       language=payload.get("language", "fa"))
     if payload.get("model") == SHENAVA_MODEL_KEY:
         from sherpa_onnx import OfflineRecognizer
 
@@ -123,19 +59,9 @@ def load_model(payload: dict, set_phase):
             model=str(directory / "model.onnx"), tokens=str(directory / "tokens.txt"),
             num_threads=payload["threads"], provider="cpu",
         )
-    device = payload["device"]
-    if device == "cuda":
-        info = cuda_info()
-        emit("graphics", **info)
-        if not info["supported"]:
-            raise CudaUnavailable(info["reason"])
-        set_phase("load")
-        compute = info["compute_type"]
-    else:
-        compute = "int8"
     from faster_whisper import WhisperModel
 
-    return WhisperModel(payload["model_path"], device=device, compute_type=compute,
+    return WhisperModel(payload["model_path"], device="cpu", compute_type="int8",
                         cpu_threads=payload["threads"], num_workers=1)
 
 
@@ -249,6 +175,8 @@ def convert(payload: dict, model, set_phase) -> None:
             set_phase("transcribe")
             if key == SHENAVA_MODEL_KEY:
                 parts = shenava_segments(model, audio)
+            elif key == TINYASR_MODEL_KEY:
+                parts = model.segments(audio)
             elif key == "nava-ct2":
                 parts = nava_segments(model, audio)
             else:
@@ -293,33 +221,12 @@ def convert_live(payload: dict, model, set_phase) -> None:
     emit("done", duration=samples / SAMPLE_RATE)
 
 
-def benchmark(model, nava: bool) -> float:
-    import numpy as np
-
-    t = np.arange(8 * SAMPLE_RATE, dtype=np.float32) / SAMPLE_RATE
-    # Exercise the same encoder and decoder without relying on a recording.
-    sample = (np.sin(2 * np.pi * 177 * t) * (0.03 + 0.02 * np.sin(t * 9))).astype(np.float32)
-
-    def once() -> None:
-        parts, _ = model.transcribe(sample, language="fa", vad_filter=False, temperature=0.0,
-                                    beam_size=1 if nava else 5, without_timestamps=nava)
-        for _ in parts:
-            pass
-
-    once()
-    timings = []
-    for _ in range(2):
-        started = time.perf_counter()
-        once()
-        timings.append(time.perf_counter() - started)
-    return sum(timings) / len(timings)
-
-
 def main() -> None:
     watch_parent()
     payload = json.loads(sys.stdin.readline())
     action = payload["action"]
-    phase = "benchmark" if action == "capability" or payload.get("device") == "cuda" else "load"
+    phase = "load"
+    model = None
 
     def set_phase(value: str) -> None:
         nonlocal phase
@@ -328,48 +235,31 @@ def main() -> None:
 
     try:
         set_phase(phase)
-        if action == "capability":
-            emit("done", **cuda_info())
-            return
-        model = load_model(payload, set_phase)
+        model = load_model(payload)
         emit("loaded")
         if action == "convert":
             convert(payload, model, set_phase)
         elif action == "live":
+            if payload.get("model") != SHENAVA_MODEL_KEY:
+                raise ValueError("Unsupported model for microphone capture")
             convert_live(payload, model, set_phase)
-        elif action == "benchmark":
-            set_phase("benchmark")
-            emit("done", seconds=benchmark(model, payload["model"] == "nava-ct2"))
         else:
-            if payload.get("model") == SHENAVA_MODEL_KEY:
+            key = payload.get("model")
+            if key in {SHENAVA_MODEL_KEY, TINYASR_MODEL_KEY}:
                 import numpy as np
 
-                next(shenava_segments(model, np.zeros(SAMPLE_RATE, dtype=np.float32)))
+                silence = np.zeros(SAMPLE_RATE, dtype=np.float32)
+                if key == TINYASR_MODEL_KEY:
+                    for _ in model.segments(silence):
+                        pass
+                else:
+                    next(shenava_segments(model, silence))
             emit("done")
     except Exception as error:
-        device = payload.get("device", "cpu")
-        reason = None
-        if isinstance(error, CudaUnavailable):
-            reason = error.reason
-        elif device == "cuda":
-            reason = cuda_failure_reason(error)
-        emit("error", code="gpu_error" if reason else fault_code(error, phase, device),
-             location=fault_location(error), reason=reason)
-
-
-def cuda_failure_reason(error: Exception) -> str | None:
-    message = str(error).lower()
-    if any(name in message for name in ("cublas64_", "libcublas.so", "cudnn64_", "libcudnn.so")):
-        return "cuda_libraries"
-    if ("cuda" in message and "out of memory" in message) or any(marker in message for marker in (
-        "cuda_error_out_of_memory", "cublas_status_alloc_failed", "cudnn_status_alloc_failed",
-    )):
-        return "gpu_memory"
-    if "no kernel image" in message or "cublas_status_arch_mismatch" in message:
-        return "cuda_kernel"
-    if any(token in message for token in ("cuda", "cublas", "cudnn")):
-        return "cuda_error"
-    return None
+        emit("error", code=fault_code(error, phase), location=fault_location(error))
+    finally:
+        if model is not None and payload.get("model") == TINYASR_MODEL_KEY:
+            model.close()
 
 
 if __name__ == "__main__":

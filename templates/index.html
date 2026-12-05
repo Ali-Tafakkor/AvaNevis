@@ -56,6 +56,7 @@
         <header class="workspace-heading">
           <h2>تبدیل صدا به متن</h2>
           <p>فایل‌های صوتی و ویدیویی فارسی را روی همین رایانه به متن تبدیل کنید.</p>
+          {% if product %}<button id="report-notice" class="text-button" type="button" aria-haspopup="dialog" hidden>بررسی گزارش در انتظار</button>{% endif %}
         </header>
         <a class="last-batch" id="last-batch" hidden>باز کردن آخرین صف</a>
         <form id="upload-form">
@@ -97,22 +98,25 @@
                       value="{{ model.key }}"
                       data-description="{{ model.description }}"
                       data-forced-language="{{ model.forced_language or '' }}"
+                      {% if model.recommended %}data-goya-languages='{{ model.languages | tojson }}'{% endif %}
                       {% if model.key == default_model %}selected{% endif %}
-                      {% if not model.available %}disabled{% endif %}
-                    >{{ model.label }}{% if not model.available %} — نصب نشده{% endif %}</option>
+                      {% if not model.available and not model.recommended %}disabled{% endif %}
+                    >{{ model.label }}{% if model.recommended %} (پیشنهادی){% endif %}</option>
                   {% endfor %}
                 </select>
                 <small class="field-hint" id="model-description"></small>
               </label>
-              <label class="field">
-                <span>زبان گفتار</span>
+              <div class="field">
+                <label for="language">زبان گفتار</label>
                 <select id="language" name="language">
                   <option value="auto">تشخیص خودکار</option>
                   <option value="fa">فارسی</option>
                   <option value="en">انگلیسی</option>
+                  {% if product %}<option value="ar">عربی</option>{% endif %}
                 </select>
                 <small class="field-hint" id="language-hint">زبان را می‌توانید دستی مشخص کنید.</small>
-              </label>
+                {% if product %}<button class="text-button" id="goya-language-download" type="button" hidden>دریافت بستهٔ زبان</button>{% endif %}
+              </div>
             </div>
             <div class="privacy-note">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10V7a4 4 0 0 1 8 0v3m-9 0h10a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1Z"/></svg>
@@ -132,11 +136,11 @@
         {% if product %}
         <button class="secondary-button glass" id="open-live" type="button" aria-controls="live-card"
                 aria-expanded="false" aria-describedby="live-model-hint"
-                {% if not (models | selectattr('key', 'equalto', cpu_only_model) | selectattr('available') | list) %}disabled{% endif %}>
+                {% if not (models | selectattr('key', 'equalto', live_model_key) | selectattr('available') | list) %}disabled{% endif %}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6"/></svg>
           تبدیل در لحظه
         </button>
-        <small class="field-hint" id="live-model-hint" {% if models | selectattr('key', 'equalto', cpu_only_model) | selectattr('available') | list %}hidden{% endif %}>برای تبدیل در لحظه، شیوا را از تنظیمات نصب کنید.</small>
+        <small class="field-hint" id="live-model-hint" {% if models | selectattr('key', 'equalto', live_model_key) | selectattr('available') | list %}hidden{% endif %}>برای تبدیل در لحظه، شیوا را از تنظیمات نصب کنید.</small>
         {% endif %}
       </section>
 
@@ -270,6 +274,7 @@
       <div class="support-content">
         <h2 id="fault-title">گزارش خطای آوانویس</h2>
         <p id="fault-message"></p>
+          <p id="fault-time" class="field-hint" hidden></p>
         <p id="fault-guidance"></p>
         <p id="fault-consent"></p>
         <details>
@@ -280,7 +285,6 @@
         <div class="popup-actions">
           <button class="secondary-button glass" id="fault-later" type="button" autofocus>بعداً</button>
           <button class="secondary-button glass" id="fault-discard" type="button">حذف گزارش</button>
-          <button class="text-button" id="fault-resources" type="button">تنظیمات منابع</button>
           <a class="text-button" id="fault-file" download>ذخیرهٔ فایل گزارش</a>
           <button class="primary-button" id="fault-send" type="button">موافقم، ارسال شود</button>
         </div>
@@ -309,15 +313,15 @@
           <button class="icon-button glass" type="submit" aria-label="بستن راهنما" autofocus>×</button>
         </div>
         <ol class="help-steps">
-          {% if product %}<li><strong>نصب مدل.</strong> در تنظیمات، نوا، جیوا توربو یا شیوا را باز کنید. اگر بسته در هاگینگ‌فیس یا گیت‌هاب موجود نبود، پیام را با × ببندید و منبع دیگری را امتحان کنید یا بستهٔ ZIP سازگار را انتخاب کنید. شیوا روی پردازنده اجرا می‌شود.</li>{% endif %}
+          {% if product %}<li><strong>نصب مدل.</strong> در گویا، زبان گفتار را روی فارسی، انگلیسی یا عربی بگذارید. بستهٔ فارسی و انگلیسی مشترک است و بستهٔ عربی جدا دریافت می‌شود. در «تنظیم سرعت و دقت» می‌توانید تعداد رشته‌ها و Beam را تغییر دهید. پس از دریافت بستهٔ زبان، تبدیل آفلاین انجام می‌شود.</li>{% endif %}
           <li>یک یا چند فایل صوتی یا ویدیویی انتخاب کنید. اگر چند فایل دارید، با فلش‌ها ترتیب پردازش را مشخص کنید.</li>
           <li>«شروع تبدیل به متن» را بزنید. متن هر فایل جداگانه قابل مشاهده، کپی و دریافت در قالب PDF یا Markdown است.</li>
           {% if product %}
-          <li><strong>تاریخچه و ادامهٔ کار.</strong> برای نگه داشتن نتیجه پس از حذف صف، «ذخیرهٔ متن» را بزنید. هنگام لغو تبدیل، بخش آماده‌شده در تاریخچه ذخیره می‌شود. برای فایل متوقف‌شده می‌توانید از صف «تلاش دوباره» را بزنید.</li>
-          <li><strong>منابع و شیوهٔ اجرا.</strong> حالت خودکار تعداد رشته‌ها را با توجه به منابع انتخاب می‌کند. می‌توانید دستی تا سقف نمایش‌داده‌شده رشته انتخاب کنید. اگر کار هم‌زمان کند شد، تعداد را کمتر کنید. آزمون CPU و GPU برای نوا و جیوا در دسترس است.</li>
+          <li><strong>تاریخچه و ادامهٔ کار.</strong> متن کامل و بخش آماده‌شدهٔ تبدیل ناتمام خودکار در تاریخچه ذخیره می‌شوند. پاک کردن صف یا فایل صوتی، متن تاریخچه را نگه می‌دارد. برای فایل متوقف‌شده می‌توانید از صف «تلاش دوباره» را بزنید.</li>
           <li><strong>تبدیل در لحظه.</strong> پس از نصب شیوا، دکمهٔ «تبدیل در لحظه» را بزنید، اجازهٔ میکروفون را بدهید و ورودی صدا را انتخاب کنید. متن هم‌زمان با ضبط نمایش داده می‌شود. «اتمام» صدا و متن را در تاریخچه ذخیره می‌کند.</li>
           <li><strong>به‌روزرسانی.</strong> برنامه هنگام بازشدن نسخهٔ جدید را بررسی می‌کند. از اعلان گوشهٔ پنجره یا بخش به‌روزرسانی تنظیمات می‌توانید تغییرات را ببینید و نسخهٔ تازه را دریافت کنید. بعد از دانلود، زمان شروع نصب را تأیید کنید.</li>
-          <li><strong>پشتیبانی.</strong> از «تنظیمات ← پشتیبانی» گزارش فنی بسازید یا با «ارسال نظرات و پیشنهادات» پیام بنویسید و بفرستید. اگر برنامه پس از خطا گزارش آماده کرد، پیش از تأیید ارسال می‌توانید محتوا را بررسی کنید یا فایل گزارش را ذخیره کنید.</li>
+            <li><strong>تنظیمات سخت‌افزار.</strong> تعداد رشته‌های پردازنده را روی «خودکار» بگذارید یا برای اجرای بعدی مدل، دستی انتخاب کنید.</li>
+            <li><strong>پشتیبانی.</strong> از «تنظیمات ← پشتیبانی» گزارش فنی بسازید یا پیشنهادتان را بفرستید. اگر گزارشی در انتظار باشد، با دکمهٔ «بررسی گزارش در انتظار» آن را ببینید. پیش از ارسال می‌توانید محتوا را بررسی یا فایل گزارش را ذخیره کنید.</li>
           <li><strong>بستن پنجره.</strong> با بستن پنجره از نوار عنوان، پردازش در پس‌زمینه ادامه دارد و با آیکون AvaNevis برمی‌گردید. «خروج» برنامه و پردازشگر را می‌بندد.</li>
           {% endif %}
         </ol>

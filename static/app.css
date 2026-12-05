@@ -248,13 +248,13 @@ button:is(.primary-button, .secondary-button, .icon-button, .exit-button):active
 .sidebar-close { width: 41px; min-height: 41px; }
 .model-list { display: grid; gap: 9px; }
 .model-option, .transfer-card { border: 1px solid var(--line); border-radius: 23px; background: var(--tint); }
-.model-option summary {
+.model-option > summary {
   display: flex; align-items: center; gap: 7px; cursor: pointer;
   padding: 12px 13px; color: var(--ink); font-size: .85rem;
 }
-.model-option summary::after { margin-inline-start: auto; content: "+"; color: var(--accent); font-size: 1.05rem; }
-.model-option[open] summary::after { content: "−"; }
-.model-option summary::-webkit-details-marker { display: none; }
+.model-option > summary::after { margin-inline-start: auto; content: "+"; color: var(--accent); font-size: 1.05rem; }
+.model-option[open] > summary::after { content: "−"; }
+.model-option > summary::-webkit-details-marker { display: none; }
 .model-size, .model-installed { color: var(--muted); font-size: .69rem; white-space: nowrap; }
 .model-installed { color: var(--accent); }
 .model-content { padding: 0 13px 13px; }
@@ -262,6 +262,21 @@ button:is(.primary-button, .secondary-button, .icon-button, .exit-button):active
 .setup-actions .primary-button, .setup-actions .secondary-button { min-height: 36px; padding: 8px 10px; font-size: .74rem; }
 .model-source, .model-note { font-size: .71rem; overflow-wrap: anywhere; }
 .model-source { display: inline-block; margin-top: 5px; }
+.goya-performance { margin-block: 12px 8px; border: 1px solid var(--line); border-radius: 17px; background: var(--tint); }
+.goya-performance > summary { padding: 11px 13px; font-size: .82rem; font-weight: 600; cursor: pointer; color: var(--ink); }
+.goya-performance > summary::marker { color: var(--accent); }
+.goya-settings { display: grid; gap: 7px; padding: 0 8px 8px; }
+.goya-setting {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px;
+  padding: 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--tint);
+}
+.goya-setting label { display: block; color: var(--ink); font-size: .8rem; font-weight: 600; }
+.goya-setting p { margin-top: 2px; font-size: .7rem; }
+.goya-setting select { min-width: 6rem; width: auto; min-height: 36px; margin: 0; padding-block: 6px; }
+.goya-setting-status { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px 9px; padding: 2px 6px; }
+.goya-setting-status p { font-size: .7rem; }
+#goya-status:empty { display: none; }
+#goya-language-download { justify-self: start; font-size: .74rem; margin-top: 2px; }
 .transfer-card { padding: 12px; margin-bottom: 12px; color: var(--muted); font-size: .77rem; }
 .transfer-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .transfer-heading p, #setup-bytes { margin: 0 0 6px; }
@@ -274,8 +289,6 @@ button:is(.primary-button, .secondary-button, .icon-button, .exit-button):active
 .sidebar-details dl { margin: 8px 0 0; }
 .sidebar-details dt { margin-top: 9px; font-weight: 550; }
 .sidebar-details dd { margin: 2px 0 0; color: var(--muted); line-height: 1.75; }
-#performance-form { display: grid; gap: 8px; margin-top: 10px; }
-#performance-form .setup-actions { flex-wrap: wrap; }
 #support-settings .setup-actions { margin-top: 9px; flex-wrap: wrap; }
 #fault-report .popup-actions { flex-wrap: wrap; }
 #feedback-message {
