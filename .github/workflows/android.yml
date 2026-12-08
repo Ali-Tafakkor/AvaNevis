@@ -29,6 +29,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
+      - uses: android-actions/setup-android@v3
       - name: Install Android and Rust toolchains
         run: |
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
@@ -53,6 +54,11 @@ jobs:
           name: AvaNevis-Android-arm64-unsigned
           path: mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Android-36-apksigner
+          path: ${{ env.ANDROID_HOME }}/build-tools/36.0.0/lib/apksigner.jar
+          if-no-files-found: error
 
   emulator:
     runs-on: ubuntu-24.04
@@ -68,6 +74,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
+      - uses: android-actions/setup-android@v3
       - name: Install Android and Rust toolchains
         run: |
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"

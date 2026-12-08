@@ -51,20 +51,26 @@ internal class MediaPreview(
         thumbTintList = ColorStateList.valueOf(MobileColors.mint)
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(view: SeekBar, position: Int, fromUser: Boolean) {
-                if (fromUser && ready) runCatching { player?.seekTo(position) }
-                if (ready) showTime(position, max)
+                if (fromUser && ready && !scrubbing) runCatching { player?.seekTo(position) }
+                if (ready) showTime(position, view.max)
             }
-            override fun onStartTrackingTouch(view: SeekBar) = Unit
-            override fun onStopTrackingTouch(view: SeekBar) = Unit
+            override fun onStartTrackingTouch(view: SeekBar) {
+                scrubbing = true
+            }
+            override fun onStopTrackingTouch(view: SeekBar) {
+                scrubbing = false
+                if (ready) runCatching { player?.seekTo(view.progress) }
+            }
         })
     }
     private var player: MediaPlayer? = null
     private var ready = false
+    private var scrubbing = false
     private val tick = object : Runnable {
         override fun run() {
             val current = player ?: return
             if (ready && current.isPlaying) {
-                timeline.progress = current.currentPosition
+                if (!scrubbing) timeline.progress = current.currentPosition
                 postDelayed(this, 350)
             }
         }

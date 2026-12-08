@@ -362,7 +362,7 @@ class MainActivity : Activity() {
                 else -> "شروع تبدیل"
             }
             controls.addView(style.button(label, ButtonStyle.PRIMARY, MobileIcon.PLAY,
-                enabled = waiting > 0 && !importing && snapshot.model.ready && !snapshot.recording) { startTranscription() },
+                enabled = waiting > 0 && !importing && snapshot.model.ready && !snapshot.model.downloading && !snapshot.recording) { startTranscription() },
                 LinearLayout.LayoutParams(0, WRAP, 1f))
         }
         if (!snapshot.active && !importing) {
@@ -419,7 +419,10 @@ class MainActivity : Activity() {
             MobileIcon.ADD, enabled = !snapshot.recording) { chooseFiles() },
             LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = style.dp(8) })
         if (snapshot.recording) {
-            input.addView(style.button("پایان ضبط", ButtonStyle.SECONDARY, MobileIcon.STOP) { store.stopRecording(true) },
+            input.addView(style.button("پایان ضبط", ButtonStyle.SECONDARY, MobileIcon.STOP) {
+                store.stopRecording(true)
+                requestNotificationsForActiveWork()
+            },
                 LinearLayout.LayoutParams(0, WRAP, 1f))
         } else {
             input.addView(style.button("ضبط صدا", ButtonStyle.SECONDARY, MobileIcon.MIC, enabled = !snapshot.active) {
@@ -799,6 +802,11 @@ class MainActivity : Activity() {
 
     private fun startTranscription() {
         store.start()
+        requestNotificationsForActiveWork()
+    }
+
+    private fun requestNotificationsForActiveWork() {
+        if (!store.snapshot().active) return
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             val flags = getPreferences(MODE_PRIVATE)
             if (!flags.getBoolean("askedNotifications", false)) {
