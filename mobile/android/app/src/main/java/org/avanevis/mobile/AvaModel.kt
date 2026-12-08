@@ -1,0 +1,228 @@
+package org.avanevis.mobile
+
+import android.app.ActivityManager
+import android.content.Context
+import android.os.Build
+import android.os.PowerManager
+import java.io.File
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.concurrent.CancellationException
+import java.util.zip.GZIPInputStream
+
+enum class Language(val code: String, val label: String) {
+    PERSIAN("fa", "فارسی"),
+    ENGLISH("en", "انگلیسی"),
+    ARABIC("ar", "عربی"),
+}
+
+internal object NativeAva {
+    init { System.loadLibrary("ava_native") }
+
+    external fun open(asrPath: String, vadPath: String, maxThreads: Int): Long
+    external fun start(handle: Long, pcm: FloatArray, language: String, beam: Int): Long
+    external fun next(file: Long): String?
+    external fun progress(file: Long): Float
+    external fun closeFile(file: Long)
+    external fun close(handle: Long)
+}
+
+internal data class InferenceProfile(val threads: Int, val beam: Int) {
+    companion object {
+        fun select(context: Context): InferenceProfile {
+            val activity = context.getSystemService(ActivityManager::class.java)
+            val power = context.getSystemService(PowerManager::class.java)
+            val memory = ActivityManager.MemoryInfo().also(activity::getMemoryInfo)
+            val cores = Runtime.getRuntime().availableProcessors()
+            val thermal = if (Build.VERSION.SDK_INT >= 29) power.currentThermalStatus else 0
+            val constrained = memory.lowMemory || memory.availMem < 768L * 1024 * 1024 ||
+                power.isPowerSaveMode || thermal >= PowerManager.THERMAL_STATUS_MODERATE
+            return when {
+                constrained -> InferenceProfile(if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) 1 else cores.coerceIn(1, 2), 2)
+                activity.isLowRamDevice || cores <= 4 -> InferenceProfile(cores.coerceIn(1, 3), 3)
+                else -> InferenceProfile((cores - 2).coerceIn(1, 4), 4)
+            }
+        }
+    }
+}
+
+internal class AvaModel(context: Context) {
+    private data class Asset(
+        val name: String,
+        val bytes: Long,
+        val sha256: String,
+        val decodedBytes: Long,
+        val decodedSha256: String,
+    )
+
+    private val directory = File(context.noBackupFilesDir, "ava-$REVISION")
+    private val appContext = context.applicationContext
+
+    fun ready(language: Language): Boolean = marker(language).isFile && assets(language).all(::hasExpectedLength)
+
+    fun open(language: Language, threads: Int): Long {
+        val (weights, vad) = assets(language)
+        try {
+            return NativeAva.open(installed(weights).absolutePath, installed(vad).absolutePath, threads)
+        } catch (failure: Exception) {
+            marker(language).delete()
+            for (asset in listOf(weights, vad)) {
+                val file = installed(asset)
+                if (!hasExpectedLength(asset) || runCatching { checksum(file) }.getOrNull() != asset.decodedSha256) {
+                    file.delete()
+                }
+            }
+            throw LoadException(failure)
+        }
+    }
+
+    fun install(language: Language, cancelled: () -> Boolean, progress: (Int) -> Unit) {
+        if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Could not create model directory")
+        val needed = assets(language).filterNot(::hasExpectedLength)
+        val total = needed.sumOf { it.bytes }
+        val added = mutableListOf<File>()
+        var downloaded = 0L
+        try {
+            for (asset in needed) {
+                val destination = installed(asset)
+                download(asset, destination, cancelled) { bytes ->
+                    progress(((downloaded + bytes) * 94 / total).toInt())
+                }
+                added += destination
+                downloaded += asset.bytes
+            }
+            checkCancelled(cancelled)
+            progress(96)
+            NativeAva.close(open(language, InferenceProfile.select(appContext).threads))
+            checkCancelled(cancelled)
+            if (!marker(language).createNewFile() && !marker(language).isFile) throw IOException("Could not mark model ready")
+            progress(100)
+        } catch (failure: Exception) {
+            if (failure !is CancellationException) added.forEach { it.delete() }
+            throw failure
+        }
+    }
+
+    private fun download(asset: Asset, destination: File, cancelled: () -> Boolean, received: (Long) -> Unit) {
+        val archive = File(directory, "${asset.name}.download")
+        val decoded = File(directory, "${destination.name}.install")
+        try {
+            checkCancelled(cancelled)
+            if (archive.length() > asset.bytes) archive.delete()
+            if (archive.length() < asset.bytes) fetch(asset, archive, cancelled, received)
+            if (archive.length() != asset.bytes) throw IOException("Incomplete model download")
+            received(asset.bytes)
+            if (checksum(archive) != asset.sha256) {
+                archive.delete()
+                throw IOException("Invalid model checksum")
+            }
+            GZIPInputStream(archive.inputStream().buffered()).use { input ->
+                decoded.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        checkCancelled(cancelled)
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                    }
+                    output.fd.sync()
+                }
+            }
+            checkCancelled(cancelled)
+            if (decoded.length() != asset.decodedBytes) throw IOException("Invalid decoded model length")
+            if (!decoded.renameTo(destination)) throw IOException("Could not save model")
+            archive.delete()
+        } finally {
+            decoded.delete()
+        }
+    }
+
+    private fun fetch(asset: Asset, archive: File, cancelled: () -> Boolean, received: (Long) -> Unit) {
+        var count = archive.length()
+        val connection = URL("$UPSTREAM/models/${asset.name}").openConnection() as HttpURLConnection
+        connection.connectTimeout = 12_000
+        connection.readTimeout = 12_000
+        connection.setRequestProperty("Accept-Encoding", "identity")
+        if (count > 0) connection.setRequestProperty("Range", "bytes=$count-")
+        try {
+            when (val status = connection.responseCode) {
+                HttpURLConnection.HTTP_OK -> count = 0
+                HttpURLConnection.HTTP_PARTIAL -> {
+                    val range = connection.getHeaderField("Content-Range")
+                    if (range != "bytes $count-${asset.bytes - 1}/${asset.bytes}") {
+                        archive.delete()
+                        throw IOException("Unexpected model byte range")
+                    }
+                }
+                else -> throw IOException("Model response $status")
+            }
+            val buffer = ByteArray(64 * 1024)
+            received(count)
+            connection.inputStream.use { input ->
+                archive.outputStreamAtEnd(count).use { output ->
+                    while (true) {
+                        checkCancelled(cancelled)
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        count += read
+                        if (count > asset.bytes) throw IOException("Unexpected model size")
+                        output.write(buffer, 0, read)
+                        received(count)
+                    }
+                }
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun File.outputStreamAtEnd(position: Long) = java.io.FileOutputStream(this, position > 0).buffered()
+
+    private fun assets(language: Language): List<Asset> = listOf(if (language == Language.ARABIC) ARABIC else EN_FA, VAD)
+
+    private fun installed(asset: Asset) = File(directory, asset.name.removeSuffix(".gz"))
+
+    private fun hasExpectedLength(asset: Asset) = installed(asset).length() == asset.decodedBytes
+
+    private fun marker(language: Language) = File(directory, "${assets(language).first().name}.ready")
+
+    private fun checksum(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().asHex()
+    }
+
+    private fun ByteArray.asHex(): String = joinToString("") { "%02x".format(it) }
+
+    class LoadException(cause: Throwable) : IOException("Could not load Ava model", cause)
+
+    companion object {
+        private const val REVISION = "fd5849b95a9bc7512f0c834158451aae219191fe"
+        private const val UPSTREAM = "https://raw.githubusercontent.com/dkaraush/tinyasr/$REVISION"
+        private val EN_FA = Asset(
+            "en-fa.tzf.gz", 30_111_631, "026ec5da9f9eede7619f2c18e1fe2766a389dd6368f998572d2edc7cb9e36411",
+            34_619_127, "35464d05b0f542c898a1194fb7d5abcb99f2743760abcf4dc48934e08a0583c8",
+        )
+        private val ARABIC = Asset(
+            "ar.tzf.gz", 31_288_207, "5fe1ead077de58c3ad899b9ca8f25bf64797872ca8f8a380d41a8ed927e8cbb4",
+            47_732_701, "9d7104277ee5cb5e6e2b66ad135ea1eea841ea43b1eb4108227e1ad47bcfaf41",
+        )
+        private val VAD = Asset(
+            "silero_vad.onnx.gz", 1_936_861, "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+            2_204_103, "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+        )
+    }
+}
+
+internal fun checkCancelled(cancelled: () -> Boolean) {
+    if (cancelled()) throw CancellationException()
+}

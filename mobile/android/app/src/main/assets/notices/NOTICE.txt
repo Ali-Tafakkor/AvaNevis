@@ -1,0 +1,13 @@
+AvaNevis for Android
+
+Copyright 2026 Ali Tafakkor and the AvaNevis contributors.
+AvaNevis is licensed under the GNU GPL version 3 or later.
+Source and build instructions: https://github.com/Ali-Tafakkor/AvaNevis
+
+The Ava transcription engine is based on TinyASR under the GNU GPL version 3 or
+later. Its engine and model source are pinned to this revision:
+https://github.com/dkaraush/tinyasr/tree/fd5849b95a9bc7512f0c834158451aae219191fe
+
+The Vazirmatn font is licensed under the SIL Open Font License 1.1.
+Font source: https://github.com/rastikerdar/vazirmatn
+The font copyright and license are reproduced in OFL-Vazirmatn.txt.

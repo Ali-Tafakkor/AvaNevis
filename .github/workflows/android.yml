@@ -1,0 +1,103 @@
+name: Android build
+
+on:
+  push:
+    paths:
+      - mobile/android/**
+      - .github/workflows/android.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Install Android and Rust toolchains
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          rustup toolchain install 1.95.0 --profile minimal --target aarch64-linux-android
+      - name: Fetch pinned TinyASR source
+        run: python3 mobile/android/native/prepare_tinyasr.py
+      - name: Build Android APK
+        working-directory: mobile/android
+        env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
+        run: gradle --no-daemon :app:assembleRelease :app:lintRelease
+      - name: Verify native packaging
+        working-directory: mobile/android
+        run: |
+          apk=app/build/outputs/apk/release/app-release-unsigned.apk
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          unzip -p "$apk" lib/arm64-v8a/libava_native.so > "$RUNNER_TEMP/libava_native.so"
+          "$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -lW "$RUNNER_TEMP/libava_native.so" |
+            python3 -c 'import sys; loads = [int(line.split()[-1], 16) for line in sys.stdin if line.strip().startswith("LOAD ")]; assert loads and all(n >= 16384 for n in loads), loads'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AvaNevis-Android-arm64-unsigned
+          path: mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+
+  emulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Install Android and Rust toolchains
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-linux-android
+      - name: Fetch pinned TinyASR source
+        run: python3 mobile/android/native/prepare_tinyasr.py
+      - name: Enable hardware virtualization for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: |
+            gradle -p mobile/android --no-daemon :app:connectedDebugAndroidTest -PavaAbis=x86_64
+            adb shell am start -n org.avanevis.mobile/.MainActivity
+            adb shell input keyevent KEYCODE_WAKEUP
+            adb shell wm dismiss-keyguard
+            sleep 3
+            adb exec-out screencap -p > "${{ runner.temp }}/avanevis-android.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AvaNevis-Android-emulator
+          path: |
+            ${{ runner.temp }}/avanevis-android.png
+            mobile/android/app/build/reports/androidTests/
