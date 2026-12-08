@@ -1,6 +1,7 @@
 package org.avanevis.mobile
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
@@ -128,7 +129,11 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
     }
 
-    override fun onBackPressed() = goBack()
+    // Android 13 and newer use the OnBackInvokedDispatcher registered in onCreate.
+    @SuppressLint("GestureBackNavigation")
+    override fun onBackPressed() {
+        if (Build.VERSION.SDK_INT < 33) goBack()
+    }
 
     private fun goBack() {
         when {

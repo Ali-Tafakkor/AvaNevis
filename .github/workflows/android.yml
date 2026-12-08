@@ -43,6 +43,12 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: '1.95.0'
         run: gradle --no-daemon :app:assembleRelease :app:lintRelease
+      - name: Show lint diagnostics
+        if: failure()
+        working-directory: mobile/android
+        run: |
+          report=app/build/reports/lint-results-release.txt
+          if [[ -f "$report" ]]; then cat "$report"; fi
       - name: Verify native packaging
         working-directory: mobile/android
         run: |
@@ -100,7 +106,8 @@ jobs:
           disable-animations: true
           script: |
             gradle -p mobile/android --no-daemon :app:connectedDebugAndroidTest -PavaAbis=x86_64
-            adb shell am start -n org.avanevis.mobile/.MainActivity
+            adb install -r mobile/android/app/build/outputs/apk/debug/app-debug.apk
+            adb shell am start -W -n org.avanevis.mobile/.MainActivity
             adb shell input keyevent KEYCODE_WAKEUP
             adb shell wm dismiss-keyguard
             sleep 3
