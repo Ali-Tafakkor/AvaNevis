@@ -1,7 +1,7 @@
 class AvaNevisMicrophone extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.samples = new Int16Array(4 * sampleRate);
+    this.samples = new Int16Array(Math.round(sampleRate * (options.processorOptions?.packetSeconds ?? 4)));
     this.length = 0;
     this.quietSamples = 0;
     this.listening = true;

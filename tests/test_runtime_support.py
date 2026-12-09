@@ -1,4 +1,5 @@
 import json
+import os
 import runpy
 import tempfile
 import unittest
@@ -66,7 +67,10 @@ class RuntimeSupportTests(unittest.TestCase):
 
     def test_manual_report_is_local_until_consent_and_uses_whitelisted_data(self):
         self.reports.endpoint = "https://support.example/v1/reports"
-        self.reports.record("model_error", "load")
+        previous = self.reports.record("model_error", "load")
+        previous_file = self.reports.pending / f"{previous['id']}.json"
+        timestamp = previous_file.stat().st_mtime - 5
+        os.utime(previous_file, (timestamp, timestamp))
         with patch("httpx.post") as send:
             created = self.client.post("/api/reports/manual", json={"path": "private.wav"})
             self.assertEqual(created.status_code, 201)
@@ -207,6 +211,40 @@ class RuntimeSupportTests(unittest.TestCase):
             self.assertEqual(self.client.post(f"{url}/cancel").status_code, 204)
             self.assertTrue(live.discard and app.jobs[job_id]["cancel_event"].is_set())
             self.assertEqual(send(1, b"cd").status_code, 409)
+
+    def test_nemotron_live_replaces_preview_and_saves_it_if_worker_is_interrupted(self):
+        desired = runtime.NEMOTRON_MODEL_KEY
+        self.assertEqual(self.client.post("/api/live", json={"model": desired}).status_code, 400)
+
+        def stop_after_preview(payload, *_args, **_kwargs):
+            self.assertEqual(payload["model"], desired)
+            yield {"kind": "loaded"}
+            yield {"kind": "preview", "text": "first draft", "start": 0.0, "end": 1.0}
+            yield {"kind": "segment", "text": "first sentence", "start": 0.0, "end": 2.0}
+            yield {"kind": "preview", "text": "last phrase", "start": 2.0, "end": 3.0}
+            self.assertEqual(self.client.get(url).json["preview"], "last phrase")
+            raise runtime.WorkerFailure("worker_exit", "transcribe")
+
+        nemotron = {desired: {"label": "Nemotron", "path": self.root}}
+        with (
+            patch.object(app, "model_is_available", side_effect=lambda key: key == desired),
+            patch.object(app.executor, "submit"),
+            patch.dict(app.model_paths, {desired: self.root}),
+            patch.dict(app.MODEL_SPECS, nemotron),
+        ):
+            self.assertEqual(self.client.post("/api/live", json={"model": "nava-ct2"}).status_code, 400)
+            created = self.client.post("/api/live", json={"model": desired})
+            self.assertEqual(created.status_code, 201)
+            self.assertEqual(created.json["model"], desired)
+            job_id = created.json["id"]
+            url = f"/api/live/{job_id}"
+            with patch.object(runtime, "worker_events", side_effect=stop_after_preview):
+                app.run_isolated_transcription(job_id)
+            self.assertEqual(self.client.get(url).json["preview"], "")
+            job = self.client.get(f"/api/jobs/{job_id}").json
+            self.assertEqual(job["status"], "interrupted")
+            self.assertEqual(job["transcript"], "first sentence last phrase")
+            self.assertEqual(self.client.get("/api/history").json[0]["id"], job_id)
 
 
 if __name__ == "__main__":

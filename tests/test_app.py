@@ -62,11 +62,11 @@ class AppTests(unittest.TestCase):
         self.assertEqual({model["key"] for model in system.json["models"]}, {"givia-persian-turbo", "nava-ct2"})
         self.assertTrue(all(model["available"] for model in system.json["models"]))
 
-    def test_markdown_contains_timestamps_and_persian(self) -> None:
-        markdown = whisper_app.markdown_for(SAMPLE_JOB)
-        self.assertIn("این یک آزمون خروجی فارسی است", markdown)
-        self.assertIn("[00:00:00 - 00:00:04]", markdown)
-        self.assertIn("Givia Persian Turbo", markdown)
+    def test_markdown_uses_edited_text_and_groups_sentences_without_metadata(self) -> None:
+        text = "این جملهٔ اول است. عدد 4.2 را بخوانید. جملهٔ سوم؟ جملهٔ چهارم.\nبند دستی."
+        job = dict(SAMPLE_JOB, transcript=text, status="interrupted")
+        self.assertEqual(whisper_app.markdown_for(job),
+                         "این جملهٔ اول است. عدد 4.2 را بخوانید. جملهٔ سوم؟\n\nجملهٔ چهارم.\n\nبند دستی.\n")
 
     def test_unknown_model_is_rejected(self) -> None:
         response = self.client.post(
@@ -113,7 +113,7 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(job["model_label"], "Faster-Whisper large-v3")
                 markdown = self.client.get("/api/jobs/qa-sample/download/md")
                 self.assertEqual(markdown.status_code, 200)
-                self.assertIn("Faster-Whisper large-v3", markdown.get_data(as_text=True))
+                self.assertEqual(markdown.get_data(as_text=True), SAMPLE_JOB["transcript"] + "\n")
 
     def test_batch_keeps_job_order_and_results_after_reloading(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.object(whisper_app, "jobs", {}), \

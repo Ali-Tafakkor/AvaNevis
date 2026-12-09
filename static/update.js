@@ -121,5 +121,19 @@
     promptWhenReady = true;
     refresh("download");
   };
-  if (native) refresh(undefined, true);
+  if (native) {
+    const whatsNew = get("whats-new");
+    if (whatsNew) {
+      whatsNew.addEventListener("close", () => {
+        fetch("/api/update", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "acknowledge-changes", version: whatsNew.dataset.version }),
+          keepalive: true,
+        }).catch(() => {});
+      }, { once: true });
+      whatsNew.showModal();
+    }
+    refresh(undefined, true);
+  }
 })();

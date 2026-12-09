@@ -7,12 +7,14 @@
 ## دانلود و شروع
 
 - [انتشارهای آوانویس](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases)
-- [نصب‌کنندهٔ ۱٫۷٫۶ ویندوز ۶۴بیتی](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/v1.7.6/AvaNevis-1.7.6-Windows-x64-Setup.exe)
-- [یادداشت‌های انتشار و چک‌سام SHA-256](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/v1.7.6)
+- [نصب‌کنندهٔ ۱٫۸٫۰ ویندوز ۶۴بیتی](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/v1.8.0/AvaNevis-1.8.0-Windows-x64-Setup.exe)
+- [یادداشت‌های انتشار و چک‌سام SHA-256](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/v1.8.0)
 
 نصب‌کننده را اجرا کنید. از **تنظیمات**، مدل پیشنهادی گویا را باز کنید و **دانلود از گیت‌هاب سازنده** را بزنید. گویا برای فارسی و انگلیسی از یک بسته و برای عربی از بستهٔ جداگانه استفاده می‌کند. بعد از آماده‌شدن مدل، فایل‌ها را انتخاب کنید و تبدیل را شروع کنید.
 
 برنامه برای ویندوز ۱۰ یا ۱۱ نسخهٔ ۶۴بیتی ساخته شده است. برای شروع، ۸ گیگابایت رم و پردازندهٔ چهار هسته‌ای پیشنهاد می‌شود. پنجرهٔ برنامه از Microsoft Edge WebView2 استفاده می‌کند. [راهنمای کاربر و توسعه‌دهنده](README_FA.md)
+
+رسا گزینهٔ سبک تبدیل فارسی است و از داخل تنظیمات از هاگینگ‌فیس دریافت می‌شود. شیوا برای تبدیل در لحظه با میکروفون هم در دسترس است.
 
 ## بسته‌های مدل در گیت‌هاب
 
@@ -21,7 +23,8 @@
 | مدل | نام فایل پیوست | وضعیت دانلود از گیت‌هاب |
 | --- | --- | --- |
 | نوا CT2 | `Nava-CT2-Windows.zip` | [دانلود مستقیم](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/models/Nava-CT2-Windows.zip) |
-| جیوا CT2 | `Givia-Persian-Turbo-CT2-Windows.zip` | [دانلود مستقیم](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/models/Givia-Persian-Turbo-CT2-Windows.zip) |
+| جیوا v5 CT2 | بخش‌های `Givia-Persian-Turbo-v5-CT2-Windows.zip` | دریافت و نصب از تنظیمات آوانویس |
+| جیوا v3 CT2 | `Givia-Persian-Turbo-CT2-Windows.zip` | [دانلود مستقیم](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/models/Givia-Persian-Turbo-CT2-Windows.zip) |
 | شیوا (شنوا کوچیک ۱٫۰) | `Shenava-Koochik-v1.0-ONNX-Windows.zip` | [دانلود مستقیم](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/models/Shenava-Koochik-v1.0-ONNX-Windows.zip) |
 
 آوانویس وضعیت انتشار را هنگام درخواست بررسی می‌کند و قبل از نصب سالم بودن فایل‌های داخل بسته را می‌سنجد. دریافت بسته‌های منتشرشده بدون ورود به گیت‌هاب انجام می‌شود. مدل نوا از هاگینگ‌فیس هم در دسترس است.

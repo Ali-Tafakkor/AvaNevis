@@ -11,12 +11,16 @@ import time
 import wave
 from pathlib import Path
 
-from runtime_support import LIVE_CHUNK_BYTES, SHENAVA_MODEL_KEY, TINYASR_MODEL_KEY, fault_code, fault_location
+from runtime_support import (
+    GIVIA_V5_PACKAGE, LIVE_CHUNK_BYTES, LIVE_MODELS, LOMBALO_MODEL_KEY, NEMOTRON_MODEL_KEY,
+    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_MODELS, fault_code, fault_location,
+)
 
 
 SAMPLE_RATE = 16000
 WINDOW_SECONDS = 60
 SHENAVA_WINDOW_SECONDS = 24
+NEMOTRON_CHUNK_SAMPLES = 1120 * SAMPLE_RATE // 1000
 
 
 def emit(kind: str, **fields) -> None:
@@ -46,18 +50,29 @@ def phase_event(phase: str) -> None:
 
 
 def load_model(payload: dict):
-    if payload.get("model") == TINYASR_MODEL_KEY:
+    key = payload["model"]
+    directory = Path(payload["model_path"])
+    if key in TINYASR_MODELS:
         from tinyasr_engine import TinyASR
 
-        return TinyASR(Path(payload["model_path"]), threads=payload["threads"], beam=payload.get("beam", 1),
-                       language=payload.get("language", "fa"))
-    if payload.get("model") == SHENAVA_MODEL_KEY:
+        return TinyASR(directory, threads=payload["threads"], beam=payload.get("beam", 1),
+                       language=payload.get("language", "fa"), unpacked=key == LOMBALO_MODEL_KEY)
+    if key == SHENAVA_MODEL_KEY:
         from sherpa_onnx import OfflineRecognizer
 
-        directory = Path(payload["model_path"])
         return OfflineRecognizer.from_nemo_ctc(
             model=str(directory / "model.onnx"), tokens=str(directory / "tokens.txt"),
             num_threads=payload["threads"], provider="cpu",
+        )
+    if key == NEMOTRON_MODEL_KEY:
+        from sherpa_onnx import OnlineRecognizer
+
+        return OnlineRecognizer.from_transducer(
+            tokens=str(directory / "tokens.txt"), encoder=str(directory / "encoder.int8.onnx"),
+            decoder=str(directory / "decoder.int8.onnx"), joiner=str(directory / "joiner.int8.onnx"),
+            num_threads=payload["threads"], provider="cpu", decoding_method="greedy_search",
+            enable_endpoint_detection=True,
+            rule3_min_utterance_length=30.0,
         )
     from faster_whisper import WhisperModel
 
@@ -141,6 +156,15 @@ def givia_segments(model, audio, prompt: str):
         yield item.start, item.end, item.text.strip()
 
 
+def timestamped_whisper_segments(model, audio, beam: int):
+    parts, _ = model.transcribe(
+        audio, language="fa", beam_size=beam, temperature=0.0, without_timestamps=False,
+        vad_filter=True, vad_parameters={"min_silence_duration_ms": 500}, condition_on_previous_text=False,
+    )
+    for item in parts:
+        yield item.start, item.end, item.text.strip()
+
+
 def shenava_segments(model, audio):
     import numpy as np
 
@@ -151,6 +175,59 @@ def shenava_segments(model, audio):
     stream.accept_waveform(SAMPLE_RATE, audio)
     model.decode_stream(stream)
     yield 0.0, duration, stream.result.text.strip()
+
+
+class NemotronStream:
+    def __init__(self, recognizer):
+        import numpy as np
+
+        self.recognizer = recognizer
+        self.stream = recognizer.create_stream()
+        self.stream.set_option("language", "fa-IR")
+        # Prime the encoder so the export can recognize words at the very start.
+        self.stream.accept_waveform(SAMPLE_RATE, np.zeros(SAMPLE_RATE // 2, dtype=np.float32))
+        self.samples = 0
+        self.start = 0.0
+        self.preview = ""
+
+    @property
+    def duration(self):
+        return self.samples / SAMPLE_RATE
+
+    def accept(self, audio):
+        self.stream.accept_waveform(SAMPLE_RATE, audio)
+        self.samples += len(audio)
+        yield from self.decode()
+
+    def decode(self):
+        while self.recognizer.is_ready(self.stream):
+            self.recognizer.decode_stream(self.stream)
+            self.preview = self.recognizer.get_result(self.stream).strip()
+            if self.recognizer.is_endpoint(self.stream):
+                if self.preview:
+                    yield self.start, self.duration, self.preview
+                self.start = self.duration
+                self.preview = ""
+                self.recognizer.reset(self.stream)
+
+    def finish(self):
+        import numpy as np
+
+        if not self.samples:
+            return
+        # Feature extraction and the streaming encoder need trailing context to decode the last chunk.
+        self.stream.accept_waveform(SAMPLE_RATE, np.zeros(2 * NEMOTRON_CHUNK_SAMPLES, dtype=np.float32))
+        self.stream.input_finished()
+        yield from self.decode()
+        if self.preview:
+            yield self.start, self.duration, self.preview
+            self.preview = ""
+
+
+def emit_segments(parts):
+    for start, end, text in parts:
+        if text:
+            emit("segment", start=start, end=end, text=text)
 
 
 def convert(payload: dict, model, set_phase) -> None:
@@ -168,17 +245,26 @@ def convert(payload: dict, model, set_phase) -> None:
         emit("audio", duration=max(0, duration))
         key = payload["model"]
         window_seconds = SHENAVA_WINDOW_SECONDS if key == SHENAVA_MODEL_KEY else WINDOW_SECONDS
+        streaming = NemotronStream(model) if key == NEMOTRON_MODEL_KEY else None
         prompt = ""
         actual = 0.0
         for offset, audio in audio_windows(container, stream, window_seconds):
             actual = offset + len(audio) / SAMPLE_RATE
             set_phase("transcribe")
-            if key == SHENAVA_MODEL_KEY:
+            if streaming:
+                for begin in range(0, len(audio), NEMOTRON_CHUNK_SAMPLES):
+                    emit_segments(streaming.accept(audio[begin:begin + NEMOTRON_CHUNK_SAMPLES]))
+                    emit("progress", seconds=streaming.duration)
+                set_phase("decode")
+                continue
+            elif key == SHENAVA_MODEL_KEY:
                 parts = shenava_segments(model, audio)
-            elif key == TINYASR_MODEL_KEY:
+            elif key in TINYASR_MODELS:
                 parts = model.segments(audio)
             elif key == "nava-ct2":
                 parts = nava_segments(model, audio)
+            elif key in {GIVIA_V5_PACKAGE, TARANEH_MODEL_KEY}:
+                parts = timestamped_whisper_segments(model, audio, beam=1 if key == GIVIA_V5_PACKAGE else 3)
             else:
                 parts = givia_segments(model, audio, prompt)
             for start, end, text in parts:
@@ -191,6 +277,9 @@ def convert(payload: dict, model, set_phase) -> None:
             set_phase("decode")
         if not actual:
             raise ValueError("No decodable audio")
+        if streaming:
+            set_phase("transcribe")
+            emit_segments(streaming.finish())
         emit("done", duration=actual)
 
 
@@ -198,6 +287,7 @@ def convert_live(payload: dict, model, set_phase) -> None:
     import numpy as np
 
     samples = 0
+    streaming = NemotronStream(model) if payload["model"] == NEMOTRON_MODEL_KEY else None
     set_phase("decode")
     with wave.open(payload["media"], "wb") as recording:
         recording.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
@@ -213,11 +303,16 @@ def convert_live(payload: dict, model, set_phase) -> None:
             offset = samples / SAMPLE_RATE
             samples += len(audio)
             set_phase("transcribe")
-            for start, end, text in shenava_segments(model, audio):
-                if text:
-                    emit("segment", start=offset + start, end=offset + end, text=text)
+            if streaming:
+                emit_segments(streaming.accept(audio))
+                emit("preview", start=streaming.start, end=streaming.duration, text=streaming.preview)
+            else:
+                emit_segments((offset + start, offset + end, text) for start, end, text in shenava_segments(model, audio))
             emit("progress", seconds=samples / SAMPLE_RATE)
             set_phase("decode")
+    if streaming:
+        set_phase("transcribe")
+        emit_segments(streaming.finish())
     emit("done", duration=samples / SAMPLE_RATE)
 
 
@@ -240,25 +335,29 @@ def main() -> None:
         if action == "convert":
             convert(payload, model, set_phase)
         elif action == "live":
-            if payload.get("model") != SHENAVA_MODEL_KEY:
+            if payload["model"] not in LIVE_MODELS:
                 raise ValueError("Unsupported model for microphone capture")
             convert_live(payload, model, set_phase)
         else:
-            key = payload.get("model")
-            if key in {SHENAVA_MODEL_KEY, TINYASR_MODEL_KEY}:
+            key = payload["model"]
+            if key in TINYASR_MODELS | set(LIVE_MODELS):
                 import numpy as np
 
                 silence = np.zeros(SAMPLE_RATE, dtype=np.float32)
-                if key == TINYASR_MODEL_KEY:
+                if key in TINYASR_MODELS:
                     for _ in model.segments(silence):
                         pass
+                elif key == NEMOTRON_MODEL_KEY:
+                    stream = NemotronStream(model)
+                    list(stream.accept(silence))
+                    list(stream.finish())
                 else:
                     next(shenava_segments(model, silence))
             emit("done")
     except Exception as error:
         emit("error", code=fault_code(error, phase), location=fault_location(error))
     finally:
-        if model is not None and payload.get("model") == TINYASR_MODEL_KEY:
+        if model is not None and payload["model"] in TINYASR_MODELS:
             model.close()
 
 

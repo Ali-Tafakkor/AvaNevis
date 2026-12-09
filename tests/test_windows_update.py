@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import httpx
 
 import app
-from windows_update import DOWNLOAD, UpdateError, candidate, download_update
+from windows_update import DOWNLOAD, UpdateError, WindowsUpdate, candidate, download_update
 
 
 def release(version="1.6.2", pilot=False, body=b"installer"):
@@ -20,6 +20,30 @@ def release(version="1.6.2", pilot=False, body=b"installer"):
 
 
 class UpdateTests(unittest.TestCase):
+    def test_installed_changes_are_shown_only_for_the_acknowledged_version_after_upgrade(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            install = root / "install"
+            install.mkdir()
+            (install / "release_notes.json").write_text(
+                '{"version":"1.8.0","changes":["New output"]}', encoding="utf-8"
+            )
+            marker = install / "upgraded-version.txt"
+            updater = WindowsUpdate(root / "profile", install, "1.8.0", False)
+            self.assertEqual(updater.whats_new(), [])
+            marker.write_text("1.8.0", encoding="ascii")
+            self.assertEqual(updater.whats_new(), ["New output"])
+            with patch.object(app, "updater", updater):
+                client = app.app.test_client()
+                self.assertEqual(client.post("/api/update", json={
+                    "action": "acknowledge-changes", "version": "1.7.6",
+                }).status_code, 409)
+                self.assertEqual(client.post("/api/update", json={
+                    "action": "acknowledge-changes", "version": "1.8.0",
+                }).status_code, 204)
+            self.assertEqual(WindowsUpdate(root / "profile", install, "1.8.0", False).whats_new(), [])
+            self.assertEqual(WindowsUpdate(root / "other", install, "1.8.0", False).whats_new(), ["New output"])
+
     def test_install_requires_consent_and_blocks_during_work(self):
         updater = Mock()
         client = app.app.test_client()

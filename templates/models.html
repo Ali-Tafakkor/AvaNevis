@@ -1,3 +1,22 @@
+{% macro model_sources(key, package, ready, goya=false) %}
+  <div class="setup-actions" data-model="{{ key }}" data-ready="{{ 'true' if ready else 'false' }}">
+    {% if not ready %}
+      {% if package.legacy %}<button class="primary-button" data-source="legacy" type="button">کپی مدل از نسخهٔ قبلی</button>{% endif %}
+      {% if package.nearby %}<button class="{{ 'secondary-button glass' if package.legacy else 'primary-button' }}" data-source="nearby" type="button">نصب از بستهٔ کنار نصب‌کننده</button>{% endif %}
+    {% endif %}
+    {% if package.online %}
+      <button class="{{ 'secondary-button glass' if package.nearby or package.legacy else 'primary-button' }}" data-source="online" type="button" {% if ready %}disabled{% endif %}>{{ 'دانلود فارسی و انگلیسی' if goya else package.online_label }}</button>
+    {% endif %}
+    {% if package.github %}
+      <button class="secondary-button glass" data-source="github" type="button" {% if ready %}disabled{% endif %}>دانلود از گیت‌هاب</button>
+    {% endif %}
+    {% if not ready %}
+      <button class="{{ 'secondary-button glass' if package.online or package.github or package.nearby or package.legacy else 'primary-button' }}" data-source="upload" type="button">انتخاب فایل ZIP</button>
+      <input type="file" accept=".zip" hidden aria-label="فایل ZIP مدل">
+    {% endif %}
+  </div>
+{% endmacro %}
+
 <dialog id="models" class="model-sidebar glass" aria-labelledby="models-title">
   <header class="sidebar-heading">
     <div>
@@ -27,32 +46,25 @@
 
   <div class="model-list">
     {% for model in models | reverse %}
-      {% set package = catalog[model.key] %}
-      {% set primary_ready = model.languages.fa if model.recommended else model.available %}
+      {% set package_key = model.package | default(model.key) %}
+      {% set package = catalog[package_key] %}
+      {% set primary_ready = model.languages.fa if model.recommended else model.package_ready | default(model.available) %}
       <details class="model-option" {% if model.recommended and not model.available %}open{% endif %}>
         <summary>
           <strong>{{ model.short_label }}{% if model.recommended %} (پیشنهادی){% endif %}</strong>
           <span class="model-size">{% if package.gigabytes < 0.1 %}{{ package.megabytes }} مگابایت{% else %}{{ package.gigabytes | string | replace('.', '٫') }} گیگابایت{% endif %}</span>
-          <span class="model-installed" data-installed="{{ model.key }}" {% if not model.available %}hidden{% endif %}>نصب شده</span>
+          <span class="model-installed" data-installed="{{ package_key }}" {% if not (model.available if model.recommended else primary_ready) %}hidden{% endif %}>نصب شده</span>
         </summary>
         <div class="model-content">
           <p>{{ model.description }}</p>
-          <div class="setup-actions" data-model="{{ model.key }}" data-ready="{{ 'true' if primary_ready else 'false' }}">
-            {% if not primary_ready %}
-              {% if package.legacy %}<button class="primary-button" data-source="legacy" type="button">کپی مدل از نسخهٔ قبلی</button>{% endif %}
-              {% if package.nearby %}<button class="{{ 'secondary-button glass' if package.legacy else 'primary-button' }}" data-source="nearby" type="button">نصب از بستهٔ کنار نصب‌کننده</button>{% endif %}
-            {% endif %}
-            {% if package.online %}
-              <button class="{{ 'secondary-button glass' if package.nearby or package.legacy else 'primary-button' }}" data-source="online" type="button" {% if primary_ready %}disabled{% endif %}>{{ 'دانلود فارسی و انگلیسی' if model.recommended else package.online_label }}</button>
-            {% endif %}
-            {% if package.github %}
-              <button class="secondary-button glass" data-source="github" type="button" {% if primary_ready %}disabled{% endif %}>دانلود از گیت‌هاب</button>
-            {% endif %}
-            {% if not primary_ready %}
-              <button class="secondary-button glass" data-source="upload" type="button">انتخاب فایل ZIP</button>
-              <input type="file" accept=".zip" hidden aria-label="فایل ZIP مدل">
-            {% endif %}
-          </div>
+          {{ model_sources(package_key, package, primary_ready, model.recommended) }}
+          {% if model.package is defined and not primary_ready %}
+            <details class="sidebar-details">
+              <summary>بستهٔ جیوا v3</summary>
+              <span class="model-installed" data-installed="{{ model.key }}" {% if not model.available %}hidden{% endif %}>نصب شده</span>
+              {{ model_sources(model.key, catalog[model.key], model.available) }}
+            </details>
+          {% endif %}
           {% if model.recommended %}
           <div class="setup-actions" data-model="tinyasr-ar" data-ready="{{ 'true' if model.languages.ar else 'false' }}">
             <button class="secondary-button glass" data-source="online" type="button" {% if model.languages.ar %}disabled{% endif %}>دانلود عربی</button>
@@ -136,7 +148,7 @@
       <dt>برای فایل‌های طولانی</dt>
       <dd>۱۶ گیگابایت رم و پردازندهٔ ۶ هسته‌ای یا سریع‌تر.</dd>
       <dt>فضای دیسک</dt>
-      <dd>۴ گیگابایت برای برنامه و همهٔ مدل‌ها. واردکردن ZIP و نگهداری فایل‌های اصلی به فضای اضافه نیاز دارند.</dd>
+      <dd>۶ گیگابایت برای برنامه و همهٔ مدل‌ها. واردکردن ZIP و نگهداری فایل‌های اصلی به فضای اضافه نیاز دارند.</dd>
     </dl>
   </details>
   <details class="sidebar-details">

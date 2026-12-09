@@ -40,11 +40,13 @@ DATA_DIR = USER_ROOT / "data"
 JOBS_DIR = DATA_DIR / "jobs"
 VIEW_FILE = DATA_DIR / "workspace.json"
 LOG_DIR = USER_ROOT / "logs"
-APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION", "1.7.6")
+APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION", "1.8.0")
 FONT_PROFILE = USER_ROOT if PRODUCT_HOME else Path(os.environ.get("LOCALAPPDATA", BASE_DIR)) / "WhisperLocal"
 LAUNCH_TOKEN = os.environ.get("WHISPER_LAUNCH_TOKEN", "")
 local_address = ""
 NAVA_MODEL_KEY = "nava-ct2"
+GIVIA_MODEL_KEY = runtime.GIVIA_MODEL_KEY
+GIVIA_V5_PACKAGE = runtime.GIVIA_V5_PACKAGE
 SHENAVA_MODEL_KEY = runtime.SHENAVA_MODEL_KEY
 TINYASR_MODEL_KEY = runtime.TINYASR_MODEL_KEY
 TINYASR_ARABIC_PACKAGE = runtime.TINYASR_ARABIC_PACKAGE
@@ -52,7 +54,7 @@ GOYA_LANGUAGES = ("fa", "en", "ar")
 LEGACY_MODEL_KEY = "large-v3"
 LEGACY_MODEL_LABEL = "Faster-Whisper large-v3"
 MODEL_SPECS: dict[str, dict[str, Any]] = {
-    "givia-persian-turbo": {
+    GIVIA_MODEL_KEY: {
         "label": "جیوا",
         "short_label": "جیوا",
         "description": "دقت خوب اما سبک‌تر از نوا",
@@ -68,6 +70,15 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
 }
 if ISOLATE_INFERENCE:
+    MODEL_SPECS[GIVIA_MODEL_KEY]["short_label"] = "جیوا v5"
+    MODEL_SPECS[GIVIA_MODEL_KEY]["description"] = "جیوا v5 با زمان‌بندی جمله‌ها. اگر v3 را دارید، تا نصب v5 می‌توانید از آن استفاده کنید."
+    MODEL_SPECS[runtime.LOMBALO_MODEL_KEY] = {
+        "label": "رسا",
+        "short_label": "رسا",
+        "description": "مدل سبک برای تبدیل گفتار فارسی",
+        "path": MODELS_DIR / runtime.LOMBALO_MODEL_KEY,
+        "forced_language": "fa",
+    }
     MODEL_SPECS[SHENAVA_MODEL_KEY] = {
         "label": "شیوا",
         "short_label": "شیوا",
@@ -82,7 +93,7 @@ if ISOLATE_INFERENCE:
         "path": MODELS_DIR / TINYASR_MODEL_KEY,
         "forced_language": None,
     }
-DEFAULT_MODEL_KEY = TINYASR_MODEL_KEY if PRODUCT_HOME else "givia-persian-turbo"
+DEFAULT_MODEL_KEY = TINYASR_MODEL_KEY if PRODUCT_HOME else GIVIA_MODEL_KEY
 
 for directory in (JOBS_DIR, LOG_DIR):
     directory.mkdir(parents=True, exist_ok=True)
@@ -161,7 +172,7 @@ def verify_model_load(path: Path, model: str) -> None:
             verified = False
             for event in runtime.worker_events(
                 {"action": "verify", "model": model, "model_path": str(path), "device": "cpu", "language": language,
-                 "threads": 1 if model == TINYASR_MODEL_KEY else runtime.effective_threads(USER_ROOT)},
+                 "threads": 1 if model in runtime.TINYASR_MODELS else runtime.effective_threads(USER_ROOT)},
                 setup_worker_stop, timeout=180,
             ):
                 if event.get("kind") == "done":
@@ -184,6 +195,7 @@ def verify_model_load(path: Path, model: str) -> None:
 model_paths = {key: item["path"] for key, item in MODEL_SPECS.items()}
 if ISOLATE_INFERENCE:
     model_paths[TINYASR_ARABIC_PACKAGE] = MODELS_DIR / TINYASR_ARABIC_PACKAGE
+    model_paths[GIVIA_V5_PACKAGE] = MODELS_DIR / GIVIA_V5_PACKAGE
 model_setup = ModelSetup(
     model_paths,
     verify_model_load,
@@ -193,7 +205,7 @@ model_setup = ModelSetup(
 
 def selected_default_model() -> str:
     if PRODUCT_HOME and not model_is_available(DEFAULT_MODEL_KEY):
-        choices = (NAVA_MODEL_KEY, "givia-persian-turbo", SHENAVA_MODEL_KEY)
+        choices = (NAVA_MODEL_KEY, GIVIA_MODEL_KEY, SHENAVA_MODEL_KEY, runtime.LOMBALO_MODEL_KEY)
         return next((key for key in choices if model_is_available(key)), DEFAULT_MODEL_KEY)
     return DEFAULT_MODEL_KEY
 
@@ -335,8 +347,13 @@ def public_job(job: dict[str, Any]) -> dict[str, Any]:
     result = {key: value for key, value in job.items() if key not in hidden}
     if PRODUCT_HOME and job_has_result(job):
         result["media_available"] = job_media(job).is_file()
-    result["can_retry"] = bool(PRODUCT_HOME and job["status"] == "interrupted" and job_media(job).is_file())
+    result["can_retry"] = can_retry_job(job)
     return result
+
+
+def can_retry_job(job: dict[str, Any]) -> bool:
+    return bool(PRODUCT_HOME and job["status"] == "interrupted"
+                and job["requested_model"] in MODEL_SPECS and job_media(job).is_file())
 
 
 def job_media(job: dict[str, Any]) -> Path:
@@ -369,12 +386,19 @@ def goya_languages_ready() -> dict[str, bool]:
             "ar": catalog_files_ready(model_setup.paths[TINYASR_ARABIC_PACKAGE], TINYASR_ARABIC_PACKAGE)}
 
 
+def givia_v5_ready() -> bool:
+    path = model_paths.get(GIVIA_V5_PACKAGE)
+    return path is not None and catalog_files_ready(path, GIVIA_V5_PACKAGE)
+
+
 def model_is_available(model_key: str, language: str | None = None) -> bool:
     if model_key == TINYASR_MODEL_KEY:
         readiness = goya_languages_ready()
         return any(readiness.values()) if language is None else readiness.get(language, readiness["fa"])
     model_path = Path(MODEL_SPECS[model_key]["path"])
-    if model_key == SHENAVA_MODEL_KEY:
+    if model_key == GIVIA_MODEL_KEY and givia_v5_ready():
+        return True
+    if model_key not in {NAVA_MODEL_KEY, GIVIA_MODEL_KEY}:
         return catalog_files_ready(model_path, model_key)
     for name in ("config.json", "model.bin", "tokenizer.json", "vocabulary.json"):
         path = model_path / name
@@ -384,16 +408,19 @@ def model_is_available(model_key: str, language: str | None = None) -> bool:
 
 
 def public_model_specs() -> list[dict[str, Any]]:
+    v5_ready = givia_v5_ready()
     return [
         {
             "key": key,
-            "label": spec["label"],
+            "label": "جیوا v5" if key == GIVIA_MODEL_KEY and v5_ready else spec["label"],
             "short_label": spec["short_label"],
             "description": spec["description"],
             "forced_language": spec["forced_language"],
             "available": model_is_available(key),
             "recommended": key == TINYASR_MODEL_KEY,
             **({"languages": goya_languages_ready()} if key == TINYASR_MODEL_KEY else {}),
+            **({"package": GIVIA_V5_PACKAGE, "package_ready": v5_ready}
+               if key == GIVIA_MODEL_KEY and GIVIA_V5_PACKAGE in model_paths else {}),
         }
         for key, spec in MODEL_SPECS.items()
     ]
@@ -403,7 +430,9 @@ def job_model_label(job: dict[str, Any]) -> str:
     model_key = job.get("requested_model", DEFAULT_MODEL_KEY)
     if model_key == LEGACY_MODEL_KEY:
         return str(job.get("model_label") or LEGACY_MODEL_LABEL)
-    if model_key == TINYASR_MODEL_KEY and model_key in MODEL_SPECS:
+    if model_key in {runtime.TARANEH_MODEL_KEY, runtime.NEMOTRON_MODEL_KEY} and model_key not in MODEL_SPECS:
+        return "مدل آزمایشی"
+    if model_key in runtime.TINYASR_MODELS and model_key in MODEL_SPECS:
         return MODEL_SPECS[model_key]["label"]
     return str(
         job.get("model_label")
@@ -461,7 +490,7 @@ def load_saved_jobs() -> None:
             elif job["status"] == "cancelled" and not job_has_result(job):
                 remove_upload(job_media(job))
             model_key = job.get("requested_model", LEGACY_MODEL_KEY)
-            if model_key not in MODEL_SPECS and model_key != LEGACY_MODEL_KEY:
+            if model_key not in MODEL_SPECS and model_key not in runtime.MODELS and model_key != LEGACY_MODEL_KEY:
                 model_key = DEFAULT_MODEL_KEY
             job["requested_model"] = model_key
             job["model_label"] = job_model_label(job)
@@ -495,6 +524,8 @@ def finish_cancelled_job(job_id: str) -> None:
             return
         live = job.get("live_input")
         segments = [] if live and live.discard else list(job.get("pending_segments", ()))
+        if live and not live.discard and live.preview:
+            segments.append(live.preview)
         transcript = " ".join(segment["text"] for segment in segments)
         finished = utc_now()
         start = job.get("transcription_started")
@@ -828,9 +859,13 @@ def run_isolated_transcription(job_id: str) -> None:
         live = job.get("live_input")
         collected = []
         job["pending_segments"] = collected
-    goya = runtime.goya_profile(USER_ROOT, runtime.resources(USER_ROOT)) if model == TINYASR_MODEL_KEY else None
+    hardware = runtime.resources(USER_ROOT)
+    goya = runtime.goya_profile(USER_ROOT, hardware) if model == TINYASR_MODEL_KEY else None
     language = requested_language if goya and requested_language in GOYA_LANGUAGES else "fa"
-    threads = goya["threads"]["effective"] if goya else runtime.effective_threads(USER_ROOT)
+    threads = goya["threads"]["effective"] if goya else runtime.effective_threads(USER_ROOT, hardware)
+    if model == runtime.LOMBALO_MODEL_KEY:
+        limits = runtime.goya_limits(hardware)
+        threads = min(threads, 4, limits["threads"])
     context = {"model": model, "threads": threads, "device": "cpu"}
     active_file = reports.folder / "active.json"
     phase = "load"
@@ -879,14 +914,17 @@ def run_isolated_transcription(job_id: str) -> None:
                    stage=f"بارگذاری {job_model_label(job)}", progress=7, started_at=utc_now())
         observe(phase)
         with checkpoint_file(job_id).open("w", encoding="utf-8", buffering=1) as checkpoint:
-            payload = {"action": "live" if live else "convert", "model": model,
-                       "model_path": str(MODEL_SPECS[model]["path"]), "media": str(media),
+            package = GIVIA_V5_PACKAGE if model == GIVIA_MODEL_KEY and givia_v5_ready() else model
+            payload = {"action": "live" if live else "convert", "model": package,
+                       "model_path": str(model_paths[package]), "media": str(media),
                        "threads": threads, "device": "cpu"}
             if goya:
                 payload["beam"] = goya["beam"]["effective"]
                 payload["language"] = language
                 if language == "ar":
                     payload["model_path"] = str(model_setup.paths[TINYASR_ARABIC_PACKAGE])
+            elif model == runtime.LOMBALO_MODEL_KEY:
+                payload["beam"] = min(4, limits["beam"])
             options = {"live": live} if live else {}
             for event in runtime.worker_events(payload, stop, observe, **options):
                 kind = event["kind"]
@@ -914,7 +952,13 @@ def run_isolated_transcription(job_id: str) -> None:
                                 "text": event["text"]}
                         checkpoint.write(json.dumps(part, ensure_ascii=False) + "\n")
                         collected.append(part)
+                        if live:
+                            live.preview = None
                         processed = max(processed, event["end"])
+                elif kind == "preview" and live:
+                    with jobs_lock:
+                        live.preview = ({key: event[key] for key in ("start", "end", "text")}
+                                        if event.get("text") else None)
                 elif kind == "progress":
                     processed = max(processed, event["seconds"])
                 observe(phase)
@@ -950,6 +994,8 @@ def run_isolated_transcription(job_id: str) -> None:
                 context.update(runtime.fault_location(error))
                 logger.exception("Unexpected transcription error")
             reports.record(code, phase, context, exit_code)
+            if live and live.preview:
+                collected.append(live.preview)
             if code == "media_error" and not collected:
                 update_job(job_id, status="failed", stage="خطا", error=fault_message(code), eta_seconds=None, finished_at=utc_now())
                 remove_upload(media)
@@ -989,47 +1035,26 @@ def run_jobs(job_ids: list[str]) -> None:
                 reports.record("unexpected_error", "transcribe")
 
 
-def timestamp(seconds: float) -> str:
-    whole = max(0, round(seconds))
-    hours, remainder = divmod(whole, 3600)
-    minutes, secs = divmod(remainder, 60)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+def transcript_paragraphs(job: dict[str, Any]) -> Iterator[str]:
+    text = job.get("transcript") or " ".join(segment["text"] for segment in job.get("segments", []))
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        sentences = re.split(r"(?<=[.!?؟…])\s+", line.strip())
+        for start in range(0, len(sentences), 3):
+            yield " ".join(sentences[start:start + 3])
 
 
 def markdown_for(job: dict[str, Any]) -> str:
-    title = Path(job["original_name"]).stem
-    lines = [
-        f"# متن پیاده‌سازی‌شده: {title}",
-        "",
-        f"- مدل: {job_model_label(job)}",
-        f"- زبان تشخیص‌داده‌شده: {job.get('detected_language') or 'نامشخص'}",
-        f"- مدت فایل: {timestamp(float(job.get('duration_seconds') or 0))}",
-        "",
-        "## متن",
-        "",
-    ]
-    if job["status"] in {"cancelled", "interrupted"}:
-        lines[2:2] = ["**متن ناتمام — تبدیل لغو شد.**", ""]
-    for segment in job.get("segments", []):
-        lines.append(
-            f"**[{timestamp(float(segment['start']))} - "
-            f"{timestamp(float(segment['end']))}]** {segment['text']}"
-        )
-        lines.append("")
-    if not job.get("segments"):
-        lines.extend([job.get("transcript", ""), ""])
-    return "\n".join(lines)
+    text = "\n\n".join(transcript_paragraphs(job))
+    return text + "\n" if text else ""
 
 
-def find_pdf_font() -> tuple[Path, Path]:
-    candidates = [
-        (Path(r"C:\Windows\Fonts\tahoma.ttf"), Path(r"C:\Windows\Fonts\tahomabd.ttf")),
-        (Path(r"C:\Windows\Fonts\arial.ttf"), Path(r"C:\Windows\Fonts\arialbd.ttf")),
-        (Path(r"C:\Windows\Fonts\segoeui.ttf"), Path(r"C:\Windows\Fonts\segoeuib.ttf")),
-    ]
-    for regular, bold in candidates:
-        if regular.exists():
-            return regular, bold if bold.exists() else regular
+def find_pdf_font() -> Path:
+    for name in ("tahoma.ttf", "arial.ttf", "segoeui.ttf"):
+        font = Path(r"C:\Windows\Fonts") / name
+        if font.exists():
+            return font
     raise FileNotFoundError("فونت Unicode مناسب برای ساخت PDF پیدا نشد.")
 
 
@@ -1040,78 +1065,22 @@ def is_rtl(text: str) -> bool:
 def pdf_for(job: dict[str, Any]) -> bytes:
     from fpdf import FPDF
 
-    regular_font, bold_font = find_pdf_font()
-
-    class TranscriptPDF(FPDF):
-        def footer(self) -> None:
-            self.set_y(-12)
-            self.set_font("Transcript", size=8)
-            self.set_text_color(120, 126, 138)
-            self.set_text_shaping(False)
-            self.cell(0, 6, f"Page {self.page_no()}", align="C")
-            self.set_text_shaping(True)
-
-    pdf = TranscriptPDF(format="A4", unit="mm")
+    pdf = FPDF(format="A4", unit="mm")
     pdf.set_margins(18, 18, 18)
     pdf.set_auto_page_break(auto=True, margin=18)
-    pdf.add_font("Transcript", fname=str(regular_font))
-    pdf.add_font("Transcript", style="B", fname=str(bold_font))
+    pdf.add_font("Transcript", fname=str(find_pdf_font()))
     pdf.set_title(f"Transcript - {job['original_name']}")
     pdf.set_author("AvaNevis")
     pdf.set_creator("AvaNevis")
     pdf.set_text_shaping(True)
     pdf.add_page()
 
-    title = f"متن پیاده‌سازی‌شده: {Path(job['original_name']).stem}"
-    pdf.set_font("Transcript", style="B", size=16)
-    pdf.set_text_color(20, 31, 51)
-    pdf.multi_cell(0, 10, title, align="R" if is_rtl(title) else "L")
-    pdf.ln(2)
-
-    metadata = (
-        f"مدل: {job_model_label(job)}\n"
-        f"زبان تشخیص‌داده‌شده: {job.get('detected_language') or 'نامشخص'}\n"
-        f"مدت فایل: {timestamp(float(job.get('duration_seconds') or 0))}"
-    )
-    if job["status"] in {"cancelled", "interrupted"}:
-        metadata = "متن ناتمام — تبدیل لغو شد.\n" + metadata
-    pdf.set_font("Transcript", size=10)
-    pdf.set_text_color(82, 91, 108)
-    pdf.multi_cell(0, 7, metadata, align="R")
-    pdf.ln(4)
-
     pdf.set_font("Transcript", size=11)
     pdf.set_text_color(24, 31, 43)
-    segments = job.get("segments", [])
-    if segments:
-        for segment in segments:
-            time_line = (
-                f"{timestamp(float(segment['start']))} - "
-                f"{timestamp(float(segment['end']))}"
-            )
-            pdf.set_text_shaping(False)
-            pdf.set_font("Transcript", size=8)
-            pdf.set_text_color(82, 91, 108)
-            pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(0, 5, time_line, align="R")
-            pdf.set_text_shaping(True)
-            pdf.set_font("Transcript", size=11)
-            pdf.set_text_color(24, 31, 43)
-            segment_text = segment["text"]
-            pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(
-                0,
-                7,
-                segment_text,
-                align="R" if is_rtl(segment_text) else "L",
-            )
-            pdf.ln(2)
-    else:
-        transcript = job.get("transcript", "") or "متنی تشخیص داده نشد."
-        pdf.multi_cell(0, 7, transcript, align="R" if is_rtl(transcript) else "L")
-
-    result = pdf.output()
-    return bytes(result)
+    for paragraph in transcript_paragraphs(job):
+        pdf.multi_cell(0, 7, paragraph, align="R" if is_rtl(paragraph) else "L", new_x="LMARGIN")
+        pdf.ln(3)
+    return bytes(pdf.output())
 
 
 @app.errorhandler(RequestEntityTooLarge)
@@ -1142,7 +1111,9 @@ def index():
         goya_profile=runtime.goya_profile(USER_ROOT, hardware) if hardware else {},
         catalog=model_setup.catalog() if PRODUCT_HOME else {},
         github_model_release=GITHUB_RELEASE,
-        live_model_key=SHENAVA_MODEL_KEY,
+        live_models=[model for model in models if model["key"] in runtime.LIVE_MODELS],
+        nemotron_model_key=runtime.NEMOTRON_MODEL_KEY,
+        whats_new=updater.whats_new() if updater else [],
         models_dir=MODELS_DIR,
         has_iransans=interface_font() is not None,
         visual_quality=visual_quality,
@@ -1228,6 +1199,9 @@ def product_update():
     payload = request.get_json(silent=True)
     action = payload.get("action") if isinstance(payload, dict) else None
     try:
+        if action == "acknowledge-changes":
+            updater.acknowledge_changes(payload.get("version"))
+            return "", 204
         if action == "check":
             updater.check()
         elif action == "download" and payload.get("confirmed") is True:
@@ -1248,6 +1222,8 @@ def product_update():
             abort(400)
     except UpdateError as error:
         return jsonify(error=str(error)), 409
+    except OSError:
+        return jsonify(error="ثبت مشاهدهٔ تازه‌های نسخه انجام نشد."), 503
     return jsonify(updater.public()), 202
 
 
@@ -1554,7 +1530,8 @@ def queued_job(original_name: str, upload_path: Path, requested_language: str,
         "file_size": file_size,
         "requested_language": requested_language,
         "requested_model": requested_model,
-        "model_label": MODEL_SPECS[requested_model]["label"],
+        "model_label": ("جیوا v5" if requested_model == GIVIA_MODEL_KEY and givia_v5_ready()
+                        else MODEL_SPECS[requested_model]["label"]),
         "status": "queued",
         "stage": "در صف پردازش",
         "progress": 3,
@@ -1582,8 +1559,17 @@ def queued_job(original_name: str, upload_path: Path, requested_language: str,
 def start_live_capture():
     if not PRODUCT_HOME:
         abort(404)
+    options = request.get_json(silent=True)
+    if options is not None and not isinstance(options, dict):
+        return jsonify(error="درخواست انتخاب مدل معتبر نیست."), 400
+    requested = (options or {}).get("model")
+    live_models = tuple(key for key in runtime.LIVE_MODELS if key in MODEL_SPECS)
+    if requested is not None and requested not in live_models:
+        return jsonify(error="این مدل از تبدیل در لحظه پشتیبانی نمی‌کند."), 400
     with jobs_lock:
-        if not model_is_available(SHENAVA_MODEL_KEY):
+        candidates = (requested,) if requested else live_models
+        model = next((key for key in candidates if model_is_available(key)), None)
+        if model is None:
             return jsonify(error="برای تبدیل در لحظه ابتدا مدل شیوا را نصب کنید."), 409
         if stopping or uploads_active or model_setup.status()["state"] == "working" or any(
             job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()
@@ -1595,12 +1581,12 @@ def start_live_capture():
         media = JOBS_DIR / job_id / "input.wav"
         media.parent.mkdir()
         name = datetime.now().strftime("ضبط زنده %Y-%m-%d %H-%M-%S.wav")
-        job = queued_job(name, media, "fa", SHENAVA_MODEL_KEY, 0)
+        job = queued_job(name, media, "fa", model, 0)
         job["live_input"] = runtime.LiveAudio()
         persist_job(job)
         jobs[job_id] = job
         executor.submit(run_jobs, [job_id])
-    return jsonify(id=job_id), 201
+    return jsonify(id=job_id, model=model), 201
 
 
 @app.get("/api/live/<job_id>")
@@ -1610,9 +1596,11 @@ def live_capture_status(job_id):
         if not PRODUCT_HOME or not job or not (live := job.get("live_input")):
             abort(404)
         live.last_seen = time.monotonic()
-        parts = job.get("pending_segments", job["segments"]) if job["status"] in ACTIVE_JOB_STATUSES else job["segments"]
+        active = job["status"] in ACTIVE_JOB_STATUSES
+        parts = job.get("pending_segments", job["segments"]) if active else job["segments"]
         offset = max(0, request.args.get("from", 0, type=int))
         return jsonify(status=job["status"], text=[part["text"] for part in parts[offset:]],
+                       preview=live.preview["text"] if active and live.preview else "",
                        recorded_seconds=live.received / 32000, error=job["error"])
 
 
@@ -1725,7 +1713,7 @@ def batch_response(batch_id: str, members: list[dict[str, Any]]) -> dict[str, An
         {**{field: job[field] for field in fields},
          "history_saved_at": job.get("history_saved_at"),
          "has_partial_text": job["status"] in {"cancelled", "interrupted"} and job_has_result(job),
-         "can_retry": bool(PRODUCT_HOME and job["status"] == "interrupted" and job_media(job).is_file())}
+         "can_retry": can_retry_job(job)}
         for job in members
     ]}
 

@@ -134,13 +134,14 @@
           </button>
         </form>
         {% if product %}
+        {% set ready_live = live_models | selectattr('available') | list %}
         <button class="secondary-button glass" id="open-live" type="button" aria-controls="live-card"
                 aria-expanded="false" aria-describedby="live-model-hint"
-                {% if not (models | selectattr('key', 'equalto', live_model_key) | selectattr('available') | list) %}disabled{% endif %}>
+                {% if not ready_live %}disabled{% endif %}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6"/></svg>
           تبدیل در لحظه
         </button>
-        <small class="field-hint" id="live-model-hint" {% if models | selectattr('key', 'equalto', live_model_key) | selectattr('available') | list %}hidden{% endif %}>برای تبدیل در لحظه، شیوا را از تنظیمات نصب کنید.</small>
+        <small class="field-hint" id="live-model-hint" {% if ready_live %}hidden{% endif %}>برای تبدیل در لحظه، شیوا را از تنظیمات نصب کنید.</small>
         {% endif %}
       </section>
 
@@ -224,6 +225,15 @@
           <button class="icon-button glass" id="live-close" type="button" aria-label="بستن ضبط زنده">×</button>
         </div>
         <div id="live-device-controls" hidden>
+          <div id="live-model-control" class="live-controls" hidden>
+            <label for="live-model">مدل تبدیل در لحظه</label>
+            <select id="live-model">
+              {% for model in live_models %}
+                <option value="{{ model.key }}" data-streaming="{{ 'true' if model.key == nemotron_model_key else 'false' }}"
+                        {% if not model.available %}disabled{% endif %}>{{ model.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
           <label for="live-device">میکروفون</label>
           <div class="live-controls">
             <select id="live-device"></select>
@@ -240,7 +250,7 @@
           </div>
           <small id="live-signal" class="field-hint" role="status"></small>
         </div>
-        <p id="live-text" class="live-transcript" hidden></p>
+        <p id="live-text" class="live-transcript" dir="auto" hidden><span id="live-confirmed"></span><span id="live-preview-text" class="field-hint"></span></p>
       </section>
       <details id="history-card" class="workspace-card setup-card history-card">
         <summary>تاریخچهٔ متن‌ها</summary>
@@ -258,6 +268,19 @@
     </main>
     {% if product %}{% include "models.html" %}{% endif %}
     {% if product %}
+    {% if whats_new %}
+    <dialog id="whats-new" class="glass popup" aria-labelledby="whats-new-title" data-version="{{ version }}">
+      <form method="dialog">
+        <h2 id="whats-new-title">تازه‌های نسخهٔ <bdi>{{ version }}</bdi></h2>
+        <ul class="help-steps">
+          {% for change in whats_new %}<li>{{ change }}</li>{% endfor %}
+        </ul>
+        <div class="popup-actions">
+          <button class="primary-button" type="submit" autofocus>بستن</button>
+        </div>
+      </form>
+    </dialog>
+    {% endif %}
     <aside id="update-toast" class="glass update-toast" aria-label="اعلان به‌روزرسانی" hidden>
       <button id="update-toast-open" class="text-button" type="button"></button>
       <button id="update-toast-close" class="icon-button glass" type="button" aria-label="بستن اعلان به‌روزرسانی">×</button>

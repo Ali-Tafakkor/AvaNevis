@@ -1,6 +1,7 @@
 (() => {
   const get = (id) => document.getElementById(id);
-  const model = get("model").querySelector('option[value="shenava-koochik"]');
+  const liveModel = get("live-model");
+  const fileModel = get("model");
   const open = get("open-live");
   const card = get("live-card");
   const status = get("live-status");
@@ -12,6 +13,8 @@
   const cancel = get("live-cancel");
   const close = get("live-close");
   const text = get("live-text");
+  const confirmed = get("live-confirmed");
+  const preview = get("live-preview-text");
   const meter = get("live-meter");
   const digits = new Intl.NumberFormat("fa-IR", { useGrouping: false });
   const seconds = new Intl.NumberFormat("fa-IR", { minimumIntegerDigits: 2 });
@@ -21,13 +24,21 @@
   const bars = Array.from({ length: 40 }, () => meter.appendChild(document.createElement("i")));
 
   function syncButton() {
-    const installed = document.querySelector('[data-installed="shenava-koochik"]:not([hidden])');
-    open.disabled = !model || (model.disabled && !installed);
+    const available = [];
+    for (const option of liveModel.options) {
+      const fileOption = fileModel.querySelector(`option[value="${option.value}"]`);
+      const installed = document.querySelector(`[data-installed="${option.value}"]:not([hidden])`);
+      option.disabled = !fileOption || (fileOption.disabled && !installed);
+      if (!option.disabled) available.push(option);
+    }
+    if (liveModel.selectedOptions[0]?.disabled || !liveModel.value) liveModel.value = available[0]?.value || "";
+    get("live-model-control").hidden = available.length < 2;
+    open.disabled = !available.length;
     get("live-model-hint").hidden = !open.disabled;
   }
 
   window.addEventListener("models-changed", syncButton);
-  if (model) new MutationObserver(syncButton).observe(model, { attributeFilter: ["disabled"] });
+  new MutationObserver(syncButton).observe(fileModel, { subtree: true, attributeFilter: ["disabled"] });
   syncButton();
 
   async function request(path, options = {}) {
@@ -78,9 +89,14 @@
     cancelAnimationFrame(session.frame);
     session.stream?.getTracks().forEach((track) => track.stop());
     if (session.context && session.context.state !== "closed") session.context.close().catch(() => {});
-    document.body.classList.remove("is-live-transcribing");
+    animateCapture(session, false);
     meter.classList.remove("has-signal");
     for (const bar of bars) bar.style.transform = "scaleY(.12)";
+  }
+
+  function animateCapture(session, active) {
+    document.body.classList.toggle("is-live-transcribing", active);
+    document.body.classList.toggle("is-shenava-live-transcribing", active && !session.streaming);
   }
 
   function showMeter(session) {
@@ -160,8 +176,9 @@
     get("live-recording").hidden = true;
     get("live-device-controls").hidden = false;
     close.disabled = start.disabled = false;
+    preview.textContent = "";
     if (session.discard) {
-      text.textContent = "";
+      confirmed.textContent = "";
       text.hidden = true;
       status.textContent = "ضبط لغو شد.";
     } else {
@@ -177,10 +194,11 @@
       const data = await request(`/${session.id}?from=${session.parts}`);
       if (capture !== session) return;
       if (data.text.length && !session.discard) {
-        text.append(document.createTextNode((session.parts ? " " : "") + data.text.join(" ")));
-        text.hidden = false;
+        confirmed.append(document.createTextNode((session.parts ? " " : "") + data.text.join(" ")));
       }
       session.parts += data.text.length;
+      preview.textContent = !session.discard && data.preview ? (session.parts ? " " : "") + data.preview : "";
+      text.hidden = !confirmed.textContent && !preview.textContent;
       const time = Math.floor(data.recorded_seconds);
       get("live-time").textContent = `${digits.format(Math.floor(time / 60))}:${seconds.format(time % 60)}`;
       if (!["queued", "loading_model", "transcribing"].includes(data.status)) {
@@ -196,7 +214,7 @@
         return;
       }
     }
-    session.poll = setTimeout(() => poll(session), 700);
+    session.poll = setTimeout(() => poll(session), session.streaming ? 450 : 700);
   }
 
   async function stopCapture(session, discard = false) {
@@ -206,7 +224,7 @@
     pause.disabled = finish.disabled = cancel.disabled = true;
     status.textContent = discard ? "در حال لغو ضبط…" : "در حال تمام‌کردن ضبط و ذخیرهٔ نتیجه…";
     signal.textContent = "";
-    document.body.classList.remove("is-live-transcribing");
+    animateCapture(session, false);
     if (!discard) await flush(session, "stop");
     releaseAudio(session);
     if (!discard) await session.sending;
@@ -233,6 +251,10 @@
   };
   start.onclick = async () => {
     if (capture || !device.value || open.disabled) return;
+    const option = liveModel.selectedOptions[0];
+    if (!option || option.disabled) return;
+    const streaming = option.dataset.streaming === "true";
+    const label = option.textContent.trim();
     start.disabled = close.disabled = true;
     let context;
     let stream;
@@ -242,11 +264,15 @@
       if (context.sampleRate !== 16000 || !context.audioWorklet) throw new Error("این پنجره از ضبط ۱۶ کیلوهرتزی پشتیبانی نمی‌کند.");
       stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: device.value }, channelCount: 1 } });
       await context.audioWorklet.addModule("/static/live-processor.js");
-      const node = new AudioWorkletNode(context, "avanevis-microphone");
+      const node = new AudioWorkletNode(context, "avanevis-microphone", {
+        processorOptions: { packetSeconds: streaming ? .56 : 4 },
+      });
       const analyser = context.createAnalyser();
       analyser.fftSize = 256;
-      const { id } = await request("", { method: "POST" });
-      const session = { id, context, stream, node, analyser, mode: "recording", next: 0, queued: 0, parts: 0,
+      const { id } = await request("", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: option.value }),
+      });
+      const session = { id, context, stream, node, analyser, streaming, label, mode: "recording", next: 0, queued: 0, parts: 0,
         failures: 0, sending: Promise.resolve() };
       capture = session;
       node.port.onmessage = ({ data }) => {
@@ -258,15 +284,15 @@
         stopCapture(session);
       });
       context.createMediaStreamSource(stream).connect(analyser).connect(node).connect(context.destination);
-      text.textContent = "";
+      confirmed.textContent = preview.textContent = "";
       text.hidden = true;
       get("live-time").textContent = "۰:۰۰";
       get("live-device-controls").hidden = true;
       get("live-recording").hidden = false;
       pause.textContent = "توقف موقت";
       pause.disabled = finish.disabled = cancel.disabled = false;
-      status.textContent = "در حال ضبط و تبدیل با شیوا…";
-      document.body.classList.add("is-live-transcribing");
+      status.textContent = `در حال ضبط و تبدیل با ${session.label}…`;
+      animateCapture(session, true);
       showMeter(session);
       poll(session);
     } catch (error) {
@@ -286,9 +312,9 @@
     const resume = session.mode === "paused";
     session.mode = resume ? "recording" : "paused";
     for (const track of session.stream.getAudioTracks()) track.enabled = resume;
-    document.body.classList.toggle("is-live-transcribing", resume);
+    animateCapture(session, resume);
     pause.textContent = resume ? "توقف موقت" : "ادامهٔ ضبط";
-    status.textContent = resume ? "در حال ضبط و تبدیل با شیوا…" : "ضبط موقتاً متوقف شد.";
+    status.textContent = resume ? `در حال ضبط و تبدیل با ${session.label}…` : "ضبط موقتاً متوقف شد.";
     if (resume) {
       session.node.port.postMessage("resume");
       showMeter(session);

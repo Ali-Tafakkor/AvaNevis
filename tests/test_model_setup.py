@@ -204,6 +204,39 @@ class ModelSetupTests(unittest.TestCase):
                 self.assertEqual(status["message"], fragment)
                 self.assertFalse(target.exists())
 
+    def test_split_github_bundle_resumes_a_piece_and_checks_the_combined_zip(self):
+        source = b"firstpartfinal"
+        size = len(source)
+        name = "Model.zip"
+        split = {
+            "archive": name,
+            "files": {"model.bin": (1, "")},
+            "github_split": (size, 9, hashlib.sha256(source).hexdigest()),
+        }
+        parts = {f"{name}.001": source[:9], f"{name}.002": source[9:]}
+        assets = {key: {"size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
+                  for key, data in parts.items()}
+        requested = []
+
+        def serve(request):
+            part = request.url.path.rsplit("/", 1)[-1]
+            self.assertNotIn("Authorization", request.headers)
+            requested.append(part)
+            self.assertEqual(request.headers["Range"], "bytes=2-")
+            return httpx.Response(206, headers={"Content-Range": "bytes 2-4/5"},
+                                  stream=httpx.ByteStream(parts[part][2:]))
+
+        with tempfile.TemporaryDirectory() as temporary, httpx.Client(transport=httpx.MockTransport(serve)) as client:
+            stage = Path(temporary)
+            (stage / f".{name}.001.part").write_bytes(parts[f"{name}.001"])
+            (stage / f".{name}.002.part").write_bytes(parts[f"{name}.002"][:2])
+            setup = ModelSetup({}, lambda *_: None)
+            joined = setup.download_github_split(client, split, stage, assets)
+            self.assertEqual(joined.read_bytes(), source)
+            self.assertEqual(requested, [f"{name}.002"])
+            self.assertEqual(list(stage.iterdir()), [joined])
+            setup.worker.shutdown(wait=True)
+
 
 if __name__ == "__main__":
     unittest.main()

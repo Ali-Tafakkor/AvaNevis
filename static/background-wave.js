@@ -222,8 +222,9 @@
     const elapsed = now - (lastFrame ?? now);
     lastFrame = now;
     const classes = document.body.classList;
-    const shenavaActive = classes.contains('is-live-transcribing') || classes.contains('is-shenava-transcribing');
-    const target = shenavaActive ? 5 : classes.contains('is-transcribing') ? activeSpeed : 1;
+    const shenavaActive = classes.contains('is-shenava-live-transcribing') || classes.contains('is-shenava-transcribing');
+    const active = classes.contains('is-transcribing') || classes.contains('is-live-transcribing');
+    const target = shenavaActive ? 5 : active ? activeSpeed : 1;
     const distance = advanceSpeed(elapsed, target);
     phase = (phase + TAU * distance / loopDuration) % TAU;
     if (lastPaint == null || now - lastPaint >= (light ? 50 : 30)) {

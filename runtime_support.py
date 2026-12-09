@@ -27,9 +27,16 @@ FEEDBACK_MAX_LENGTH = 500
 SHENAVA_MODEL_KEY = "shenava-koochik"
 TINYASR_MODEL_KEY = "tinyasr-en-fa"
 TINYASR_ARABIC_PACKAGE = "tinyasr-ar"
+GIVIA_MODEL_KEY = "givia-persian-turbo"
+GIVIA_V5_PACKAGE = "givia-v5"
+TARANEH_MODEL_KEY = "taraneh"
+NEMOTRON_MODEL_KEY = "nemotron"
+LOMBALO_MODEL_KEY = "lombalo"
+LIVE_MODELS = (SHENAVA_MODEL_KEY, NEMOTRON_MODEL_KEY)
+TINYASR_MODELS = {TINYASR_MODEL_KEY, LOMBALO_MODEL_KEY}
 # Keep schema-1 reports compatible with the deployed intake's model allowlist.
-REPORT_MODELS = {"nava-ct2", "givia-persian-turbo", SHENAVA_MODEL_KEY}
-MODELS = REPORT_MODELS | {TINYASR_MODEL_KEY}
+REPORT_MODELS = {"nava-ct2", GIVIA_MODEL_KEY, SHENAVA_MODEL_KEY}
+MODELS = REPORT_MODELS | TINYASR_MODELS | {TARANEH_MODEL_KEY, NEMOTRON_MODEL_KEY}
 FAULTS = {
     "worker_exit", "engine_exit", "interrupted", "desktop_error", "webview_error",
     "low_memory", "disk_full", "media_error", "model_error", "gpu_error",
@@ -314,6 +321,7 @@ class LiveAudio:
         self.last_seen = time.monotonic()
         self.finished = threading.Event()
         self.discard = False
+        self.preview = None
 
 
 def worker_events(payload: dict, stop: threading.Event, on_wait=None, timeout: int = 600, *, live: LiveAudio | None = None):

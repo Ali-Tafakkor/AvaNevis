@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import shutil
 import threading
 import zipfile
@@ -12,7 +13,10 @@ from pathlib import Path
 
 import httpx
 
-from runtime_support import SHENAVA_MODEL_KEY, TINYASR_ARABIC_PACKAGE, TINYASR_MODEL_KEY
+from runtime_support import (
+    GIVIA_MODEL_KEY, GIVIA_V5_PACKAGE, LOMBALO_MODEL_KEY, NEMOTRON_MODEL_KEY,
+    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_ARABIC_PACKAGE, TINYASR_MODEL_KEY,
+)
 
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -23,7 +27,13 @@ GITHUB_DOWNLOAD_REPO = "Ali-Tafakkor/AvaNevis-Downloads"
 GITHUB_RELEASE = f"https://github.com/{GITHUB_DOWNLOAD_REPO}/releases/tag/models"
 DOWNLOAD_SOURCES = {"online", "github"}
 TINYASR_UPSTREAM = "https://github.com/dkaraush/tinyasr"
+# Preserve the pinned Gooya ZIP format for existing offline packages.
 TINYASR_REVISION = "fd5849b95a9bc7512f0c834158451aae219191fe"
+TINYASR_RUNTIME_REVISION = "9511b37225efa610c9b7c7740d735c81f3fd03aa"
+LOMBALO_REPO = "https://huggingface.co/lombalo/persian-lombalo"
+LOMBALO_REVISION = "b9fd3776ae7146c530740fb886ce9704d8dd1b34"
+NEMOTRON_REPO = "https://huggingface.co/mentisialog/sherpa-onnx-nemotron-asr-streaming-farsi-1120ms-int8"
+NEMOTRON_REVISION = "773e3d8f6ce043100a5dff6083271aa7811299bd"
 CATALOG = {
     "nava-ct2": {
         "archive": "Nava-CT2-Windows.zip",
@@ -38,7 +48,7 @@ CATALOG = {
             "vocabulary.json": (1068114, "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"),
         },
     },
-    "givia-persian-turbo": {
+    GIVIA_MODEL_KEY: {
         "archive": "Givia-Persian-Turbo-CT2-Windows.zip",
         "url": "https://huggingface.co/givia/whisper-large-v3-turbo-persian/resolve/main/",
         "probe_ct2": True,
@@ -50,6 +60,66 @@ CATALOG = {
             "preprocessor_config.json": (340, "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"),
             "tokenizer.json": (3931381, "826d9a9e02130598d138f73598bc96821d9e05b0ef7e99f03fe9a4bcedaf6c77"),
             "vocabulary.json": (1119981, "697ee5a65726e46b4d294d1a243d98e1878f5d81caba17891b1c5ebab7a912a9"),
+        },
+    },
+    GIVIA_V5_PACKAGE: {
+        "archive": "Givia-Persian-Turbo-v5-CT2-Windows.zip",
+        "github_split": (825396823, 32 * BLOCK, "dca3cde5adaba71be2865f6c06bf50869d04ace40e2b62768760b7a9a74c9359"),
+        "url": None,
+        "source": "https://huggingface.co/givia/whisper-large-v3-turbo-persian/tree/3cec3f6a877694a08c3b0b53f3a04bba940c2e0a",
+        "license": "CC BY 4.0",
+        "files": {
+            "config.json": (2487, "27ec8ecb8ba05f3ac81522a7a035bd5ab19a5b567640bf68ccec90ded4fc1726"),
+            "model.bin": (820316291, "b3355f19307af031034397cc0e235549db1c1c2938c9f2917229c10285e8b77f"),
+            "preprocessor_config.json": (340, "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"),
+            "tokenizer.json": (3931381, "826d9a9e02130598d138f73598bc96821d9e05b0ef7e99f03fe9a4bcedaf6c77"),
+            "vocabulary.json": (1119981, "697ee5a65726e46b4d294d1a243d98e1878f5d81caba17891b1c5ebab7a912a9"),
+            "LICENSE.txt": (391, "6631e8e7900b8c117c966f377fd7d3ea28b8fe060b586e241012adf6628c42e2"),
+            "Whisper-LICENSE.txt": (1063, "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d"),
+            "UPSTREAM-MODEL-CARD.md": (23699, "e63b57bd744e315fbc1e5b1b1668b5b8befa19c5de523436534006471e9ed6ed"),
+        },
+    },
+    TARANEH_MODEL_KEY: {
+        "archive": "Taraneh-WMedium-CT2-Windows.zip",
+        "url": None,
+        "source": "https://huggingface.co/areffarhadi/Taraneh-WMedium/tree/09b6de55ecb64bb450360dbd30a7d3d88d08165b",
+        "license": "MIT",
+        "github": False,
+        "files": {
+            "config.json": (2480, "8c2bab8a9c4491a048e03899fb01efcca85bef1a971eaacc3921b3a0348b10c3"),
+            "model.bin": (774731149, "5474643520b2c6a2afa9687bb75a0ebdf495f2eecc36f6cb2c021ea151ec2913"),
+            "preprocessor_config.json": (339, "a6a76d28c93edb273669eb9e0b0636a2bddbb1272c3261e47b7ca6dfdbac1b8d"),
+            "tokenizer.json": (3930494, "7b469ff15eb7816315aa45eec391f5943d639b9d73d110f5c003df5192fd54e3"),
+            "vocabulary.json": (1119969, "aa4e6188766a36f6a7f3e44db3f74823c6fee0bf33a9559247e18fedb3bc8d55"),
+            "Whisper-LICENSE.txt": (1063, "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d"),
+            "UPSTREAM-MODEL-CARD.md": (2310, "3992880507a6756e31dacaab88a5c092425c4def5ec366264eb616fe42887572"),
+        },
+    },
+    LOMBALO_MODEL_KEY: {
+        "archive": "Lombalo-Persian-Windows.zip",
+        "url": f"{LOMBALO_REPO}/resolve/{LOMBALO_REVISION}/",
+        "source": f"{LOMBALO_REPO}/tree/{LOMBALO_REVISION}",
+        "license": "GPL-3.0-or-later",
+        "github": False,
+        "files": {
+            "en-fa.tzf": (34619127, "ab1d1a7c78eab2c372800789cb4a2e45f0b74564e860d392cd15bc345f839731"),
+            "silero_vad.onnx": (2204103, "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
+            "LICENSE": (35149, "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"),
+        },
+    },
+    NEMOTRON_MODEL_KEY: {
+        "archive": "Nemotron-Farsi-INT8-Windows.zip",
+        "url": f"{NEMOTRON_REPO}/resolve/{NEMOTRON_REVISION}/",
+        "source": f"{NEMOTRON_REPO}/tree/{NEMOTRON_REVISION}",
+        "license": "OpenMDW 1.1",
+        "github": False,
+        "files": {
+            "encoder.int8.onnx": (657573705, "13c1d630f1c82a3534c76ff36a38b4823bdc2413254d5cf7489927b000d57aa2"),
+            "decoder.int8.onnx": (7257753, "548a4763366e3ba4ba5272f3d68465425f5c62b207922ee2d617be920a921b06"),
+            "joiner.int8.onnx": (1735861, "e5e365bd22a7f678899674ecad00a9fae23323973de73b508e54ea79eb56b3cc"),
+            "tokens.txt": (15037, "7ace7d33f3784d50f9a46156cce7c411f39faab64b43df17bd5796abc56a3057"),
+            "LICENSE": (2629, "be21b29b1c69af5b4a4e60a6bd7bc933eec374e52be29d1ebb9e6a17a6588491"),
+            "NOTICE": (1401, "aa6f023739a3398c8439955b6c568be47d2cf01a032dbb1062b8a78b65da7e70"),
         },
     },
     SHENAVA_MODEL_KEY: {
@@ -359,9 +429,12 @@ class ModelSetup:
         release = client.get(f"https://api.github.com/repos/{GITHUB_DOWNLOAD_REPO}/releases/tags/models", headers=headers)
         self.check_transfer()
         check_github_response(release)
-        asset = next((item for item in release.json().get("assets", [])
-                      if item.get("name") == info["archive"] and item.get("state") == "uploaded"), None)
+        assets = {item["name"]: item for item in release.json().get("assets", [])
+                  if item.get("state") == "uploaded"}
+        asset = assets.get(info["archive"])
         if asset is None:
+            if "github_split" in info:
+                return self.download_github_split(client, info, staging, assets)
             raise SourceUnavailable("فعلاً این امکان موجود نیست.")
         asset_id, size = asset["id"], asset["size"]
         if type(asset_id) is not int or type(size) is not int or not 0 < size < 2 * 1024**3:
@@ -389,6 +462,57 @@ class ModelSetup:
             download(client, url, archive, size, report, self.check_transfer, check_response=check_github_response)
         if not archive.is_file() or archive.stat().st_size != size:
             raise SetupError("بستهٔ گیت‌هاب کامل دریافت نشد. دوباره تلاش کنید.")
+        return archive
+
+    def download_github_split(self, client, info, staging, assets):
+        size, chunk_size, digest = info["github_split"]
+        archive = staging / f".github-{digest[:12]}.zip.part"
+        parts = []
+        for index, offset in enumerate(range(0, size, chunk_size), 1):
+            name = f"{info['archive']}.{index:03}"
+            part_size = min(chunk_size, size - offset)
+            asset = assets.get(name, {})
+            checksum = re.fullmatch(r"sha256:([a-f0-9]{64})", str(asset.get("digest")))
+            if asset.get("size") != part_size or not checksum:
+                raise SourceUnavailable("بستهٔ کامل مدل هنوز در گیت‌هاب در دسترس نیست.")
+            parts.append((name, staging / f".{name}.part", part_size, checksum[1]))
+        if not verify_file(archive, size, digest):
+            archive.unlink(missing_ok=True)
+            cached = sum(min(path.stat().st_size, length) for _, path, length, _ in parts if path.is_file())
+            required = max(size, sum(length for length, _ in info["files"].values()))
+            if shutil.disk_usage(staging).free < size - cached + required + HEADROOM:
+                raise SetupError("برای دریافت و باز کردن بستهٔ گیت‌هاب فضای آزاد کافی وجود ندارد.")
+            completed = 0
+
+            def report(count):
+                self.check_transfer()
+                received = completed + count
+                self.update(message="در حال دانلود از گیت‌هاب…", received=received, total=size,
+                            progress=100 * received / size)
+
+            for name, path, length, checksum in parts:
+                self.check_transfer()
+                if not verify_file(path, length, checksum):
+                    url = f"https://github.com/{GITHUB_DOWNLOAD_REPO}/releases/download/models/{name}"
+                    download(client, url, path, length, report, self.check_transfer, check_response=check_github_response)
+                    if not verify_file(path, length, checksum):
+                        if path.is_file() and path.stat().st_size >= length:
+                            path.unlink()
+                        raise SetupError("یکی از بخش‌های بسته کامل یا سالم نیست. دوباره تلاش کنید.")
+                completed += length
+                report(0)
+            self.update(message="در حال بررسی بستهٔ دریافت‌شده…")
+            with archive.open("wb") as target:
+                for _, path, _, _ in parts:
+                    with path.open("rb") as source:
+                        for block in iter(lambda: source.read(BLOCK), b""):
+                            self.check_transfer()
+                            target.write(block)
+            if not verify_file(archive, size, digest):
+                archive.unlink(missing_ok=True)
+                raise SetupError("چک‌سام بستهٔ کامل مدل مطابقت ندارد.")
+        for _, path, _, _ in parts:
+            path.unlink(missing_ok=True)
         return archive
 
 

@@ -22,14 +22,16 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "packaging"
 sys.path.insert(0, str(ROOT))
-from model_setup import CATALOG, TINYASR_REVISION, verify_file
+from model_setup import CATALOG, TINYASR_RUNTIME_REVISION, verify_file
+from windows_update import installed_changes
 
-VERSION = "1.7.6"
+VERSION = "1.8.0"
 WEBVIEW2_SDK = "1.0.3912.50"
 WEBVIEW2_SHA256 = "8dd696301d8e5ad8389f26b636329bbf35754b793974e82168b1f6dda234eb07"
 MODELS = {"nava-ct2": "nava-ct2", "givia-persian-turbo": "faster-whisper-large-v3-turbo-persian"}
 TINYASR_RUNTIME = {
-    "tinyasr-mt.wasm": ("web/tinyasr-mt.wasm", 729227, "eef276a2f33653355744d6952ddf3299eeaa74dfcd649e6efb78bd15ded7d033"),
+    "tinyasr.wasm": ("web/tinyasr.wasm", 753167, "ef3850040ecbe7a8bddca33b6329f5614d516246224b0dbefcd0df827918c3cf"),
+    "tinyasr-mt.wasm": ("web/tinyasr-mt.wasm", 795542, "0bbc879d1ae18945d96794e90379cb745122ee1c33574136558209068214bf3b"),
     "LICENSE": ("LICENSE", 35149, "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"),
 }
 
@@ -91,14 +93,14 @@ def stage_webview2(stage: Path) -> list[Path]:
 
 
 def stage_tinyasr(stage: Path) -> None:
-    cache = ROOT / "tmp" / "tinyasr-runtime"
+    cache = ROOT / "tmp" / "tinyasr-runtime" / TINYASR_RUNTIME_REVISION
     cache.mkdir(parents=True, exist_ok=True)
     target = stage / "tinyasr-runtime"
     target.mkdir()
     for name, (upstream, size, digest) in TINYASR_RUNTIME.items():
         cached = cache / name
         if not verify_file(cached, size, digest):
-            url = f"https://raw.githubusercontent.com/dkaraush/tinyasr/{TINYASR_REVISION}/{upstream}"
+            url = f"https://raw.githubusercontent.com/dkaraush/tinyasr/{TINYASR_RUNTIME_REVISION}/{upstream}"
             with urlopen(url, timeout=30) as response:
                 data = response.read(size + 1)
             if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
@@ -109,13 +111,16 @@ def stage_tinyasr(stage: Path) -> None:
                 path.replace(cached)
         shutil.copy2(cached, target / name)
     (target / "SOURCE.txt").write_text(
-        f"TinyASR, GPL-3.0-or-later\nhttps://github.com/dkaraush/tinyasr/tree/{TINYASR_REVISION}\n",
+        f"TinyASR, GPL-3.0-or-later\nhttps://github.com/dkaraush/tinyasr/tree/{TINYASR_RUNTIME_REVISION}\n",
         encoding="ascii",
     )
 
 
 def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: str | None = None,
                   pilot: bool = False) -> None:
+    if not installed_changes(ROOT, version):
+        raise SystemExit(f"Add user-facing changes for {version} to release_notes.json before building.")
+    shutil.copy2(ROOT / "release_notes.json", stage)
     runtime = stage / "runtime"
     shutil.copytree(ROOT / ".runtime", runtime, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     (runtime / "python313._pth").write_text("python313.zip\n.\n..\n..\\libraries\n", encoding="ascii")
@@ -168,7 +173,8 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: s
                     "'tinyasr_engine', 'windows_update'))"],
                    cwd=stage, check=True)
     subprocess.run([str(runtime / "python.exe"), "-B", "-c",
-                    "from sherpa_onnx import OfflineRecognizer; assert callable(OfflineRecognizer.from_nemo_ctc)"],
+                    "from sherpa_onnx import OfflineRecognizer, OnlineRecognizer; "
+                    "assert callable(OfflineRecognizer.from_nemo_ctc) and callable(OnlineRecognizer.from_transducer)"],
                    cwd=stage, check=True)
 
 

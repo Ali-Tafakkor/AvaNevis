@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from runtime_support import MIB, read_json
+from runtime_support import MIB, read_json, write_json
 
 
 REPOSITORY = "Ali-Tafakkor/AvaNevis-Downloads"
@@ -44,6 +44,15 @@ def release_notes(value: str) -> str:
         r"(?:\r?\n[ \t]*```[ \t]*)?(?=\r?$)"
     )
     return checksum.sub("", value).strip()[:2400]
+
+
+def installed_changes(install: Path, version: str) -> list[str]:
+    data = read_json(install / "release_notes.json")
+    changes = data.get("changes")
+    if data.get("version") == version and isinstance(changes, list) and 1 <= len(changes) <= 12:
+        if all(isinstance(item, str) and item.strip() and len(item) <= 500 for item in changes):
+            return changes
+    return []
 
 
 def candidate(release: dict, current: str, pilot: bool) -> dict | None:
@@ -120,6 +129,7 @@ class WindowsUpdate:
         self.pilot = pilot
         self.folder = root / "updates"
         self.setup = self.folder / "setup.exe"
+        self.changes = installed_changes(install, version)
         self.lock = threading.RLock()
         self.cancelled = threading.Event()
         self.item: dict | None = None
@@ -133,6 +143,26 @@ class WindowsUpdate:
             (self.folder / "result.txt").unlink(missing_ok=True)
         except OSError:
             pass
+
+    def whats_new(self) -> list[str]:
+        if not self.changes:
+            return []
+        with self.lock:
+            if read_json(self.folder / "release-notes-seen.json").get("version") == self.version:
+                return []
+            try:
+                with (self.install / "upgraded-version.txt").open(encoding="ascii") as marker:
+                    upgraded = marker.read(32)
+            except (OSError, UnicodeError):
+                return []
+            return self.changes if upgraded.strip() == self.version else []
+
+    def acknowledge_changes(self, version: str) -> None:
+        if version != self.version:
+            raise UpdateError("این یادداشت برای نسخهٔ نصب‌شده نیست.")
+        with self.lock:
+            if self.whats_new():
+                write_json(self.folder / "release-notes-seen.json", {"version": version})
 
     def public(self) -> dict:
         with self.lock:

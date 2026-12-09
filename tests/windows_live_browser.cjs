@@ -5,7 +5,8 @@ const { execFileSync } = require("node:child_process");
 const { chromium } = require("playwright-core");
 
 async function verify() {
-  const [launcher, profile, edge, audio] = process.argv.slice(2).map((value) => path.resolve(value));
+  const [launcher, profile, edge, audio] = process.argv.slice(2, 6).map((value) => path.resolve(value));
+  const model = process.argv[6] || "shenava-koochik";
   execFileSync(launcher, ["--no-browser"], {
     env: { ...process.env, WHISPER_PRODUCT_HOME: profile }, stdio: "ignore",
   });
@@ -46,6 +47,8 @@ async function verify() {
     await page.locator("#open-live").click();
     await page.locator("#live-device").waitFor();
     assert.ok(await page.locator("#live-device option").count() >= 1);
+    if (await page.locator("#live-model-control").isVisible()) await page.locator("#live-model").selectOption(model);
+    assert.equal(await page.locator("#live-model").inputValue(), model);
     await page.locator("#live-start").click();
     await page.locator("#live-meter.has-signal").waitFor();
     await page.locator("#live-text").waitFor({ timeout: 35000 });
@@ -62,6 +65,9 @@ async function verify() {
 
     const history = await (await page.request.get(`${address}/api/history`)).json();
     assert.equal(history.length, 1);
+    const saved = await (await page.request.get(`${address}/api/jobs/${history[0].id}`)).json();
+    assert.equal(saved.requested_model, model);
+    assert.ok(saved.transcript.trim().length > 0);
     const recording = await page.request.get(`${address}/api/jobs/${history[0].id}/media`);
     const wav = await recording.body();
     assert.equal(wav.toString("ascii", 0, 4), "RIFF");

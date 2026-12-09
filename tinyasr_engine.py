@@ -13,13 +13,14 @@ from pathlib import Path
 import wasmtime
 
 
-PARALLEL_MODULE = Path(__file__).parent / "tinyasr-runtime" / "tinyasr-mt.wasm"
+RUNTIME_DIR = Path(__file__).parent / "tinyasr-runtime"
 STACK_BYTES = 1024 * 1024
 MEMORY_BYTES = 512 * 1024 * 1024
 
 
 class TinyASR:
-    def __init__(self, path: Path, threads: int = 1, beam: int = 1, language: str = "fa") -> None:
+    def __init__(self, path: Path, threads: int = 1, beam: int = 1, language: str = "fa", *,
+                 unpacked: bool = False) -> None:
         self.beam = beam
         self.language = language.encode("ascii") + b"\0"
         self.pool = None
@@ -30,7 +31,8 @@ class TinyASR:
             config.wasm_threads = True
             config.shared_memory = True
         engine = wasmtime.Engine(config)
-        module = wasmtime.Module.from_file(engine, PARALLEL_MODULE if threads > 1 else path / "tinyasr.wasm")
+        runtime = RUNTIME_DIR / ("tinyasr-mt.wasm" if threads > 1 else "tinyasr.wasm")
+        module = wasmtime.Module.from_file(engine, runtime)
         self.store = wasmtime.Store(engine)
         self.store.set_limits(memory_size=MEMORY_BYTES)
         # The module has no WASI capabilities. Parallel builds also receive shared memory and a CPU callback.
@@ -47,9 +49,14 @@ class TinyASR:
         if threads == 1:
             self.memory = self.exports["memory"]
 
-        weight_file = "ar.tzf.gz" if language == "ar" else "en-fa.tzf.gz"
-        weights = gzip.decompress((path / weight_file).read_bytes())
-        vad = gzip.decompress((path / "silero_vad.onnx.gz").read_bytes())
+        weight_file = "ar.tzf" if language == "ar" else "en-fa.tzf"
+        def contents(name: str) -> bytes:
+            asset = path / name if unpacked else path / f"{name}.gz"
+            with (asset.open("rb") if unpacked else gzip.open(asset, "rb")) as source:
+                return source.read()
+
+        weights = contents(weight_file)
+        vad = contents("silero_vad.onnx")
         error_size = 256
         with self.buffer(weights) as model_ptr, self.buffer(vad) as vad_ptr, self.buffer(bytes(error_size)) as error_ptr:
             self.model = self.call("load", model_ptr, len(weights), vad_ptr, len(vad), error_ptr, error_size)
@@ -66,7 +73,7 @@ class TinyASR:
                 helper["__stack_pointer"].set_value(store, stack + STACK_BYTES)
                 helper["__wasm_init_tls"](store, tls)
                 self.helpers.append((store, helper["tinyasr_web_task"]))
-            self.pool = ThreadPoolExecutor(max_workers=threads - 1, thread_name_prefix="goya")
+            self.pool = ThreadPoolExecutor(max_workers=threads - 1, thread_name_prefix="tinyasr")
             self.call("set_parallel_for", self.model, self.call("web_parallel_for"), 0, threads)
 
     def call(self, operation, *args):

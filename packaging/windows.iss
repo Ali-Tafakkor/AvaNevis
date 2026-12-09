@@ -50,8 +50,8 @@ SelectDirLabel3=مدل‌ها در زیرپوشهٔ models همین مسیر ذ�
 SelectDirBrowseLabel=برای انتخاب پوشهٔ دیگر روی «تغییر…» بزنید.
 ButtonWizardBrowse=تغییر...
 ButtonBrowse=تغییر...
-DiskSpaceGBLabel=برای برنامه و همهٔ مدل‌ها، ۴ گیگابایت فضای آزاد در نظر بگیرید.
-DiskSpaceMBLabel=برای برنامه و همهٔ مدل‌ها، ۴ گیگابایت فضای آزاد در نظر بگیرید.
+DiskSpaceGBLabel=برای برنامه و همهٔ مدل‌ها، ۶ گیگابایت فضای آزاد در نظر بگیرید.
+DiskSpaceMBLabel=برای برنامه و همهٔ مدل‌ها، ۶ گیگابایت فضای آزاد در نظر بگیرید.
 SetupAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج» بزنید و سپس نصب را ادامه دهید.
 UninstallAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج» بزنید و سپس حذف را ادامه دهید.
 
@@ -78,9 +78,14 @@ Root: HKCU; Subkey: "Software\WhisperLocal"; ValueType: string; ValueName: "Offl
 [Run]
 Filename: "{app}\AvaNevis.exe"; Description: "باز کردن آوانویس"; Flags: postinstall nowait skipifsilent
 
+[UninstallDelete]
+Type: files; Name: "{app}\upgraded-version.txt"
+
 [Code]
 var
   RefreshingInstalledProgram: Boolean;
+  HasPreviousVersion: Boolean;
+  PreviousVersion: Int64;
 
 #if !FileExists(Stage + "\runtime\msvcp140.dll")
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -103,6 +108,8 @@ function HasNearbyModel: Boolean;
 begin
   Result := FileExists(AddBackslash(ExpandConstant('{src}')) + 'Nava-CT2-Windows.zip') or
             FileExists(AddBackslash(ExpandConstant('{src}')) + 'Givia-Persian-Turbo-CT2-Windows.zip') or
+            FileExists(AddBackslash(ExpandConstant('{src}')) + 'Givia-Persian-Turbo-v5-CT2-Windows.zip') or
+            FileExists(AddBackslash(ExpandConstant('{src}')) + 'Lombalo-Persian-Windows.zip') or
             FileExists(AddBackslash(ExpandConstant('{src}')) + 'Shenava-Koochik-v1.0-ONNX-Windows.zip') or
             FileExists(AddBackslash(ExpandConstant('{src}')) + 'TinyASR-en-fa-Windows.zip');
 end;
@@ -135,16 +142,28 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   OldLauncher: String;
+  InstalledVersion: Int64;
 begin
-  if CurStep = ssInstall then
+  if CurStep = ssInstall then begin
     RefreshingInstalledProgram := FileExists(ExpandConstant('{app}\AvaNevis.exe')) and
       FileExists(ExpandConstant('{app}\runtime\pythonw.exe'));
+    if FileExists(ExpandConstant('{app}\runtime\pythonw.exe')) then begin
+      HasPreviousVersion := GetPackedVersion(ExpandConstant('{app}\AvaNevis.exe'), PreviousVersion);
+      if not HasPreviousVersion then
+        HasPreviousVersion := GetPackedVersion(ExpandConstant('{app}\WhisperLocal.exe'), PreviousVersion);
+    end;
+  end;
   if CurStep <> ssPostInstall then Exit;
+  if HasPreviousVersion and GetPackedVersion(ExpandConstant('{app}\AvaNevis.exe'), InstalledVersion) then
+    if ComparePackedVersion(InstalledVersion, PreviousVersion) > 0 then
+      if not SaveStringToFile(ExpandConstant('{app}\upgraded-version.txt'), '{#ProductVersion}', False) then
+        Log('Could not write the upgrade version.');
   if RefreshingInstalledProgram then begin
     RemoveReplacedSource('app');
     RemoveReplacedSource('model_setup');
     RemoveReplacedSource('runtime_support');
     RemoveReplacedSource('inference_worker');
+    RemoveReplacedSource('tinyasr_engine');
     RemoveReplacedSource('windows_update');
     RemoveReplacedSource('product_start');
     DeleteFile(ExpandConstant('{app}\libraries\ctranslate2\cudnn64_9.dll'));
