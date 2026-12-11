@@ -12,20 +12,14 @@ import android.text.TextPaint
 import java.io.OutputStream
 
 object TranscriptPdf {
-    fun write(context: Context, output: OutputStream, title: String, text: String) {
+    fun write(context: Context, output: OutputStream, text: String) {
         val font = context.resources.getFont(R.font.vazirmatn)
-        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Typeface.create(font, Typeface.BOLD)
-            textSize = 17f
-            color = Color.rgb(8, 26, 35)
-        }
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = font
             textSize = 13f
             color = Color.rgb(8, 26, 35)
         }
-        val heading = layout(title.ifBlank { "آوانویس" }.take(240), titlePaint)
-        val body = layout(text, textPaint)
+        val body = layout(TranscriptExport.markdown(text).trimEnd(), textPaint)
         val document = PdfDocument()
         try {
             var line = 0
@@ -33,13 +27,7 @@ object TranscriptPdf {
             while (line < body.lineCount) {
                 val page = document.startPage(PdfDocument.PageInfo.Builder(WIDTH, HEIGHT, pageNumber).create())
                 val canvas = page.canvas
-                val bodyTop = if (pageNumber == 1) {
-                    canvas.save()
-                    canvas.translate(MARGIN.toFloat(), MARGIN.toFloat())
-                    heading.draw(canvas)
-                    canvas.restore()
-                    MARGIN + heading.height + 16
-                } else MARGIN
+                val bodyTop = MARGIN
                 val first = body.getLineTop(line)
                 var end = line + 1
                 while (end < body.lineCount && body.getLineBottom(end) - first < HEIGHT - bodyTop - MARGIN) end++

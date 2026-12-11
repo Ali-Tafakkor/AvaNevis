@@ -37,6 +37,11 @@ typedef struct {
     AvaModel *model;
 } AvaFile;
 
+typedef struct {
+    tinyasr_session *engine;
+    AvaModel *model;
+} AvaLive;
+
 static void fail(JNIEnv *env, const char *type, const char *message) {
     if ((*env)->ExceptionCheck(env)) return;
     jclass exception = (*env)->FindClass(env, type);
@@ -153,7 +158,7 @@ static jstring from_utf8(JNIEnv *env, const char *text) {
 JNIEXPORT jlong JNICALL Java_org_avanevis_mobile_NativeAva_open(
         JNIEnv *env, jobject instance, jstring asr_path, jstring vad_path, jint max_threads) {
     (void) instance;
-    if (tinyasr_version() != 8) {
+    if (tinyasr_version() != 9) {
         fail(env, "java/lang/IllegalStateException", "Unsupported TinyASR engine version");
         return 0;
     }
@@ -276,4 +281,84 @@ JNIEXPORT void JNICALL Java_org_avanevis_mobile_NativeAva_close(JNIEnv *env, job
     if (model == NULL) return;
     tinyasr_free(model->engine);
     free(model);
+}
+
+JNIEXPORT jlong JNICALL Java_org_avanevis_mobile_NativeAva_openLive(
+        JNIEnv *env, jobject instance, jlong handle, jstring language, jint beam) {
+    (void) instance;
+    AvaModel *model = (AvaModel *) (intptr_t) handle;
+    if (model == NULL || language == NULL || beam < 1 || beam > 8) {
+        fail(env, "java/lang/IllegalArgumentException", "Invalid live recognition options");
+        return 0;
+    }
+    const char *code = (*env)->GetStringUTFChars(env, language, NULL);
+    if (code == NULL) return 0;
+    cpu_set_t old_set;
+    bool pinned = pin_caller(model, &old_set);
+    tinyasr_session *session = tinyasr_session_new(model->engine, code, code, NULL, (uint32_t) beam, 1);
+    if (pinned) sched_setaffinity(0, sizeof(old_set), &old_set);
+    (*env)->ReleaseStringUTFChars(env, language, code);
+    if (session == NULL) {
+        fail(env, "java/io/IOException", "Could not open live recognition");
+        return 0;
+    }
+    AvaLive *live = malloc(sizeof(*live));
+    if (live == NULL) {
+        tinyasr_session_free(session);
+        fail(env, "java/lang/OutOfMemoryError", "Could not allocate a live session");
+        return 0;
+    }
+    *live = (AvaLive) {session, model};
+    return (jlong) (intptr_t) live;
+}
+
+JNIEXPORT jstring JNICALL Java_org_avanevis_mobile_NativeAva_pushLive(
+        JNIEnv *env, jobject instance, jlong handle, jfloatArray pcm) {
+    (void) instance;
+    AvaLive *live = (AvaLive *) (intptr_t) handle;
+    jsize samples = pcm == NULL ? 0 : (*env)->GetArrayLength(env, pcm);
+    if (live == NULL || samples < 1 || samples > 16000) {
+        fail(env, "java/lang/IllegalArgumentException", "Invalid live audio chunk");
+        return NULL;
+    }
+    jfloat *input = (*env)->GetFloatArrayElements(env, pcm, NULL);
+    if (input == NULL) return NULL;
+    cpu_set_t old_set;
+    bool pinned = pin_caller(live->model, &old_set);
+    const char *events = tinyasr_session_push(live->engine, input, (size_t) samples);
+    if (pinned) sched_setaffinity(0, sizeof(old_set), &old_set);
+    (*env)->ReleaseFloatArrayElements(env, pcm, input, JNI_ABORT);
+    if (events == NULL) {
+        fail(env, "java/io/IOException", "Live recognition returned no events");
+        return NULL;
+    }
+    return from_utf8(env, events);
+}
+
+JNIEXPORT jstring JNICALL Java_org_avanevis_mobile_NativeAva_finishLive(
+        JNIEnv *env, jobject instance, jlong handle) {
+    (void) instance;
+    AvaLive *live = (AvaLive *) (intptr_t) handle;
+    if (live == NULL) {
+        fail(env, "java/lang/IllegalArgumentException", "Invalid live session");
+        return NULL;
+    }
+    cpu_set_t old_set;
+    bool pinned = pin_caller(live->model, &old_set);
+    const char *events = tinyasr_session_finish(live->engine);
+    if (pinned) sched_setaffinity(0, sizeof(old_set), &old_set);
+    if (events == NULL) {
+        fail(env, "java/io/IOException", "Could not finish live recognition");
+        return NULL;
+    }
+    return from_utf8(env, events);
+}
+
+JNIEXPORT void JNICALL Java_org_avanevis_mobile_NativeAva_closeLive(JNIEnv *env, jobject instance, jlong handle) {
+    (void) env;
+    (void) instance;
+    AvaLive *live = (AvaLive *) (intptr_t) handle;
+    if (live == NULL) return;
+    tinyasr_session_free(live->engine);
+    free(live);
 }

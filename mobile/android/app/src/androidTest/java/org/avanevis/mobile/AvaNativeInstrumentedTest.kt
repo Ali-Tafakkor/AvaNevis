@@ -9,9 +9,12 @@ import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.FutureTask
+import java.util.zip.ZipInputStream
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -52,7 +55,8 @@ class AvaNativeInstrumentedTest {
         val model = AvaModel(context)
         val language = Language.ENGLISH
         val profile = InferenceProfile.select(context)
-        if (!model.ready(language)) model.install(language, { false }, {})
+        val offlineModel = File(context.cacheDir, "qa-model.zip").takeIf(File::isFile)?.let(Uri::fromFile)
+        if (!model.ready(language)) model.install(language, { false }, offlineModel) {}
         assertTrue("Verified model should be installed", model.ready(language))
 
         val fixture = File.createTempFile("native-smoke-", ".wav", context.cacheDir)
@@ -61,8 +65,22 @@ class AvaNativeInstrumentedTest {
                 fixture.outputStream().use { output -> input.copyTo(output) }
             }
             val words = mutableListOf<String>()
+            val live = LiveWords()
             val modelHandle = model.open(language, profile.threads)
             try {
+                val streaming = NativeAva.openLive(modelHandle, language.code, 4)
+                try {
+                    AudioDecoder(context).process(Uri.fromFile(fixture), { false }) { pcm, _, _ ->
+                        for (offset in pcm.indices step 5120) {
+                            live.accept(NativeAva.pushLive(streaming, pcm.copyOfRange(offset, minOf(pcm.size, offset + 5120))))
+                        }
+                    }
+                    live.accept(NativeAva.finishLive(streaming))
+                    assertTrue("Unexpected live transcript: ${live.text()}",
+                        "fellow americans" in live.text().lowercase(Locale.ROOT))
+                } finally {
+                    NativeAva.closeLive(streaming)
+                }
                 AudioDecoder(context).process(Uri.fromFile(fixture), { false }) { pcm, _, _ ->
                     val fileHandle = NativeAva.start(modelHandle, pcm, language.code, 4)
                     try {
@@ -90,6 +108,30 @@ class AvaNativeInstrumentedTest {
         } finally {
             fixture.delete()
         }
+    }
+
+    @Test
+    fun exportsEditedTextAndSelectsAndroidUpdatesOnly() {
+        val text = "یک. دو. سه. چهار. پنج. شش\nبند دستی & متن <ویرایش‌شده>"
+        val paragraphs = TranscriptExport.paragraphs(text)
+        assertEquals(listOf("یک. دو. سه. چهار. پنج.", "شش", "بند دستی & متن <ویرایش‌شده>"), paragraphs)
+        val out = ByteArrayOutputStream()
+        TranscriptExport.word(out, text, Language.PERSIAN)
+        val parts = mutableMapOf<String, String>()
+        ZipInputStream(out.toByteArray().inputStream()).use { zip ->
+            while (true) {
+                val part = zip.nextEntry ?: break
+                parts[part.name] = zip.readBytes().toString(Charsets.UTF_8)
+            }
+        }
+        val document = requireNotNull(parts["word/document.xml"])
+        assertTrue(document.contains("<w:bidi/>") && document.contains("&amp; متن &lt;ویرایش‌شده&gt;"))
+        val releases = JSONArray().put(JSONObject().put("tag_name", "v1.9.4"))
+            .put(JSONObject().put("tag_name", "android-v0.3.0").put("assets", JSONArray().put(
+                JSONObject().put("name", "AvaNevis-0.3.0-Android-arm64.apk"),
+            )))
+        assertEquals("0.3.0", MobileSupport.newerRelease("0.2.0", releases)?.version)
+        assertEquals(null, MobileSupport.newerRelease("0.3.0", releases))
     }
 
     private fun descendants(view: View): Sequence<View> = sequence {

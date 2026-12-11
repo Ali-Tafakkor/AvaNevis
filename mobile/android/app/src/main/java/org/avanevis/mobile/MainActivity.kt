@@ -46,8 +46,9 @@ class MainActivity : Activity() {
         SETTINGS("تنظیمات", MobileIcon.SETTINGS)
     }
 
-    private enum class Export(val extension: String, val type: String) {
-        MARKDOWN("md", "text/markdown"), PDF("pdf", "application/pdf")
+    private enum class Export(val label: String, val extension: String, val type: String) {
+        PDF("PDF", "pdf", "application/pdf"), MARKDOWN("Markdown", "md", "text/markdown"),
+        WORD("Word", "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
     }
 
     private data class ResultDetails(
@@ -72,6 +73,12 @@ class MainActivity : Activity() {
     private val jobProgress = mutableMapOf<String, ProgressViews>()
     private var modelProgress: ProgressViews? = null
     private var wave: AvaWave? = null
+    private var liveText: LiveTranscriptView? = null
+    private var liveCard: LinearLayout? = null
+    private var liveScrollId: String? = null
+    private var liveScrollPosition: Int? = null
+    private var revealedLiveId: String? = null
+    private var motionSuppressed = false
     private var mediaPreview: MediaPreview? = null
     private var detailId: String? = null
     private var exportId: String? = null
@@ -89,13 +96,21 @@ class MainActivity : Activity() {
         detailId = savedInstanceState?.getString("detail")
         exportId = savedInstanceState?.getString("exportId")
         exportKind = savedInstanceState?.getString("exportKind")?.let(Export::valueOf)
+        liveScrollId = savedInstanceState?.getString("liveScrollId")
+        liveScrollPosition = savedInstanceState?.getInt("liveScrollPosition", -1)?.takeIf { it >= 0 }
+        revealedLiveId = savedInstanceState?.getString("revealedLiveId")
         pageOffsets[page] = savedInstanceState?.getInt("pageOffset") ?: 0
         createShell()
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::goBack)
         }
         render()
-        if (savedInstanceState == null) importShare(intent)
+        if (savedInstanceState == null) {
+            importShare(intent)
+            val info = packageManager.getPackageInfo(packageName, 0)
+            if (info.lastUpdateTime > info.firstInstallTime &&
+                getPreferences(MODE_PRIVATE).getString("seenVersion", null) != info.versionName) showWhatsNew()
+        }
     }
 
     override fun onStart() {
@@ -111,6 +126,7 @@ class MainActivity : Activity() {
         if (!isChangingConfigurations && store.snapshot().recording) {
             store.stopRecording(keep = true, transcribe = false)
         }
+        if (!isChangingConfigurations && store.snapshot().live != null) store.finishLive(true)
         super.onStop()
     }
 
@@ -121,10 +137,14 @@ class MainActivity : Activity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        saveLiveScroll()
         outState.putString("page", page.name)
         outState.putString("detail", detailId)
         outState.putString("exportId", exportId)
         outState.putString("exportKind", exportKind?.name)
+        outState.putString("liveScrollId", liveScrollId)
+        outState.putInt("liveScrollPosition", liveScrollPosition ?: -1)
+        outState.putString("revealedLiveId", revealedLiveId)
         outState.putInt("pageOffset", if (detailId == null) scroll.scrollY else pageOffsets[page] ?: 0)
         super.onSaveInstanceState(outState)
     }
@@ -266,6 +286,7 @@ class MainActivity : Activity() {
 
     private fun layoutState(snapshot: AppSnapshot): AppSnapshot = snapshot.copy(
         model = snapshot.model.copy(progress = 0),
+        live = snapshot.live?.copy(text = ""),
         queue = snapshot.queue.map { item ->
             if (item.status == JobStatus.PROCESSING) item.copy(progress = 0, text = "") else item
         }
@@ -282,6 +303,9 @@ class MainActivity : Activity() {
         jobProgress.clear()
         modelProgress = null
         wave = null
+        saveLiveScroll()
+        liveText = null
+        liveCard = null
         mediaPreview = null
         lastResult = details
         toolbar.removeAllViews()
@@ -308,8 +332,13 @@ class MainActivity : Activity() {
         syncProgress(snapshot)
         val expectedPage = page
         val expectedDetail = detailId
+        val reveal = liveCard?.takeIf { snapshot.live != null && revealedLiveId != snapshot.live.id }
+        if (reveal != null) revealedLiveId = snapshot.live?.id
         scroll.post {
-            if (expectedPage == page && expectedDetail == detailId) scroll.scrollTo(0, offset)
+            if (expectedPage == page && expectedDetail == detailId) {
+                scroll.scrollTo(0, offset)
+                if (reveal != null && reveal === liveCard) scroll.smoothScrollTo(0, (reveal.top - style.dp(8)).coerceAtLeast(0))
+            }
         }
     }
 
@@ -344,6 +373,7 @@ class MainActivity : Activity() {
 
     private fun drawQueue(snapshot: AppSnapshot) {
         drawHero(snapshot)
+        drawLiveTranscript(snapshot.live, snapshot.liveResult)
         gap(23)
         heading("صف تبدیل", if (snapshot.queue.isEmpty()) null else "${fa(snapshot.queue.size)} فایل")
         gap(8)
@@ -367,7 +397,8 @@ class MainActivity : Activity() {
                 else -> "شروع تبدیل"
             }
             controls.addView(style.button(label, ButtonStyle.PRIMARY, MobileIcon.PLAY,
-                enabled = waiting > 0 && !importing && snapshot.model.ready && !snapshot.model.downloading && !snapshot.recording) { startTranscription() },
+                enabled = waiting > 0 && !importing && snapshot.model.ready && !snapshot.model.downloading && !snapshot.recording &&
+                    snapshot.live == null) { startTranscription() },
                 LinearLayout.LayoutParams(0, WRAP, 1f))
         }
         if (!snapshot.active && !importing) {
@@ -402,7 +433,9 @@ class MainActivity : Activity() {
         intro.addView(style.text("تبدیل فایل صوتی و ویدیویی با مدل آوا", 14, MobileColors.muted))
         hero.addView(intro)
 
-        val art = AvaWave(this)
+        val art = AvaWave(this, getPreferences(MODE_PRIVATE).getBoolean("waveAuto", true) && !motionSuppressed) {
+            motionSuppressed = true
+        }
         wave = art
         hero.addView(art, LinearLayout.LayoutParams(MATCH, style.dp(71)))
 
@@ -421,8 +454,8 @@ class MainActivity : Activity() {
         }
         val input = style.row()
         input.addView(style.button("انتخاب فایل", if (snapshot.model.ready) ButtonStyle.PRIMARY else ButtonStyle.SECONDARY,
-            MobileIcon.ADD, enabled = !snapshot.recording) { chooseFiles() },
-            LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = style.dp(8) })
+            MobileIcon.ADD, enabled = !snapshot.recording && snapshot.live == null) { chooseFiles() },
+            LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = style.dp(14) })
         if (snapshot.recording) {
             input.addView(style.button("پایان ضبط", ButtonStyle.SECONDARY, MobileIcon.STOP) {
                 store.stopRecording(true)
@@ -430,11 +463,16 @@ class MainActivity : Activity() {
             },
                 LinearLayout.LayoutParams(0, WRAP, 1f))
         } else {
-            input.addView(style.button("ضبط صدا", ButtonStyle.SECONDARY, MobileIcon.MIC, enabled = !snapshot.active) {
+            input.addView(style.button("ضبط صدا", ButtonStyle.SECONDARY, MobileIcon.MIC, enabled = !snapshot.active && snapshot.live == null) {
                 requestRecording()
             }, LinearLayout.LayoutParams(0, WRAP, 1f))
         }
         actions.addView(input)
+        if (snapshot.live == null && !snapshot.recording) {
+            with(style) { actions.space(13) }
+            actions.addView(style.button("تبدیل در لحظه", ButtonStyle.SECONDARY, MobileIcon.MIC,
+                enabled = snapshot.model.ready && !snapshot.active && !snapshot.model.downloading) { requestRecording(live = true) })
+        }
         if (snapshot.recording) {
             actions.addView(style.text("در حال ضبط میکروفون", 14, MobileColors.mint, true).apply {
                 accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -445,9 +483,53 @@ class MainActivity : Activity() {
             })
         }
         actions.addView(style.button("زبان تبدیل   ·   ${snapshot.language.label}", ButtonStyle.PLAIN,
-            enabled = !snapshot.active && !snapshot.recording && !snapshot.model.downloading) { chooseLanguage(snapshot.language) })
+            enabled = !snapshot.active && !snapshot.recording && snapshot.live == null && !snapshot.model.downloading) { chooseLanguage(snapshot.language) })
         hero.addView(actions)
         add(hero)
+    }
+
+    private fun saveLiveScroll() {
+        liveText?.let { liveScrollPosition = it.readerPosition() }
+    }
+
+    private fun drawLiveTranscript(live: LiveStatus?, saved: Transcript?) {
+        val id = live?.id ?: saved?.id ?: return
+        if (liveScrollId != id) {
+            liveScrollId = id
+            liveScrollPosition = null
+        }
+        gap(15)
+        val card = style.card()
+        liveCard = card
+        val header = style.row()
+        header.addView(style.text("متن ضبط زنده", 19, emphasis = true).apply { markHeading() },
+            LinearLayout.LayoutParams(0, WRAP, 1f))
+        val status = when {
+            live == null -> "ذخیره در تاریخچه"
+            live.finishing -> "در حال ذخیره"
+            live.paused -> "توقف موقت"
+            else -> "در حال تبدیل"
+        }
+        header.addView(style.status(status))
+        card.addView(header)
+        val viewport = LiveTranscriptView(this, style)
+        liveText = viewport
+        val height = (resources.configuration.screenHeightDp * .34f).toInt().coerceIn(150, 320)
+        card.addView(viewport, LinearLayout.LayoutParams(MATCH, style.dp(height)).apply { topMargin = style.dp(10) })
+        viewport.showText(live?.text?.ifBlank { "متن با شروع گفتار نمایش داده می‌شود." } ?: saved?.text.orEmpty(),
+            restore = true, position = liveScrollPosition)
+        if (live == null && saved != null) {
+            card.addView(style.button("مشاهدهٔ نتیجه", ButtonStyle.PLAIN, MobileIcon.FILE) { openResult(saved.id) })
+        } else if (live != null && !live.finishing) {
+            val controls = style.row()
+            addAction(controls, if (live.paused) "ادامه" else "مکث", MobileIcon.MIC) { store.pauseLive() }
+            addAction(controls, "اتمام و ذخیره", MobileIcon.STOP) { store.finishLive(true) }
+            card.addView(controls, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = style.dp(10) })
+            card.addView(style.button("لغو ضبط زنده", ButtonStyle.PLAIN) {
+                confirm("لغو ضبط زنده", "صدا و متن این ضبط کنار گذاشته می‌شوند.", "لغو ضبط") { store.finishLive(false) }
+            })
+        }
+        add(card)
     }
 
     private fun chooseLanguage(current: Language) {
@@ -508,7 +590,11 @@ class MainActivity : Activity() {
     private fun syncProgress(snapshot: AppSnapshot) {
         modelProgress?.let { updateProgress(it, snapshot.model.progress) }
         for (item in snapshot.queue) jobProgress[item.id]?.let { updateProgress(it, item.progress) }
-        wave?.let { it.processing = snapshot.active || snapshot.recording }
+        wave?.let { it.processing = snapshot.active || snapshot.recording || snapshot.live?.paused == false }
+        snapshot.live?.let { state ->
+            val text = state.text.ifBlank { "متن با شروع گفتار نمایش داده می‌شود." }
+            liveText?.showText(text)
+        }
     }
 
     private fun progress(parent: LinearLayout, name: String, value: Int): ProgressViews {
@@ -552,6 +638,7 @@ class MainActivity : Activity() {
             meta.addView(style.text(date(record.createdAt), 13, MobileColors.muted), LinearLayout.LayoutParams(0, WRAP, 1f))
             if (record.partial) meta.addView(style.status("متن ناتمام", MobileColors.warning))
             card.addView(meta)
+            card.addView(style.text(resultMetadata(record), 13, MobileColors.muted))
             card.addView(style.text(record.text, 14, MobileColors.muted).apply {
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
@@ -575,9 +662,17 @@ class MainActivity : Activity() {
         for (language in Language.entries) {
             val selected = language == snapshot.language
             val button = style.button(language.label, if (selected) ButtonStyle.PRIMARY else ButtonStyle.SECONDARY,
-                enabled = !snapshot.active && !snapshot.recording && !snapshot.model.downloading) { store.setLanguage(language) }
+                enabled = !snapshot.active && !snapshot.recording && snapshot.live == null && !snapshot.model.downloading) { store.setLanguage(language) }
             button.isSelected = selected
             languages.addView(button, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = style.dp(4) })
+        }
+        if (!snapshot.model.downloading && !snapshot.active && !snapshot.recording && snapshot.live == null) {
+            model.addView(style.button("نصب مدل از ZIP", ButtonStyle.PLAIN) {
+                launchForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/zip"
+                }, PICK_MODEL)
+            })
         }
         model.addView(languages)
         with(style) { model.space(10) }
@@ -604,14 +699,26 @@ class MainActivity : Activity() {
         add(privacy)
         gap(12)
 
+        val appearance = style.card()
+        appearance.addView(style.text("ظاهر برنامه", 18, emphasis = true))
+        val motion = getPreferences(MODE_PRIVATE).getBoolean("waveAuto", true)
+        appearance.addView(style.button("حرکت موج   ·   ${if (motion) "خودکار" else "خاموش"}", ButtonStyle.PLAIN) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("waveAuto", !motion).apply()
+            motionSuppressed = false
+            render()
+        })
+        add(appearance)
+        gap(12)
+
         val about = style.card()
         val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         about.addView(style.text("دربارهٔ آوانویس", 18, emphasis = true))
         about.addView(style.text("نسخهٔ ${fa(version)} اندروید", 14, MobileColors.muted))
+        about.addView(style.button("تازه‌های نسخه", ButtonStyle.PLAIN) { showWhatsNew() })
+        about.addView(style.button("بررسی به‌روزرسانی", ButtonStyle.PLAIN) { checkUpdates(version) })
+        about.addView(style.button("پیش‌نمایش گزارش فنی", ButtonStyle.PLAIN) { showReport() })
+        about.addView(style.button("ارسال نظر و پیشنهاد", ButtonStyle.PLAIN) { showFeedback() })
         about.addView(style.button("راهنمای استفاده", ButtonStyle.PLAIN) { showGuide() })
-        about.addView(style.button("کد منبع در گیت‌هاب", ButtonStyle.PLAIN) {
-            launch(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Ali-Tafakkor/AvaNevis")))
-        })
         add(about)
     }
 
@@ -625,7 +732,8 @@ class MainActivity : Activity() {
         val record = snapshot.history.firstOrNull { it.id == id }
         val item = snapshot.queue.firstOrNull { it.id == id }
         if (record != null) {
-            return ResultDetails(id, record.title, record.text, record.partial, record, item?.source, !snapshot.active || item == null)
+            return ResultDetails(id, record.title, record.text, record.partial, record, record.recordingSource ?: item?.source,
+                id != snapshot.live?.id && (!snapshot.active || item == null))
         }
         if (item == null || item.text.isBlank()) return null
         return ResultDetails(id, item.title, item.text, item.status != JobStatus.COMPLETE, null, item.source, false)
@@ -641,6 +749,10 @@ class MainActivity : Activity() {
             13, MobileColors.muted), LinearLayout.LayoutParams(0, WRAP, 1f))
         if (result.partial) metadata.addView(style.status("متن ناتمام", MobileColors.warning))
         card.addView(metadata)
+        result.saved?.let {
+            card.addView(style.text(resultMetadata(it), 13, MobileColors.muted))
+            card.addView(style.button("نام نتیجه", ButtonStyle.PLAIN, MobileIcon.EDIT) { renameResult(it) })
+        }
         with(style) { card.space(12) }
         val topActions = style.row()
         addAction(topActions, "کپی متن", MobileIcon.COPY) { copy(result.text) }
@@ -658,6 +770,16 @@ class MainActivity : Activity() {
             mediaPreview = preview
             add(preview)
             gap(12)
+            if (result.saved?.recordingSource != null) {
+                add(style.button("ذخیرهٔ صدای WAV", ButtonStyle.PLAIN, MobileIcon.DOWN) {
+                    exportId = result.id
+                    launchForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "audio/wav"
+                        putExtra(Intent.EXTRA_TITLE, fileTitle(result) + ".wav")
+                    }, WRITE_AUDIO)
+                })
+            }
         }
         val transcript = style.card()
         transcript.addView(style.text(result.text, 17).apply {
@@ -680,6 +802,31 @@ class MainActivity : Activity() {
     private fun addAction(group: LinearLayout, label: String, icon: MobileIcon, action: () -> Unit) {
         group.addView(style.button(label, ButtonStyle.SECONDARY, icon, onClick = action),
             LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = style.dp(6) })
+    }
+
+    private fun resultMetadata(record: Transcript): String = buildString {
+        append("آوا")
+        record.elapsedMillis?.let {
+            val label = if (record.recordingSource != null) "نشست" else "پردازش"
+            append("   ·   ${fa((it / 1000).toString())} ثانیه ${label}")
+        }
+        if (record.originalTitle != record.title) append("\nفایل اصلی   ·   ${record.originalTitle}")
+    }
+
+    private fun renameResult(record: Transcript) {
+        val entry = EditText(this).apply {
+            typeface = style.face()
+            setSingleLine()
+            hint = record.originalTitle
+            setText(record.title.takeIf { it != record.originalTitle }.orEmpty())
+        }
+        val dialog = AlertDialog.Builder(this).setCustomTitle(dialogTitle("نام نتیجه"))
+            .setView(entry).setPositiveButton("ذخیره", null).setNegativeButton("لغو", null).create()
+        showDialog(dialog)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (store.renameTranscript(record.id, entry.text.toString())) dialog.dismiss()
+            else entry.error = "نام باید حداکثر ۱۰۰ نویسه باشد."
+        }
     }
 
     private fun editResult(record: Transcript) {
@@ -735,16 +882,14 @@ class MainActivity : Activity() {
     private fun chooseExport(result: ResultDetails) {
         val dialog = AlertDialog.Builder(this)
             .setCustomTitle(dialogTitle("قالب خروجی"))
-            .setAdapter(dialogChoices(listOf("PDF", "Markdown"), false)) { _, item ->
+            .setAdapter(dialogChoices(Export.entries.map(Export::label), false)) { _, item ->
                 exportId = result.id
-                exportKind = if (item == 0) Export.PDF else Export.MARKDOWN
-                val kind = requireNotNull(exportKind)
-                val filename = result.title.substringBeforeLast('.', result.title)
-                    .replace(Regex("[\\\\/:*?\"<>|]"), "_").take(110).ifBlank { "آوانویس" }
+                val kind = Export.entries[item]
+                exportKind = kind
                 launchForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = kind.type
-                    putExtra(Intent.EXTRA_TITLE, "${filename}.${kind.extension}")
+                    putExtra(Intent.EXTRA_TITLE, "${fileTitle(result)}.${kind.extension}")
                 }, WRITE_DOCUMENT)
             }
             .setNegativeButton("بستن", null)
@@ -754,19 +899,28 @@ class MainActivity : Activity() {
 
     private fun saveExport(uri: Uri, kind: Export, result: ResultDetails) {
         val context = applicationContext
+        val language = result.saved?.language ?: store.snapshot().language
         EXPORTS.execute {
             val saved = runCatching {
                 requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { stream ->
                     when (kind) {
-                        Export.MARKDOWN -> stream.write(result.text.toByteArray(Charsets.UTF_8))
-                        Export.PDF -> TranscriptPdf.write(context, stream, result.title, result.text)
+                        Export.MARKDOWN -> stream.write(TranscriptExport.markdown(result.text).toByteArray(Charsets.UTF_8))
+                        Export.PDF -> TranscriptPdf.write(context, stream, result.text)
+                        Export.WORD -> TranscriptExport.word(stream, result.text, language)
                     }
                 }
             }.isSuccess
+            store.diagnostics.event("export", if (saved) "completed" else "failed", "request", format = kind.extension)
             runOnUiThread {
                 if (!isDestroyed) toast(if (saved) "فایل خروجی ذخیره شد." else "ذخیرهٔ فایل خروجی انجام نشد.")
             }
         }
+    }
+
+    private fun fileTitle(result: ResultDetails): String {
+        val name = if (result.saved?.originalTitle == result.title || result.saved == null) result.title.substringBeforeLast('.')
+            else result.title
+        return name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(110).ifBlank { "آوانویس" }
     }
 
     private fun chooseFiles() = launchForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -797,11 +951,114 @@ class MainActivity : Activity() {
             .setView(container).setPositiveButton("بستن", null).create())
     }
 
-    private fun requestRecording() {
+    private fun showWhatsNew() {
+        val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        val cards = listOf(
+            "کادر متن زنده" to "متن ضبط را در کادر مخصوص بالا و پایین ببرید. ادامهٔ گفتار همان‌جا اضافه می‌شود.",
+            "اتمام و ذخیره" to "صدا و متن به تاریخچه می‌روند و نتیجه در صفحهٔ تبدیل در دسترس می‌ماند.",
+        )
+        val heading = style.text("", 19, emphasis = true)
+        val message = style.text("", 16)
+        var index = 0
+        val previous = style.button("قبلی", ButtonStyle.PLAIN) { }
+        val next = style.button("بعدی", ButtonStyle.SECONDARY) { }
+        fun showCard() {
+            heading.text = cards[index].first
+            message.text = cards[index].second
+            previous.visibility = if (index > 0) View.VISIBLE else View.INVISIBLE
+            next.visibility = if (index < cards.lastIndex) View.VISIBLE else View.INVISIBLE
+        }
+        previous.setOnClickListener { if (index > 0) { index--; showCard() } }
+        next.setOnClickListener { if (index < cards.lastIndex) { index++; showCard() } }
+        val body = style.column().apply {
+            setPadding(style.dp(20), 0, style.dp(20), style.dp(8))
+            addView(heading)
+            addView(message)
+            with(style) { space(12) }
+            addView(style.row().apply {
+                addView(previous, LinearLayout.LayoutParams(0, WRAP, 1f))
+                addView(next, LinearLayout.LayoutParams(0, WRAP, 1f))
+            })
+        }
+        showCard()
+        val dialog = AlertDialog.Builder(this).setCustomTitle(dialogTitle("تازه‌های نسخهٔ ${fa(version)}"))
+            .setView(body).setPositiveButton("بستن", null).create()
+        dialog.setOnDismissListener { getPreferences(MODE_PRIVATE).edit().putString("seenVersion", version).apply() }
+        showDialog(dialog)
+    }
+
+    private fun checkUpdates(current: String) {
+        toast("در حال بررسی نسخهٔ اندروید")
+        EXPORTS.execute {
+            val result = runCatching { MobileSupport.checkVersion(current) }
+            store.diagnostics.event("update", if (result.isSuccess) "completed" else "failed", "update")
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                val found = result.getOrNull()
+                if (found != null) {
+                    showDialog(AlertDialog.Builder(this).setCustomTitle(dialogTitle("نسخهٔ ${fa(found.version)} آماده است"))
+                        .setPositiveButton("صفحهٔ دریافت") { _, _ -> launch(Intent(Intent.ACTION_VIEW, Uri.parse(found.url))) }
+                        .setNegativeButton("بستن", null).create())
+                } else toast(if (result.isSuccess) "نسخهٔ تازه‌ای پیدا نشد." else "بررسی نسخه انجام نشد.")
+            }
+        }
+    }
+
+    private fun showReport() {
+        val report = store.diagnostics.report()
+        val preview = ScrollView(this).apply {
+            addView(style.text(report, 13).apply {
+                textDirection = View.TEXT_DIRECTION_LTR
+                gravity = Gravity.LEFT
+                setTextIsSelectable(true)
+                setPadding(style.dp(18), 0, style.dp(18), style.dp(12))
+            })
+        }
+        showDialog(AlertDialog.Builder(this).setCustomTitle(dialogTitle("ارسال اختیاری گزارش فنی"))
+            .setView(preview).setPositiveButton("تأیید و ارسال") { _, _ -> sendReport(report, true) }
+            .setNeutralButton("ذخیره") { _, _ ->
+                launchForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/json"
+                    putExtra(Intent.EXTRA_TITLE, "AvaNevis-Android-report.json")
+                }, WRITE_REPORT)
+            }
+            .setNegativeButton("بستن", null).create())
+    }
+
+    private fun showFeedback() {
+        val entry = EditText(this).apply {
+            typeface = style.face()
+            hint = "متن نظر"
+            minLines = 4
+            filters = arrayOf(android.text.InputFilter.LengthFilter(500))
+        }
+        val dialog = AlertDialog.Builder(this).setCustomTitle(dialogTitle("ارسال نظر و پیشنهاد"))
+            .setView(entry).setPositiveButton("تأیید و ارسال", null).setNegativeButton("لغو", null).create()
+        showDialog(dialog)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val text = entry.text.toString()
+            if (text.isBlank()) entry.error = "نظر را وارد کنید."
+            else {
+                dialog.dismiss()
+                sendReport(store.diagnostics.feedback(text), false)
+            }
+        }
+    }
+
+    private fun sendReport(report: String, technical: Boolean) {
+        EXPORTS.execute {
+            val sent = runCatching { MobileSupport.send(report) }.isSuccess
+            if (sent && technical) store.diagnostics.sent(report)
+            runOnUiThread { if (!isDestroyed) toast(if (sent) "ارسال شد." else "ارسال انجام نشد.") }
+        }
+    }
+
+    private fun requestRecording(live: Boolean = false) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            store.startRecording()
+            if (live) store.startLive() else store.startRecording()
         } else {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RECORD_AUDIO)
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), if (live) RECORD_LIVE else RECORD_AUDIO)
         }
     }
 
@@ -827,8 +1084,10 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == RECORD_AUDIO) {
-            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) store.startRecording()
+        if (requestCode == RECORD_AUDIO || requestCode == RECORD_LIVE) {
+            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                if (requestCode == RECORD_LIVE) store.startLive() else store.startRecording()
+            }
             else toast("برای ضبط صدا، دسترسی میکروفون لازم است.")
         }
     }
@@ -838,6 +1097,21 @@ class MainActivity : Activity() {
         when (requestCode) {
             PICK_MEDIA -> if (resultCode == RESULT_OK && data != null) {
                 store.addMedia((clipUris(data.clipData) + listOfNotNull(data.data)).distinct())
+            }
+            PICK_MODEL -> if (resultCode == RESULT_OK) data?.data?.let { store.downloadModel(it) }
+            WRITE_REPORT -> if (resultCode == RESULT_OK) data?.data?.let { target ->
+                val bytes = store.diagnostics.report().toByteArray(Charsets.UTF_8)
+                writeDocument(target) { output -> output.write(bytes) }
+            }
+            WRITE_AUDIO -> {
+                val id = exportId
+                exportId = null
+                val source = store.snapshot().history.firstOrNull { it.id == id }?.recordingSource
+                val target = data?.data
+                if (resultCode == RESULT_OK && source != null && target != null) {
+                    val context = applicationContext
+                    writeDocument(target) { output -> requireNotNull(context.contentResolver.openInputStream(source)).use { it.copyTo(output) } }
+                }
             }
             WRITE_DOCUMENT -> {
                 val id = exportId
@@ -850,6 +1124,14 @@ class MainActivity : Activity() {
                     if (transcript == null) toast("متن برای خروجی در دسترس نیست.") else saveExport(uri, kind, transcript)
                 }
             }
+        }
+    }
+
+    private fun writeDocument(uri: Uri, write: (java.io.OutputStream) -> Unit) {
+        val context = applicationContext
+        EXPORTS.execute {
+            val done = runCatching { requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use(write) }.isSuccess
+            runOnUiThread { if (!isDestroyed) toast(if (done) "فایل ذخیره شد." else "ذخیرهٔ فایل انجام نشد.") }
         }
     }
 
@@ -956,6 +1238,10 @@ class MainActivity : Activity() {
         const val PICK_MEDIA = 221
         const val WRITE_DOCUMENT = 222
         const val RECORD_AUDIO = 223
+        const val RECORD_LIVE = 225
+        const val PICK_MODEL = 226
+        const val WRITE_REPORT = 227
+        const val WRITE_AUDIO = 228
         const val SHOW_STATUS = 224
     }
 }

@@ -29,6 +29,7 @@ data class QueueItem(
     val error: String? = null,
     internal val source: Uri? = null,
     internal val language: Language? = null,
+    internal val elapsedMillis: Long? = null,
 )
 
 data class Transcript(
@@ -38,6 +39,9 @@ data class Transcript(
     val partial: Boolean,
     val createdAt: Long,
     val language: Language,
+    val originalTitle: String = title,
+    val elapsedMillis: Long? = null,
+    internal val recordingSource: Uri? = null,
 )
 
 data class ModelStatus(val ready: Boolean, val downloading: Boolean, val progress: Int, val error: String?)
@@ -50,7 +54,11 @@ data class AppSnapshot(
     val active: Boolean,
     val error: String?,
     val recording: Boolean,
+    val live: LiveStatus?,
+    val liveResult: Transcript?,
 )
+
+data class LiveStatus(val id: String, val text: String = "", val paused: Boolean = false, val finishing: Boolean = false)
 
 class AppStore private constructor(private val context: Context) {
     private val callbacks = linkedSetOf<() -> Unit>()
@@ -72,6 +80,10 @@ class AppStore private constructor(private val context: Context) {
     private var downloadProgress = 0
     private var currentRun: AtomicBoolean? = null
     private var recording: Recording? = null
+    private var live: LiveCapture? = null
+    private var liveStatus: LiveStatus? = null
+    private var lastLiveId: String? = null
+    internal val diagnostics = MobileDiagnostics(context)
 
     init {
         for ((index, item) in queue.withIndex()) {
@@ -98,7 +110,8 @@ class AppStore private constructor(private val context: Context) {
     fun snapshot() = AppSnapshot(
         queue.toList(), history.toList(), language,
         ModelStatus(model.ready(language), download != null, downloadProgress, modelError),
-        currentRun != null, error, recording != null,
+        currentRun != null, error, recording != null, liveStatus,
+        lastLiveId?.let { id -> history.firstOrNull { it.id == id } },
     )
 
     fun addListener(listener: () -> Unit): () -> Unit {
@@ -107,7 +120,7 @@ class AppStore private constructor(private val context: Context) {
     }
 
     fun setLanguage(value: Language) {
-        if (value == language || currentRun != null || download != null) return
+        if (value == language || currentRun != null || download != null || live != null || recording != null) return
         language = value
         modelError = null
         downloadProgress = 0
@@ -115,8 +128,9 @@ class AppStore private constructor(private val context: Context) {
         notifyListeners()
     }
 
-    fun downloadModel() {
-        if (download != null || currentRun != null || model.ready(language)) return
+    fun downloadModel(packageUri: Uri? = null) {
+        if (download != null || currentRun != null || live != null || recording != null ||
+            (packageUri == null && model.ready(language))) return
         val target = language
         val stopped = AtomicBoolean()
         download = stopped
@@ -126,7 +140,7 @@ class AppStore private constructor(private val context: Context) {
         recognition.execute {
             var lastPercent = -1
             val failure = try {
-                model.install(target, stopped::get) { percent ->
+                model.install(target, stopped::get, packageUri) { percent ->
                     if (percent != lastPercent) {
                         lastPercent = percent
                         main.post {
@@ -140,7 +154,8 @@ class AppStore private constructor(private val context: Context) {
                 null
             } catch (problem: Exception) {
                 Log.w(TAG, "Model setup failed", problem)
-                "دریافت یا آماده‌سازی مدل کامل نشد. اتصال اینترنت و فضای آزاد را بررسی کنید."
+                if (packageUri != null) "ZIP معتبر برای زبان انتخاب‌شده پیدا نشد یا فضای آزاد کافی نیست."
+                else "دریافت یا آماده‌سازی مدل کامل نشد. اتصال اینترنت و فضای آزاد را بررسی کنید."
             } catch (problem: UnsatisfiedLinkError) {
                 Log.w(TAG, "Native model runtime is unavailable", problem)
                 "موتور آوا روی این دستگاه در دسترس نیست."
@@ -149,6 +164,8 @@ class AppStore private constructor(private val context: Context) {
                 download = null
                 downloadProgress = 0
                 modelError = failure
+                diagnostics.event("model_setup", if (failure != null) "failed" else if (stopped.get()) "cancelled" else "completed",
+                    "install", if (packageUri == null) "github" else "upload")
                 notifyListeners()
             }
         }
@@ -279,6 +296,7 @@ class AppStore private constructor(private val context: Context) {
     }
 
     fun start() {
+        if (live != null) return
         if (currentRun != null || recording != null || download != null) return
         if (queue.any { it.status == JobStatus.IMPORTING }) return
         val work = queue.filter { it.status == JobStatus.WAITING && it.source != null }
@@ -321,6 +339,7 @@ class AppStore private constructor(private val context: Context) {
     }
 
     private fun runItem(item: QueueItem, language: Language, stopped: AtomicBoolean) {
+        val started = SystemClock.elapsedRealtime()
         val result = StringBuilder()
         var progress = 0
         var lastSaved = 0L
@@ -339,7 +358,7 @@ class AppStore private constructor(private val context: Context) {
                         while (true) {
                             checkCancelled(stopped::get)
                             val segment = NativeAva.next(session) ?: break
-                            appendWords(result, segment)
+                            LiveWords.appendWords(result, JSONArray(segment))
                             val position = processed + (pcm.size * NativeAva.progress(session).coerceIn(0f, 1f)).toLong()
                             val percent = progress(position, expectedMicros)
                             val now = SystemClock.elapsedRealtime()
@@ -381,7 +400,10 @@ class AppStore private constructor(private val context: Context) {
             JobStatus.WAITING -> 0
             else -> progress
         }
-        val finished = item.copy(status = outcome, progress = finalProgress, text = result.toString(), error = problem, language = language)
+        val elapsed = SystemClock.elapsedRealtime() - started
+        val finished = item.copy(status = outcome, progress = finalProgress, text = result.toString(), error = problem,
+            language = language, elapsedMillis = elapsed)
+        diagnostics.conversion("file", language, outcome, elapsed)
         setItem(finished, save = true)
     }
 
@@ -401,18 +423,23 @@ class AppStore private constructor(private val context: Context) {
         if (item.text.isBlank() || item.language == null) return
         val existing = history.indexOfFirst { it.id == item.id }
         val created = if (existing < 0) System.currentTimeMillis() else history[existing].createdAt
-        val value = Transcript(item.id, item.title, item.text, partial, created, item.language)
+        val old = history.getOrNull(existing)
+        val value = Transcript(item.id, old?.title ?: item.title, item.text, partial, created, item.language,
+            item.title, item.elapsedMillis, old?.recordingSource)
         if (existing < 0) history.add(0, value) else history[existing] = value
     }
 
     fun deleteTranscript(id: String) {
+        if (live?.id == id) return
         if (currentRun != null && queue.any { it.id == id }) return
-        if (!history.removeAll { it.id == id }) return
+        val record = history.firstOrNull { it.id == id } ?: return
+        history.remove(record)
         val index = queue.indexOfFirst { it.id == id }
         val source = queue.getOrNull(index)?.source
         if (index >= 0) queue.removeAt(index)
         persist()
         releaseSource(source)
+        releaseSource(record.recordingSource)
         notifyListeners()
     }
 
@@ -427,6 +454,117 @@ class AppStore private constructor(private val context: Context) {
         notifyListeners()
     }
 
+    fun renameTranscript(id: String, title: String): Boolean {
+        val index = history.indexOfFirst { it.id == id }
+        val value = title.trim()
+        if (index < 0 || value.length > 100 || value.any(Char::isISOControl)) return false
+        val saved = history[index]
+        history[index] = saved.copy(title = value.ifBlank { saved.originalTitle })
+        persist()
+        notifyListeners()
+        return true
+    }
+
+    fun startLive() = startLive { id, file -> LiveCapture(id, file) }
+
+    internal fun startLive(makeCapture: (String, File) -> LiveCapture) {
+        if (recording != null || live != null || currentRun != null || download != null || !model.ready(language)) return
+        val target = language
+        val id = UUID.randomUUID().toString()
+        if (!mediaDir.isDirectory && !mediaDir.mkdirs()) {
+            error = "ساخت پوشهٔ ضبط ممکن نبود."
+            notifyListeners()
+            return
+        }
+        val capture = makeCapture(id, File(mediaDir, "$id.wav"))
+        val created = System.currentTimeMillis()
+        val title = "ضبط زنده " + java.text.DateFormat.getDateTimeInstance(3, 3, java.util.Locale.forLanguageTag("fa-IR"))
+            .format(java.util.Date(created))
+        fun saveResult(text: String, partial: Boolean, elapsed: Long?, source: Uri?) {
+            val entry = Transcript(id, title, text, partial, created, target, elapsedMillis = elapsed, recordingSource = source)
+            val existing = history.indexOfFirst { it.id == id }
+            if (existing < 0) history.add(0, entry) else history[existing] = entry
+            persist()
+        }
+        live = capture
+        lastLiveId = null
+        liveStatus = LiveStatus(id)
+        error = null
+        notifyListeners()
+        recognition.execute {
+            val began = SystemClock.elapsedRealtime()
+            val result = capture.run(context, model, target) { text ->
+                main.post {
+                    if (live === capture && text.isNotBlank() && liveStatus?.text != text) {
+                        liveStatus = liveStatus?.copy(text = text)
+                        if (capture.action == LiveCapture.Action.SAVE && history.none { it.id == id }) {
+                            saveResult(text, partial = true, elapsed = null, source = null)
+                        }
+                        notifyListeners()
+                    }
+                }
+            }
+            val elapsed = SystemClock.elapsedRealtime() - began
+            main.post {
+                val cancelled = capture.action == LiveCapture.Action.CANCEL
+                if (!cancelled && result.samples > 0) {
+                    val source = Uri.fromFile(capture.file)
+                    val text = result.text.ifBlank { liveStatus?.text.orEmpty() }
+                    if (text.isBlank()) {
+                        queue += QueueItem(id, title, JobStatus.WAITING, source = source)
+                        error = "متنی از این ضبط به دست نیامد. صدا در صف تبدیل ذخیره شد."
+                        persist()
+                    } else {
+                        saveResult(text, result.interrupted || result.text.isBlank(), elapsed, source)
+                        lastLiveId = id
+                    }
+                } else {
+                    capture.file.delete()
+                    if (!cancelled) {
+                        error = if (result.interrupted) "صدایی ثبت نشد. دسترسی میکروفون و آماده‌بودن مدل را بررسی کنید."
+                            else "پیش از اتمام، صدایی ثبت نشد."
+                    }
+                }
+                diagnostics.conversion("live", target, when {
+                    cancelled -> JobStatus.WAITING
+                    result.interrupted -> JobStatus.PARTIAL
+                    else -> JobStatus.COMPLETE
+                }, elapsed)
+                live = null
+                liveStatus = null
+                notifyListeners()
+            }
+        }
+    }
+
+    fun pauseLive() {
+        val capture = live ?: return
+        val paused = when (capture.action) {
+            LiveCapture.Action.RECORD -> true
+            LiveCapture.Action.PAUSE -> false
+            else -> return
+        }
+        capture.action = if (paused) LiveCapture.Action.PAUSE else LiveCapture.Action.RECORD
+        liveStatus = liveStatus?.copy(paused = paused)
+        notifyListeners()
+    }
+
+    fun finishLive(save: Boolean) {
+        val capture = live ?: return
+        if (liveStatus?.finishing == true) return
+        capture.action = if (save) LiveCapture.Action.SAVE else LiveCapture.Action.CANCEL
+        liveStatus = liveStatus?.copy(finishing = true)
+        val visible = liveStatus?.text.orEmpty()
+        if (save && visible.isNotBlank() && history.none { it.id == capture.id }) {
+            val now = System.currentTimeMillis()
+            val title = "ضبط زنده " + java.text.DateFormat.getDateTimeInstance(3, 3, java.util.Locale.forLanguageTag("fa-IR"))
+                .format(java.util.Date(now))
+            history.add(0, Transcript(capture.id, title, visible, true, now, language))
+            persist()
+        }
+        notifyListeners()
+    }
+
     fun clearError() {
         if (error == null) return
         error = null
@@ -434,7 +572,7 @@ class AppStore private constructor(private val context: Context) {
     }
 
     fun startRecording() {
-        if (recording != null || currentRun != null) return
+        if (recording != null || currentRun != null || live != null) return
         var pending: MediaRecorder? = null
         var path: File? = null
         error = null
@@ -504,7 +642,7 @@ class AppStore private constructor(private val context: Context) {
     }
 
     private fun releaseSource(uri: Uri?) {
-        if (uri == null || queue.any { it.source == uri }) return
+        if (uri == null || queue.any { it.source == uri } || history.any { it.recordingSource == uri }) return
         when (uri.scheme) {
             "content" -> try {
                 context.contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -544,15 +682,5 @@ class AppStore private constructor(private val context: Context) {
             return if (expectedMicros == null) 0 else (position * 100 / expectedMicros).coerceIn(0L, 99L).toInt()
         }
 
-        private fun appendWords(output: StringBuilder, json: String) {
-            val words = JSONArray(json)
-            for (index in 0 until words.length()) {
-                val word = words.getJSONObject(index)
-                val text = word.optString("text").trim()
-                if (text.isEmpty()) continue
-                if (output.isNotEmpty() && !word.optBoolean("join", false) && text.first() !in ".,!?:;؟،؛…»٪") output.append(' ')
-                output.append(text)
-            }
-        }
     }
 }

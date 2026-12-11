@@ -36,13 +36,13 @@ jobs:
       - name: Install Android and Rust toolchains
         run: |
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
-          rustup toolchain install 1.95.0 --profile minimal --target aarch64-linux-android
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android
       - name: Fetch pinned TinyASR source
         run: python3 mobile/android/native/prepare_tinyasr.py
       - name: Build Android APK
         working-directory: mobile/android
         env:
-          RUSTUP_TOOLCHAIN: '1.95.0'
+          RUSTUP_TOOLCHAIN: '1.100.1'
         run: gradle --no-daemon :app:assembleRelease :app:lintRelease
       - name: Show lint diagnostics
         if: failure()
@@ -90,7 +90,7 @@ jobs:
       - name: Install Android and Rust toolchains
         run: |
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
-          rustup toolchain install 1.95.0 --profile minimal --target x86_64-linux-android
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-linux-android
       - name: Fetch pinned TinyASR source
         run: python3 mobile/android/native/prepare_tinyasr.py
       - name: Enable hardware virtualization for the emulator
@@ -100,7 +100,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - uses: reactivecircus/android-emulator-runner@v2
         env:
-          RUSTUP_TOOLCHAIN: '1.95.0'
+          RUSTUP_TOOLCHAIN: '1.100.1'
         with:
           api-level: 35
           target: google_apis

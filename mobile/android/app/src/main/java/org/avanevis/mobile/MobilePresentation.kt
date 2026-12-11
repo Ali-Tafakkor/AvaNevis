@@ -232,7 +232,7 @@ private class LineIcon(private val icon: MobileIcon, color: Int, private val siz
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
-internal class AvaWave(context: Context) : View(context) {
+internal class AvaWave(context: Context, private val enabled: Boolean, private val onSlow: () -> Unit) : View(context) {
     private val path = Path()
     private val visible = Rect()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -242,6 +242,9 @@ internal class AvaWave(context: Context) : View(context) {
     private var speed = 1f
     private var phase = 0.0
     private var lastFrame = 0L
+    private var delayedFrames = 0
+    private var slow = false
+    private val power = context.getSystemService(android.os.PowerManager::class.java)
     var processing = false
 
     init {
@@ -249,10 +252,15 @@ internal class AvaWave(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        val animate = ValueAnimator.areAnimatorsEnabled() && isShown && windowVisibility == VISIBLE &&
+        val animate = enabled && !slow && !power.isPowerSaveMode && ValueAnimator.areAnimatorsEnabled() && isShown && windowVisibility == VISIBLE &&
             hasWindowFocus() && getGlobalVisibleRect(visible)
         if (animate) {
             val now = SystemClock.uptimeMillis()
+            if (lastFrame != 0L && now - lastFrame > 70L) delayedFrames++ else delayedFrames = 0
+            if (delayedFrames >= 10) {
+                slow = true
+                onSlow()
+            }
             val elapsed = if (lastFrame == 0L) 0f else (now - lastFrame).coerceAtMost(80L) / 1000f
             val target = if (processing) 3.7f else 1f
             val rate = if (processing) 2.7f else 1.35f

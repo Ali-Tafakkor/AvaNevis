@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(ava_native LANGUAGES C)
 
-get_filename_component(DEFAULT_TINYASR_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../native/vendor/tinyasr" ABSOLUTE)
+get_filename_component(DEFAULT_TINYASR_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../native/vendor/tinyasr-9511b37" ABSOLUTE)
 set(TINYASR_ROOT "${DEFAULT_TINYASR_ROOT}" CACHE PATH "Pinned TinyASR source checkout")
 if(NOT EXISTS "${TINYASR_ROOT}/Cargo.toml" OR NOT EXISTS "${TINYASR_ROOT}/include/tinyasr.h")
     message(FATAL_ERROR "TinyASR source missing. Run mobile/android/native/prepare_tinyasr.py or set TINYASR_ROOT.")

@@ -2,6 +2,7 @@ package org.avanevis.mobile
 
 import android.app.ActivityManager
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import java.io.File
@@ -11,6 +12,7 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
 import java.util.zip.GZIPInputStream
+import java.util.zip.ZipFile
 
 enum class Language(val code: String, val label: String) {
     PERSIAN("fa", "فارسی"),
@@ -26,6 +28,10 @@ internal object NativeAva {
     external fun next(file: Long): String?
     external fun progress(file: Long): Float
     external fun closeFile(file: Long)
+    external fun openLive(handle: Long, language: String, beam: Int): Long
+    external fun pushLive(session: Long, pcm: FloatArray): String
+    external fun finishLive(session: Long): String
+    external fun closeLive(session: Long)
     external fun close(handle: Long)
 }
 
@@ -78,14 +84,43 @@ internal class AvaModel(context: Context) {
         }
     }
 
-    fun install(language: Language, cancelled: () -> Boolean, progress: (Int) -> Unit) {
+    fun install(language: Language, cancelled: () -> Boolean, packageUri: Uri? = null, progress: (Int) -> Unit) {
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Could not create model directory")
         val needed = assets(language).filterNot(::hasExpectedLength)
         val total = needed.sumOf { it.bytes }
         val added = mutableListOf<File>()
         var downloaded = 0L
+        val local = packageUri?.let { File.createTempFile("ava-model-", ".zip", appContext.cacheDir) }
         try {
+            if (packageUri != null && local != null) {
+                val input = appContext.contentResolver.openInputStream(packageUri) ?: throw IOException("Model ZIP unavailable")
+                input.use { from -> local.outputStream().use { to -> copyLimited(from, to, 48_000_000L, cancelled) } }
+                ZipFile(local).use { zip ->
+                    for (asset in assets(language)) {
+                        val entry = zip.getEntry(asset.name) ?: throw IOException("Missing model file")
+                        if (entry.isDirectory || entry.size != asset.bytes) throw IOException("Wrong model ZIP entry size")
+                        val candidate = File.createTempFile("ava-weight-", ".gz", directory)
+                        try {
+                            zip.getInputStream(entry).use { from ->
+                                candidate.outputStream().use { to -> copyLimited(from, to, asset.bytes, cancelled) }
+                            }
+                            if (candidate.length() != asset.bytes || checksum(candidate) != asset.sha256) {
+                                throw IOException("Wrong model ZIP entry hash")
+                            }
+                            if (asset in needed) {
+                                unpack(asset, candidate, installed(asset), cancelled)
+                                added += installed(asset)
+                            }
+                        } finally {
+                            candidate.delete()
+                        }
+                        downloaded += asset.bytes
+                        progress((90 * downloaded / assets(language).sumOf { it.bytes }).toInt())
+                    }
+                }
+            }
             for (asset in needed) {
+                if (packageUri != null) break
                 val destination = installed(asset)
                 download(asset, destination, cancelled) { bytes ->
                     progress(((downloaded + bytes) * 94 / total).toInt())
@@ -102,40 +137,53 @@ internal class AvaModel(context: Context) {
         } catch (failure: Exception) {
             if (failure !is CancellationException) added.forEach { it.delete() }
             throw failure
+        } finally {
+            local?.delete()
         }
     }
 
     private fun download(asset: Asset, destination: File, cancelled: () -> Boolean, received: (Long) -> Unit) {
         val archive = File(directory, "${asset.name}.download")
+        checkCancelled(cancelled)
+        if (archive.length() > asset.bytes) archive.delete()
+        if (archive.length() < asset.bytes) fetch(asset, archive, cancelled, received)
+        if (archive.length() != asset.bytes) throw IOException("Incomplete model download")
+        received(asset.bytes)
+        if (checksum(archive) != asset.sha256) {
+            archive.delete()
+            throw IOException("Invalid model checksum")
+        }
+        unpack(asset, archive, destination, cancelled)
+        archive.delete()
+    }
+
+    private fun unpack(asset: Asset, archive: File, destination: File, cancelled: () -> Boolean) {
         val decoded = File(directory, "${destination.name}.install")
         try {
-            checkCancelled(cancelled)
-            if (archive.length() > asset.bytes) archive.delete()
-            if (archive.length() < asset.bytes) fetch(asset, archive, cancelled, received)
-            if (archive.length() != asset.bytes) throw IOException("Incomplete model download")
-            received(asset.bytes)
-            if (checksum(archive) != asset.sha256) {
-                archive.delete()
-                throw IOException("Invalid model checksum")
-            }
             GZIPInputStream(archive.inputStream().buffered()).use { input ->
                 decoded.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        checkCancelled(cancelled)
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                    }
+                    copyLimited(input, output, asset.decodedBytes, cancelled)
                     output.fd.sync()
                 }
             }
             checkCancelled(cancelled)
             if (decoded.length() != asset.decodedBytes) throw IOException("Invalid decoded model length")
             if (!decoded.renameTo(destination)) throw IOException("Could not save model")
-            archive.delete()
         } finally {
             decoded.delete()
+        }
+    }
+
+    private fun copyLimited(input: java.io.InputStream, output: java.io.OutputStream, limit: Long, cancelled: () -> Boolean) {
+        val buffer = ByteArray(64 * 1024)
+        var count = 0L
+        while (true) {
+            checkCancelled(cancelled)
+            val read = input.read(buffer)
+            if (read < 0) return
+            count += read
+            if (count > limit) throw IOException("Model file exceeds expected size")
+            output.write(buffer, 0, read)
         }
     }
 

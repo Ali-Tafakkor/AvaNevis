@@ -39,6 +39,7 @@ internal class WorkspaceStorage(context: Context) {
             put("error", item.error)
             put("source", item.source?.toString())
             put("language", item.language?.code)
+            put("elapsedMillis", item.elapsedMillis)
         })
         val history = JSONArray()
         for (item in saved.history) history.put(JSONObject().apply {
@@ -48,6 +49,9 @@ internal class WorkspaceStorage(context: Context) {
             put("partial", item.partial)
             put("createdAt", item.createdAt)
             put("language", item.language.code)
+            put("originalTitle", item.originalTitle)
+            put("elapsedMillis", item.elapsedMillis)
+            put("recordingSource", item.recordingSource?.toString())
         })
         val root = JSONObject()
             .put("version", 1)
@@ -70,22 +74,26 @@ internal class WorkspaceStorage(context: Context) {
         val source = obj.optional("source")?.let(Uri::parse)?.takeIf { it.scheme == "content" || it.scheme == "file" }
         return QueueItem(
             id, obj.optString("title", "فایل رسانه‌ای"), status, obj.optInt("progress").coerceIn(0, 100),
-            obj.optString("text"), obj.optional("error"), source, parseLanguage(obj.optString("language")),
+            obj.optString("text"), obj.optional("error"), source, parseLanguage(obj.optString("language")), obj.elapsed(),
         )
     }
 
     private fun readTranscript(obj: JSONObject): Transcript? {
         val id = obj.optString("id").takeIf { it.isNotBlank() } ?: return null
         val text = obj.optString("text").takeIf { it.isNotBlank() } ?: return null
+        val title = obj.optString("title", "فایل رسانه‌ای")
         return Transcript(
-            id, obj.optString("title", "فایل رسانه‌ای"), text, obj.optBoolean("partial"),
+            id, title, text, obj.optBoolean("partial"),
             obj.optLong("createdAt"), parseLanguage(obj.optString("language")) ?: Language.PERSIAN,
+            obj.optString("originalTitle", title), obj.elapsed(),
+            obj.optional("recordingSource")?.let(Uri::parse)?.takeIf { it.scheme == "file" },
         )
     }
 
     private fun parseLanguage(code: String): Language? = Language.entries.firstOrNull { it.code == code }
 
     private fun JSONObject.optional(key: String) = if (isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }
+    private fun JSONObject.elapsed() = optLong("elapsedMillis", -1).takeIf { it >= 0 }
 
     private fun <T> JSONArray?.entries(transform: (JSONObject) -> T?): List<T> {
         val array = this ?: return emptyList()

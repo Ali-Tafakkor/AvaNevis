@@ -6,8 +6,8 @@ import tempfile
 
 
 UPSTREAM = "https://github.com/dkaraush/tinyasr.git"
-REVISION = "fd5849b95a9bc7512f0c834158451aae219191fe"
-DESTINATION = Path(__file__).resolve().parent / "vendor" / "tinyasr"
+REVISION = "9511b37225efa610c9b7c7740d735c81f3fd03aa"
+DESTINATION = Path(__file__).resolve().parent / "vendor" / f"tinyasr-{REVISION[:7]}"
 
 
 def git(path: Path, *args: str, capture: bool = False) -> subprocess.CompletedProcess[str]:
