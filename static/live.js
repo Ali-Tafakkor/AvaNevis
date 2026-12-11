@@ -4,6 +4,12 @@
   const fileModel = get("model");
   const open = get("open-live");
   const card = get("live-card");
+  const chooseModel = get("live-model-control");
+  const modelNext = get("live-model-next");
+  const liveLanguage = get("live-language");
+  const chooseDevice = get("live-device-controls");
+  const pilot = card.dataset.goyaLive === "true";
+  const goya = "tinyasr-en-fa";
   const status = get("live-status");
   const signal = get("live-signal");
   const device = get("live-device");
@@ -16,8 +22,15 @@
   const confirmed = get("live-confirmed");
   const preview = get("live-preview-text");
   const meter = get("live-meter");
+  const engine = get("live-engine");
   const digits = new Intl.NumberFormat("fa-IR", { useGrouping: false });
   const seconds = new Intl.NumberFormat("fa-IR", { minimumIntegerDigits: 2 });
+  const engines = {
+    cpu: "پردازش با CPU",
+    cpu_fallback: "ادامه با CPU",
+    cuda: "پردازش با کمک GPU",
+    direct3d: "پردازش با کمک GPU",
+  };
   let capture = null;
   let selecting = false;
 
@@ -26,19 +39,40 @@
   function syncButton() {
     const available = [];
     for (const option of liveModel.options) {
+      if (!option.value) continue;
       const fileOption = fileModel.querySelector(`option[value="${option.value}"]`);
       const installed = document.querySelector(`[data-installed="${option.value}"]:not([hidden])`);
       option.disabled = !fileOption || (fileOption.disabled && !installed);
       if (!option.disabled) available.push(option);
     }
-    if (liveModel.selectedOptions[0]?.disabled || !liveModel.value) liveModel.value = available[0]?.value || "";
-    get("live-model-control").hidden = available.length < 2;
+    if (liveModel.selectedOptions[0]?.disabled && liveModel.value) {
+      liveModel.value = pilot ? "" : available[0]?.value || "";
+      if (pilot) chooseDevice.hidden = true;
+    }
+    if (!pilot) {
+      if (!liveModel.value) liveModel.value = available[0]?.value || "";
+      chooseModel.hidden = Boolean(capture) || available.length < 2;
+    } else {
+      syncLanguage();
+      modelNext.disabled = selecting || !liveModel.value;
+    }
     open.disabled = !available.length;
     get("live-model-hint").hidden = !open.disabled;
   }
 
+  function syncLanguage() {
+    const show = liveModel.value === goya;
+    get("live-language-control").hidden = !show;
+    if (!show) return;
+    const languages = JSON.parse(fileModel.querySelector(`option[value="${goya}"]`).dataset.goyaLanguages || "{}");
+    for (const option of liveLanguage.options) option.disabled = !languages[option.value];
+    if (liveLanguage.selectedOptions[0]?.disabled || !liveLanguage.value) {
+      liveLanguage.value = [...liveLanguage.options].find(option => !option.disabled)?.value || "";
+    }
+  }
+
   window.addEventListener("models-changed", syncButton);
-  new MutationObserver(syncButton).observe(fileModel, { subtree: true, attributeFilter: ["disabled"] });
+  new MutationObserver(syncButton).observe(fileModel, { subtree: true, attributeFilter: ["disabled", "data-goya-languages"] });
   syncButton();
 
   async function request(path, options = {}) {
@@ -52,6 +86,20 @@
     return response.status === 204 ? null : response.json();
   }
 
+  function recordDiagnostic(event, phase, error, httpStatus) {
+    fetch("/api/live/diagnostics", {
+      method: "POST", headers: { "Content-Type": "application/json" }, keepalive: true,
+      body: JSON.stringify({ event, phase, error, http_status: httpStatus }),
+    }).catch(() => {});
+  }
+
+  function microphoneReason(error) {
+    if (["NotAllowedError", "SecurityError"].includes(error.name)) return "permission_denied";
+    if (["NotFoundError", "OverconstrainedError"].includes(error.name)) return "device_missing";
+    if (error.name === "NotReadableError") return "device_busy";
+    return "capture_error";
+  }
+
   function microphoneError(error) {
     if (error.name === "NotAllowedError" || error.name === "SecurityError") return "دسترسی میکروفون داده نشد. مجوز را در تنظیمات حریم خصوصی ویندوز بررسی کنید و دوباره تلاش کنید.";
     if (error.name === "NotFoundError" || error.name === "OverconstrainedError") return "میکروفون پیدا نشد. اتصال آن را بررسی کنید و دوباره انتخاب کنید.";
@@ -62,26 +110,40 @@
   async function listMicrophones() {
     const media = navigator.mediaDevices;
     let probe;
-    get("live-device-controls").hidden = true;
+    chooseDevice.hidden = true;
     selecting = true;
+    liveModel.disabled = true;
+    if (modelNext) modelNext.disabled = true;
     close.disabled = true;
     status.textContent = "در انتظار اجازهٔ دسترسی به میکروفون…";
     try {
-      if (!media?.getUserMedia) throw new Error("دسترسی میکروفون در این پنجره در دسترس نیست.");
+      if (!media?.getUserMedia) {
+        recordDiagnostic("failed", "permission", "unsupported");
+        status.textContent = "دسترسی میکروفون در این پنجره در دسترس نیست.";
+        return;
+      }
       probe = await media.getUserMedia({ audio: true });
       const inputs = (await media.enumerateDevices()).filter((item) => item.kind === "audioinput" && item.deviceId);
       const preferred = device.value;
       device.replaceChildren(...inputs.map((input, index) => new Option(input.label || `میکروفون ${digits.format(index + 1)}`, input.deviceId)));
-      if (!inputs.length) throw new Error("میکروفونی برای انتخاب پیدا نشد.");
+      if (!inputs.length) {
+        recordDiagnostic("failed", "permission", "device_missing");
+        status.textContent = "میکروفونی برای انتخاب پیدا نشد.";
+        return;
+      }
+      recordDiagnostic("ready", "permission");
       if (inputs.some((input) => input.deviceId === preferred)) device.value = preferred;
-      get("live-device-controls").hidden = false;
+      chooseDevice.hidden = false;
       status.textContent = "میکروفون موردنظر را انتخاب کنید و «شروع ضبط» را بزنید.";
       device.focus();
     } catch (error) {
+      recordDiagnostic("failed", "permission", microphoneReason(error));
       status.textContent = microphoneError(error);
     } finally {
       probe?.getTracks().forEach((track) => track.stop());
       selecting = close.disabled = false;
+      liveModel.disabled = false;
+      syncButton();
     }
   }
 
@@ -96,7 +158,7 @@
 
   function animateCapture(session, active) {
     document.body.classList.toggle("is-live-transcribing", active);
-    document.body.classList.toggle("is-shenava-live-transcribing", active && !session.streaming);
+    document.body.classList.toggle("is-shenava-live-transcribing", active && session.model === "shenava-koochik");
   }
 
   function showMeter(session) {
@@ -153,6 +215,7 @@
   function queuePacket(session, packet) {
     if (session.discard || session.sendError) return;
     if (session.queued >= 9) {
+      recordDiagnostic("interrupted", "stream", "slow_operation");
       session.notice = "پردازش از سرعت ضبط عقب افتاد. صدا و متن دریافت‌شده تا اینجا ذخیره می‌شوند.";
       stopCapture(session);
       return;
@@ -162,6 +225,7 @@
     session.sending = session.sending.then(async () => {
       if (!session.sendError && !session.discard) await sendPacket(session, index, packet);
     }).catch((error) => {
+      recordDiagnostic("failed", "stream", error.status ? "http_status" : "network", error.status);
       session.sendError = error.message;
       session.notice = error.status === 413 ? error.message : "دریافت صدا کامل نشد. بخش دریافت‌شده ذخیره می‌شود.";
       stopCapture(session);
@@ -174,8 +238,10 @@
     clearTimeout(session.poll);
     releaseAudio(session);
     get("live-recording").hidden = true;
-    get("live-device-controls").hidden = false;
+    chooseDevice.hidden = false;
+    if (pilot) chooseModel.hidden = false;
     close.disabled = start.disabled = false;
+    syncButton();
     preview.textContent = "";
     if (session.discard) {
       confirmed.textContent = "";
@@ -201,6 +267,10 @@
       text.hidden = !confirmed.textContent && !preview.textContent;
       const time = Math.floor(data.recorded_seconds);
       get("live-time").textContent = `${digits.format(Math.floor(time / 60))}:${seconds.format(time % 60)}`;
+      if (session.model === goya) {
+        engine.textContent = Object.hasOwn(engines, data.device) ? engines[data.device] : "";
+        engine.hidden = !engine.textContent;
+      }
       if (!["queued", "loading_model", "transcribing"].includes(data.status)) {
         complete(session, data.status, data.error);
         return;
@@ -210,6 +280,7 @@
       if (capture !== session) return;
       session.failures += 1;
       if (error.status === 404 || session.failures >= 3) {
+        recordDiagnostic("interrupted", "stream", error.status ? "http_status" : "network", error.status);
         complete(session, "interrupted", "ارتباط با پردازشگر قطع شد. تاریخچه را برای بخش ذخیره‌شده بررسی کنید.");
         return;
       }
@@ -233,46 +304,90 @@
         await request(`/${session.id}/${discard ? "cancel" : "finish"}`, { method: "POST" });
         return;
       } catch (error) {
-        if (attempt === 2) complete(session, "interrupted", error.message);
+        if (attempt === 2) {
+          recordDiagnostic("failed", "finish", error.status ? "http_status" : "network", error.status);
+          complete(session, "interrupted", error.message);
+        }
       }
     }
   }
 
   open.onclick = () => {
+    const opening = card.hidden;
     card.hidden = false;
     open.setAttribute("aria-expanded", "true");
     card.scrollIntoView({ block: "nearest" });
-    if (!selecting && !capture && !start.disabled) listMicrophones();
+    if (!opening || selecting || capture || start.disabled) return;
+    if (pilot) {
+      chooseModel.hidden = false;
+      liveModel.value = "";
+      chooseDevice.hidden = true;
+      status.textContent = "برای شروع، مدل تبدیل در لحظه را انتخاب کنید.";
+      syncButton();
+      liveModel.focus();
+    } else {
+      listMicrophones();
+    }
   };
   close.onclick = () => {
     card.hidden = true;
     open.setAttribute("aria-expanded", "false");
     open.focus();
   };
+  if (pilot) {
+    liveModel.onchange = () => {
+      chooseDevice.hidden = true;
+      status.textContent = "برای انتخاب میکروفون، با مدل انتخاب‌شده ادامه دهید.";
+      syncButton();
+    };
+    modelNext.onclick = () => {
+      if (!selecting && liveModel.value && !modelNext.disabled) listMicrophones();
+    };
+  }
+
+  async function waitForModel(id) {
+    const deadline = performance.now() + 90000;
+    while (performance.now() < deadline) {
+      const state = await request(`/${id}`);
+      if (state.status === "transcribing") return;
+      if (!["queued", "loading_model"].includes(state.status)) break;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    throw new Error("مدل گویا برای ضبط آماده نشد. دوباره تلاش کنید.");
+  }
+
   start.onclick = async () => {
-    if (capture || !device.value || open.disabled) return;
+    if (capture || chooseDevice.hidden || !device.value || open.disabled) return;
     const option = liveModel.selectedOptions[0];
     if (!option || option.disabled) return;
-    const streaming = option.dataset.streaming === "true";
+    const model = option.value;
+    const packetSeconds = Number(option.dataset.packetSeconds);
+    const streaming = packetSeconds < 4;
     const label = option.textContent.trim();
     start.disabled = close.disabled = true;
+    const previousModelControl = chooseModel.hidden;
+    chooseModel.hidden = true;
+    status.textContent = `در حال آماده‌سازی ${label}…`;
     let context;
     let stream;
+    let id;
     try {
       context = new AudioContext({ sampleRate: 16000 });
       await context.resume();
       if (context.sampleRate !== 16000 || !context.audioWorklet) throw new Error("این پنجره از ضبط ۱۶ کیلوهرتزی پشتیبانی نمی‌کند.");
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: device.value }, channelCount: 1 } });
       await context.audioWorklet.addModule("/static/live-processor.js");
       const node = new AudioWorkletNode(context, "avanevis-microphone", {
-        processorOptions: { packetSeconds: streaming ? .56 : 4 },
+        processorOptions: { packetSeconds },
       });
       const analyser = context.createAnalyser();
       analyser.fftSize = 256;
-      const { id } = await request("", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: option.value }),
-      });
-      const session = { id, context, stream, node, analyser, streaming, label, mode: "recording", next: 0, queued: 0, parts: 0,
+      ({ id } = await request("", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model, language: model === goya ? liveLanguage.value : "fa" }),
+      }));
+      if (model === goya) await waitForModel(id);
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: device.value }, channelCount: 1 } });
+      const session = { id, context, stream, node, analyser, model, streaming, label, mode: "recording", next: 0, queued: 0, parts: 0,
         failures: 0, sending: Promise.resolve() };
       capture = session;
       node.port.onmessage = ({ data }) => {
@@ -280,14 +395,17 @@
         else queuePacket(session, data);
       };
       for (const track of stream.getAudioTracks()) track.addEventListener("ended", () => {
+        recordDiagnostic("interrupted", "capture", "device_missing");
         session.notice = "میکروفون قطع شد. بخش دریافت‌شده ذخیره می‌شود.";
         stopCapture(session);
       });
       context.createMediaStreamSource(stream).connect(analyser).connect(node).connect(context.destination);
+      recordDiagnostic("ready", "capture");
       confirmed.textContent = preview.textContent = "";
       text.hidden = true;
       get("live-time").textContent = "۰:۰۰";
-      get("live-device-controls").hidden = true;
+      engine.hidden = true;
+      chooseDevice.hidden = true;
       get("live-recording").hidden = false;
       pause.textContent = "توقف موقت";
       pause.disabled = finish.disabled = cancel.disabled = false;
@@ -296,10 +414,13 @@
       showMeter(session);
       poll(session);
     } catch (error) {
+      recordDiagnostic("failed", "capture", error.status ? "http_status" : microphoneReason(error), error.status);
       if (capture) stopCapture(capture, true);
       else {
+        if (id) request(`/${id}/cancel`, { method: "POST" }).catch(() => {});
         stream?.getTracks().forEach((track) => track.stop());
         if (context && context.state !== "closed") context.close().catch(() => {});
+        chooseModel.hidden = previousModelControl;
         start.disabled = close.disabled = false;
       }
       status.textContent = microphoneError(error);
@@ -310,6 +431,7 @@
     const session = capture;
     if (!session) return;
     const resume = session.mode === "paused";
+    recordDiagnostic(resume ? "resumed" : "paused", "capture");
     session.mode = resume ? "recording" : "paused";
     for (const track of session.stream.getAudioTracks()) track.enabled = resume;
     animateCapture(session, resume);

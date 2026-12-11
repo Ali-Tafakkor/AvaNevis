@@ -1,19 +1,23 @@
-[Setup]
 #ifdef Pilot
-AppId=AvaNevis.Test
+#define InstallId "AvaNevis.Test"
+#define InstallFolder "AvaNevisPilot"
+#define ShortcutName "AvaNevis Pilot"
 #else
-AppId=WhisperLocal.Windows
+#define InstallId "WhisperLocal.Windows"
+#define InstallFolder "AvaNevis"
+#define ShortcutName "AvaNevis"
 #endif
+#define DesktopShortcut "AvaNevis"
+
+[Setup]
+AppId={#InstallId}
 AppName=AvaNevis
 AppVersion={#ProductVersion}
 AppPublisher=AvaNevis
-#ifdef Pilot
-DefaultDirName={localappdata}\Programs\AvaNevisPilot
-UsePreviousAppDir=no
-UsePreviousTasks=no
-#else
-DefaultDirName={localappdata}\Programs\AvaNevis
-#endif
+DefaultDirName={localappdata}\Programs\{#InstallFolder}
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
+AlwaysShowDirOnReadyPage=yes
 DisableProgramGroupPage=yes
 DisableDirPage=no
 DisableWelcomePage=no
@@ -62,13 +66,8 @@ Name: "desktop"; Description: "ساخت آیکون روی دسکتاپ"
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
-#ifdef Pilot
-Name: "{userprograms}\آوانویس"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"
-Name: "{userdesktop}\آوانویس"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"; Tasks: desktop
-#else
-Name: "{userprograms}\AvaNevis"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"
-Name: "{userdesktop}\AvaNevis"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"; Tasks: desktop
-#endif
+Name: "{userprograms}\{#ShortcutName}"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"
+Name: "{userdesktop}\{#DesktopShortcut} {#ProductVersion}"; Filename: "{app}\AvaNevis.exe"; IconFilename: "{app}\AvaNevis-Wave.ico"; Tasks: desktop; Check: CanWriteDesktopShortcut
 
 #ifndef Pilot
 [Registry]
@@ -86,13 +85,67 @@ var
   RefreshingInstalledProgram: Boolean;
   HasPreviousVersion: Boolean;
   PreviousVersion: Int64;
+  ExistingDir, ExistingVersion: String;
 
-#if !FileExists(Stage + "\runtime\msvcp140.dll")
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function InstalledLauncher(const Folder: String): String;
 var
-  ErrorCode: Integer;
+  Directory: String;
 begin
   Result := '';
+  if Folder = '' then Exit;
+  Directory := AddBackslash(Folder);
+  if not FileExists(Directory + 'runtime\pythonw.exe') then Exit;
+  if FileExists(Directory + 'AvaNevis.exe') then
+    Result := Directory + 'AvaNevis.exe'
+  else if FileExists(Directory + 'WhisperLocal.exe') then
+    Result := Directory + 'WhisperLocal.exe';
+end;
+
+procedure InitializeWizard;
+var
+  Folder, Launcher, Key: String;
+begin
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#InstallId}_is1';
+  if not RegQueryStringValue(HKCU, Key, 'Inno Setup: App Path', Folder) then
+    RegQueryStringValue(HKCU, Key, 'InstallLocation', Folder);
+  Launcher := InstalledLauncher(Folder);
+  if Launcher = '' then begin
+    Folder := ExpandConstant('{localappdata}\Programs\{#InstallFolder}');
+    Launcher := InstalledLauncher(Folder);
+  end;
+  if Launcher = '' then Exit;
+
+  ExistingDir := RemoveBackslashUnlessRoot(Folder);
+  if GetVersionNumbersString(Launcher, ExistingVersion) then
+    if Copy(ExistingVersion, Length(ExistingVersion) - 1, 2) = '.0' then
+      SetLength(ExistingVersion, Length(ExistingVersion) - 2);
+  WizardForm.DirEdit.Text := ExistingDir;
+  WizardForm.WelcomeLabel2.Caption :=
+    'نسخهٔ نصب‌شدهٔ آوانویس پیدا شد. این نصب‌کننده همان نسخه را در پوشهٔ فعلی به‌روزرسانی می‌کند.' + #13#10#13#10 +
+    'مدل‌ها، تاریخچه و تنظیمات شما حفظ می‌شوند.';
+  if ExistingVersion <> '' then
+    WizardForm.WelcomeLabel2.Caption := WizardForm.WelcomeLabel2.Caption + #13#10#13#10 +
+      'نسخهٔ نصب‌شده ' + ExistingVersion + '    نسخهٔ جدید {#ProductVersion}';
+  Log('Updating an existing installation at ' + ExistingDir);
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = wpSelectDir) and (ExistingDir <> '');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+#if !FileExists(Stage + "\runtime\msvcp140.dll")
+var
+  ErrorCode: Integer;
+#endif
+begin
+  Result := '';
+  if (ExistingDir <> '') and (CompareText(RemoveBackslashUnlessRoot(WizardDirValue), ExistingDir) <> 0) then begin
+    Result := 'برای به‌روزرسانی، آوانویس باید در پوشهٔ نصب فعلی نصب شود.';
+    Exit;
+  end;
+#if !FileExists(Stage + "\runtime\msvcp140.dll")
   if FileExists(ExpandConstant('{sys}\msvcp140.dll')) or
      FileExists(ExpandConstant('{app}\runtime\msvcp140.dll')) then Exit;
 
@@ -101,8 +154,8 @@ begin
     if MsgBox(Result + #13#10 + 'صفحهٔ دانلود رسمی مایکروسافت باز شود؟', mbConfirmation, MB_YESNO) = IDYES then
       ShellExec('open', 'https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
   end;
-end;
 #endif
+end;
 
 function HasNearbyModel: Boolean;
 begin
@@ -114,18 +167,77 @@ begin
             FileExists(AddBackslash(ExpandConstant('{src}')) + 'TinyASR-en-fa-Windows.zip');
 end;
 
-procedure RemoveOldShortcut(const Link, Target: String);
+function ShortcutTargets(const Link, Target: String): Boolean;
 var
   Shell, Shortcut: Variant;
+  ShortcutTarget: String;
 begin
+  Result := False;
   if not FileExists(Link) then Exit;
   try
     Shell := CreateOleObject('WScript.Shell');
     Shortcut := Shell.CreateShortcut(Link);
-    if CompareText(Shortcut.TargetPath, Target) = 0 then
-      DeleteFile(Link);
+    ShortcutTarget := Shortcut.TargetPath;
+    Result := (ShortcutTarget <> '') and (CompareText(ExpandFileName(ShortcutTarget), ExpandFileName(Target)) = 0);
   except
-    Log('Could not refresh the legacy shortcut.');
+    Log('Could not inspect shortcut: ' + Link);
+  end;
+end;
+
+procedure RemoveOldShortcut(const Link, Target: String);
+begin
+  if ShortcutTargets(Link, Target) then
+    if not DeleteFile(Link) then Log('Could not remove shortcut: ' + Link);
+end;
+
+function CanWriteDesktopShortcut: Boolean;
+var
+  Link: String;
+begin
+  Link := ExpandConstant('{userdesktop}\{#DesktopShortcut} {#ProductVersion}.lnk');
+  Result := not FileExists(Link) or ShortcutTargets(Link, ExpandConstant('{app}\AvaNevis.exe'));
+end;
+
+function IsVersionedShortcut(const Name, Prefix: String): Boolean;
+var
+  I: Integer;
+  Version: String;
+begin
+  Result := False;
+  if CompareText(Copy(Name, 1, Length(Prefix) + 1), Prefix + ' ') <> 0 then Exit;
+  Version := Copy(Name, Length(Prefix) + 2, Length(Name));
+  if (Length(Version) < 3) or (Pos('.', Version) = 0) then Exit;
+  if (Version[1] = '.') or (Version[Length(Version)] = '.') or (Pos('..', Version) <> 0) then Exit;
+  for I := 1 to Length(Version) do
+    if (Version[I] <> '.') and ((Version[I] < '0') or (Version[I] > '9')) then Exit;
+  Result := True;
+end;
+
+function IsAvaNevisDesktopShortcut(const Name: String): Boolean;
+begin
+  Result := (CompareText(Name, '{#DesktopShortcut}') = 0) or (CompareText(Name, 'AvaNevis Pilot') = 0) or
+    (Name = 'آوانویس') or (Name = 'ویسپر محلی') or
+    IsVersionedShortcut(Name, '{#DesktopShortcut}') or IsVersionedShortcut(Name, 'AvaNevis Pilot') or
+    IsVersionedShortcut(Name, 'آوانویس');
+end;
+
+procedure RefreshDesktopShortcuts(const Folder, Target, OldLauncher, KeepName: String);
+var
+  Search: TFindRec;
+  Link, Name: String;
+begin
+  if not FindFirst(AddBackslash(Folder) + '*.lnk', Search) then Exit;
+  try
+    repeat
+      Name := ChangeFileExt(Search.Name, '');
+      if (CompareText(Search.Name, KeepName) <> 0) and IsAvaNevisDesktopShortcut(Name) then begin
+        Link := AddBackslash(Folder) + Search.Name;
+        if ShortcutTargets(Link, Target) or ShortcutTargets(Link, OldLauncher) then
+          if not DeleteFile(Link) then Log('Could not remove shortcut: ' + Link);
+      end;
+    until not FindNext(Search);
+  finally
+    FindClose(Search);
   end;
 end;
 
@@ -141,7 +253,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  OldLauncher: String;
+  OldLauncher, Target, KeepName: String;
   InstalledVersion: Int64;
 begin
   if CurStep = ssInstall then begin
@@ -168,18 +280,20 @@ begin
     RemoveReplacedSource('product_start');
     DeleteFile(ExpandConstant('{app}\libraries\ctranslate2\cudnn64_9.dll'));
   end;
-#ifdef Pilot
-  RemoveOldShortcut(ExpandConstant('{userprograms}\AvaNevis Pilot 1.6.0.lnk'), ExpandConstant('{app}\AvaNevis.exe'));
-  RemoveOldShortcut(ExpandConstant('{userdesktop}\AvaNevis Pilot 1.6.0.lnk'), ExpandConstant('{app}\AvaNevis.exe'));
-#else
-  if WizardIsTaskSelected('desktop') then begin
-    RemoveOldShortcut(ExpandConstant('{userdesktop}\AvaNevis 1.5.0.lnk'), ExpandConstant('{app}\AvaNevis.exe'));
-    RemoveOldShortcut(ExpandConstant('{userdesktop}\AvaNevis 1.3.lnk'), ExpandConstant('{app}\AvaNevis.exe'));
-  end;
-#endif
+  Target := ExpandConstant('{app}\AvaNevis.exe');
   OldLauncher := ExpandConstant('{app}\WhisperLocal.exe');
+  KeepName := '';
+  if WizardIsTaskSelected('desktop') then
+    KeepName := '{#DesktopShortcut} {#ProductVersion}.lnk';
+  if (KeepName = '') or ShortcutTargets(ExpandConstant('{userdesktop}\') + KeepName, Target) then begin
+    RefreshDesktopShortcuts(ExpandConstant('{userdesktop}'), Target, OldLauncher, KeepName);
+    RefreshDesktopShortcuts(ExpandConstant('{commondesktop}'), Target, OldLauncher, KeepName);
+  end;
+#ifdef Pilot
+  RemoveOldShortcut(ExpandConstant('{userprograms}\AvaNevis Pilot 1.6.0.lnk'), Target);
+  RemoveOldShortcut(ExpandConstant('{userprograms}\آوانویس.lnk'), Target);
+#endif
   if not FileExists(OldLauncher) then Exit;
   RemoveOldShortcut(ExpandConstant('{userprograms}\ویسپر محلی.lnk'), OldLauncher);
-  RemoveOldShortcut(ExpandConstant('{userdesktop}\ویسپر محلی.lnk'), OldLauncher);
   DeleteFile(OldLauncher);
 end;

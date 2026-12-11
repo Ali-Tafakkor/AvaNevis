@@ -1,0 +1,51 @@
+{
+  "enums": {
+    "model": ["tinyasr-en-fa", "tinyasr-ar", "lombalo", "nava-ct2", "givia-persian-turbo", "givia-v5", "shenava-koochik"],
+    "phase": ["startup", "load", "decode", "transcribe", "setup", "request", "desktop", "benchmark", "transfer", "verify", "install", "permission", "capture", "stream", "finish", "update"],
+    "status": ["running", "completed", "failed", "interrupted", "cancelled", "fallback"],
+    "failure": ["worker_exit", "engine_exit", "interrupted", "desktop_error", "webview_error", "low_memory", "disk_full", "media_error", "model_error", "gpu_error", "slow_operation", "unexpected_error", "no_gpu", "gpu_driver", "gpu_kernel", "gpu_memory", "gpu_device_lost", "network", "http_status", "invalid_package", "io_error", "unavailable", "rejected", "permission_denied", "device_missing", "device_busy", "capture_error", "busy", "limit", "unsupported"],
+    "decision": ["gpu_faster", "gpu_slower", "short_audio", "no_speech", "no_large_projection", "probe_text_mismatch", "gpu_error"],
+    "backend": ["cuda", "direct3d", "native", "wasm", "ctranslate2", "sherpa_onnx", "cpu"],
+    "device": ["cuda", "direct3d", "cpu", "cpu_fallback"],
+    "mode": ["auto", "gpu", "cpu"],
+    "kernel": ["sm75", "ptx", "cs_5_0"],
+    "language": ["fa", "en", "ar"],
+    "input": ["file", "live"],
+    "area": ["model_setup", "microphone", "live", "app", "update", "export"],
+    "event": ["started", "ready", "failed", "paused", "resumed", "cancelled", "completed", "rejected", "interrupted"],
+    "source": ["github", "online", "nearby", "upload", "legacy"],
+    "format": ["pdf", "md", "docx"]
+  },
+  "objects": {
+    "adapter": {"name": "hardware_name", "vendor": "number", "vram_mib": "number", "shared_mib": "number"},
+    "machine": {"cpu_name": "hardware_name", "adapters": {"items": "adapter", "max": 4}},
+    "attempt": {
+      "backend": "backend", "device": "device", "status": "status", "last_phase": "phase",
+      "error": "failure", "gpu_reason": "failure", "driver_code": "hex_code", "exit_code": "hex_code",
+      "adapter": "adapter", "cuda_api": "number", "kernel": "kernel", "decision": "decision",
+      "elapsed_ms": "number", "load_ms": "number", "decode_ms": "number", "transcribe_ms": "number",
+      "probe_cpu_ms": "number", "probe_gpu_ms": "number", "probe_audio_ms": "number",
+      "peak_working_set_mib": "number", "gpu_launches": "number", "gpu_projection_ms": "number", "gpu_transfer_mib": "number"
+    },
+    "conversion": {
+      "at": "timestamp", "input": "input", "model": "model", "package": "model", "language": "language",
+      "status": "status", "mode": "mode", "threads": "number", "beam": "number", "device": "device",
+      "audio_ms": "number", "processed_ms": "number", "elapsed_ms": "number", "transcription_ms": "number",
+      "min_available_mib": "number", "min_commit_mib": "number", "last_phase": "phase", "error": "failure",
+      "attempts": {"items": "attempt", "max": 4}
+    },
+    "activity": {
+      "at": "timestamp", "area": "area", "event": "event", "phase": "phase", "model": "model",
+      "source": "source", "format": "format", "error": "failure", "http_status": "number",
+      "elapsed_ms": "number", "received_mib": "number", "total_mib": "number", "recorded_ms": "number"
+    },
+    "details": {
+      "machine": "machine", "conversions": {"items": "conversion", "max": 3},
+      "active_conversion": "conversion", "activity": {"items": "activity", "max": 18}
+    }
+  },
+  "required": {
+    "adapter": ["name"], "attempt": ["backend"], "conversion": ["at", "input", "model", "status"],
+    "activity": ["at", "area", "event", "phase"]
+  }
+}

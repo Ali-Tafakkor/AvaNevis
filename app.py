@@ -14,6 +14,8 @@ import socket
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -40,7 +42,7 @@ DATA_DIR = USER_ROOT / "data"
 JOBS_DIR = DATA_DIR / "jobs"
 VIEW_FILE = DATA_DIR / "workspace.json"
 LOG_DIR = USER_ROOT / "logs"
-APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION", "1.8.0")
+APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION", "1.9.4")
 FONT_PROFILE = USER_ROOT if PRODUCT_HOME else Path(os.environ.get("LOCALAPPDATA", BASE_DIR)) / "WhisperLocal"
 LAUNCH_TOKEN = os.environ.get("WHISPER_LAUNCH_TOKEN", "")
 local_address = ""
@@ -151,7 +153,15 @@ loaded_model_key: str | None = None
 stopping = False
 uploads_active = 0
 reports = runtime.Reports(USER_ROOT, BASE_DIR, APP_VERSION) if ISOLATE_INFERENCE else None
-updater = WindowsUpdate(USER_ROOT, BASE_DIR, APP_VERSION, os.environ.get("AVANEVIS_PILOT") == "1") if ISOLATE_INFERENCE else None
+
+
+def record_activity(area, event, phase, **fields):
+    if reports:
+        reports.event(area, event, phase, **fields)
+
+
+updater = (WindowsUpdate(USER_ROOT, BASE_DIR, APP_VERSION, os.environ.get("AVANEVIS_PILOT") == "1",
+                         diagnostic=record_activity) if ISOLATE_INFERENCE else None)
 setup_worker_stop = threading.Event()
 model_state: dict[str, Any] = {
     "state": "idle",
@@ -200,6 +210,7 @@ model_setup = ModelSetup(
     model_paths,
     verify_model_load,
     legacy_root=USER_ROOT / "models" if PRODUCT_HOME else None,
+    diagnostic=record_activity,
 )
 
 
@@ -337,14 +348,16 @@ def job_has_result(job: dict[str, Any]) -> bool:
 
 
 def mark_history(job: dict[str, Any]) -> None:
-    text = job.get("transcript")
+    text = result_text(job)
     if PRODUCT_HOME and job_has_result(job) and isinstance(text, str) and text.strip() and not job.get("history_saved_at"):
         job["history_saved_at"] = job.get("finished_at") or job.get("created_at") or utc_now()
 
 
 def public_job(job: dict[str, Any]) -> dict[str, Any]:
-    hidden = JOB_RUNTIME_FIELDS | {"upload_path"}
+    hidden = JOB_RUNTIME_FIELDS | {"upload_path", "edited_text"}
     result = {key: value for key, value in job.items() if key not in hidden}
+    if job_has_result(job):
+        result["transcript"] = result_text(job)
     if PRODUCT_HOME and job_has_result(job):
         result["media_available"] = job_media(job).is_file()
     result["can_retry"] = can_retry_job(job)
@@ -405,6 +418,11 @@ def model_is_available(model_key: str, language: str | None = None) -> bool:
         if not path.is_file() or path.stat().st_size == 0:
             return False
     return True
+
+
+def live_model_keys() -> tuple[str, ...]:
+    pilot = os.environ.get("AVANEVIS_PILOT") == "1"
+    return tuple(key for key in runtime.LIVE_MODELS if key in MODEL_SPECS and (key != TINYASR_MODEL_KEY or pilot))
 
 
 def public_model_specs() -> list[dict[str, Any]]:
@@ -512,6 +530,9 @@ def update_job(job_id: str, *, processing: bool = False, **changes: Any) -> dict
             raise JobCancelled()
         updated = dict(job, **changes, updated_at=utc_now())
         mark_history(updated)
+        if (PRODUCT_HOME and job["status"] != "completed" and updated["status"] == "completed"
+                and updated.get("history_saved_at") and not job.get("live_input")):
+            updated["history_title_pending"] = True
         persist_job(updated)
         job.update(updated)
         return public_job(job)
@@ -864,8 +885,13 @@ def run_isolated_transcription(job_id: str) -> None:
     language = requested_language if goya and requested_language in GOYA_LANGUAGES else "fa"
     threads = goya["threads"]["effective"] if goya else runtime.effective_threads(USER_ROOT, hardware)
     if model == runtime.LOMBALO_MODEL_KEY:
-        limits = runtime.goya_limits(hardware)
+        limits = runtime.goya_runtime_limits(hardware)
         threads = min(threads, 4, limits["threads"])
+    tinyasr = model in runtime.TINYASR_MODELS
+    mode = runtime.compute_mode(USER_ROOT) if tinyasr else "cpu"
+    trace = runtime.diagnostics.ConversionTrace(
+        model=model, language=language, threads=threads, mode=mode, input="live" if live else "file",
+    )
     context = {"model": model, "threads": threads, "device": "cpu"}
     active_file = reports.folder / "active.json"
     phase = "load"
@@ -873,6 +899,26 @@ def run_isolated_transcription(job_id: str) -> None:
     started = time.monotonic()
     last_sample = last_progress = 0.0
     slow_reported = memory_reported = terminal = False
+    backend = "cpu"
+    fallback_from_gpu = False
+    previous_parts = []
+    failure = None
+
+    def trace_snapshot(status):
+        return trace.snapshot(
+            status, last_phase=phase, device=job.get("inference_device"), error=failure,
+            audio_ms=round((live.received / 32000 if live else duration) * 1000),
+            processed_ms=round(processed * 1000),
+            transcription_ms=round((job.get("transcription_seconds") or 0) * 1000),
+            min_available_mib=context.get("min_available_mib"),
+            min_commit_mib=context.get("min_commit_mib"),
+        )
+
+    def restore_partial() -> None:
+        # A failed attempt can have more text than the attempt that followed it.
+        if previous_parts and (not collected or previous_parts[-1]["end"] > collected[-1]["end"]):
+            with jobs_lock:
+                collected[:] = previous_parts
 
     def observe(current_phase: str, waited: float = 0.0) -> None:
         nonlocal last_sample, slow_reported, memory_reported
@@ -882,10 +928,13 @@ def run_isolated_transcription(job_id: str) -> None:
         last_sample = now
         sample = runtime.resources(USER_ROOT)
         available = sample.get("available_mib", 1024)
+        commit = sample.get("commit_available_mib", 1024)
         context.update(duration_seconds=int(duration), processed_seconds=int(processed),
-                       min_available_mib=min(available, context.get("min_available_mib", available)))
+                       min_available_mib=min(available, context.get("min_available_mib", available)),
+                       min_commit_mib=min(commit, context.get("min_commit_mib", commit)))
         try:
-            runtime.write_json(active_file, {**context, "phase": current_phase})
+            runtime.write_json(active_file, {**context, "phase": current_phase,
+                                             "diagnostic_conversion": trace_snapshot("running")})
         except OSError:
             pass
         if not memory_reported and (available < 128 or sample.get("commit_available_mib", 1024) < 256):
@@ -925,23 +974,62 @@ def run_isolated_transcription(job_id: str) -> None:
                     payload["model_path"] = str(model_setup.paths[TINYASR_ARABIC_PACKAGE])
             elif model == runtime.LOMBALO_MODEL_KEY:
                 payload["beam"] = min(4, limits["beam"])
-            options = {"live": live} if live else {}
-            for event in runtime.worker_events(payload, stop, observe, **options):
+            trace.settings.update(package=TINYASR_ARABIC_PACKAGE if language == "ar" else package,
+                                  beam=payload.get("beam"))
+            if not tinyasr:
+                trace.start_attempt("sherpa_onnx" if model in runtime.LIVE_MODELS else "ctranslate2")
+            events = (
+                runtime.tinyasr_events(payload, stop, observe, mode, live=live)
+                if tinyasr else runtime.worker_events(payload, stop, observe, **({"live": live} if live else {}))
+            )
+            for event in events:
                 kind = event["kind"]
-                if kind == "phase":
+                if kind == "backend":
+                    backend = event["backend"]
+                    trace.start_attempt(backend)
+                    context["device"] = "cuda" if backend == "cuda" else "cpu"
+                elif kind == "fallback":
+                    logger.info("%s: %s failed (%s), trying the next backend", model, backend, event["code"])
+                    trace.change_phase(event.get("phase", phase))
+                    trace.finish_attempt("fallback", failure=event["code"], location=event.get("location"),
+                                         exit_code=event.get("exit_code"))
+                    fallback_from_gpu |= backend in {"cuda", "direct3d"}
+                    with jobs_lock:
+                        if collected and (not previous_parts or collected[-1]["end"] > previous_parts[-1]["end"]):
+                            previous_parts = collected.copy()
+                        collected.clear()
+                        checkpoint.seek(0)
+                        checkpoint.truncate()
+                        duration = processed = last_progress = 0.0
+                        update_job(job_id, processing=True, status="loading_model", progress=7, preview="",
+                                   processed_seconds=0, eta_seconds=None, inference_device=None,
+                                   stage="در حال تلاش دوباره برای تبدیل")
+                elif kind == "phase":
                     phase = event["phase"]
+                    trace.change_phase(phase)
+                elif kind == "metrics":
+                    trace.metrics(**{key: value for key, value in event.items() if key != "kind"})
                 elif kind == "loaded":
                     started = time.monotonic()
+                    device = "cpu_fallback" if fallback_from_gpu and backend not in {"cuda", "direct3d"} else "cpu"
+                    trace.metrics(device=device)
                     with jobs_lock:
                         update_job(job_id, processing=True, status="transcribing",
                                    stage="تحلیل صدا و تشخیص گفتار", progress=10, eta_seconds=None,
-                                   transcription_started=started, detected_language=language)
+                                   transcription_started=started, detected_language=language,
+                                   inference_device=device,
+                                   inference_backend="native" if backend in {"direct3d", "cuda"} else backend)
                         model_state.update(state="ready", model_key=model, model_label=job_model_label(job),
                                            loaded_at=utc_now(), message="مدل آماده است")
-                    if goya:
-                        logger.info("%s loaded on CPU with %s threads and beam %s", model, threads, payload["beam"])
-                    else:
-                        logger.info("%s loaded on CPU with %s threads", model, threads)
+                    logger.info("%s loaded using %s with %s CPU threads", model, backend, threads)
+                elif kind == "device":
+                    device = event["device"]
+                    if device in {"cuda", "direct3d", "cpu_fallback"}:
+                        trace.metrics(device=device)
+                        context["device"] = "cuda" if device == "cuda" else "cpu"
+                        stage = ("ادامهٔ تشخیص گفتار با پردازنده" if device == "cpu_fallback"
+                                 else "تشخیص گفتار با کمک گرافیک")
+                        update_job(job_id, processing=True, stage=stage, inference_device=device)
                 elif kind in {"audio", "done"}:
                     duration = float(event["duration"])
                 elif kind == "segment":
@@ -980,9 +1068,11 @@ def run_isolated_transcription(job_id: str) -> None:
         logger.info("Job %s completed in %.2f seconds", job_id, elapsed)
         terminal = True
     except JobCancelled:
+        restore_partial()
         finish_cancelled_job(job_id)
         terminal = True
     except Exception as error:
+        restore_partial()
         if stop.is_set():
             finish_cancelled_job(job_id)
         else:
@@ -993,6 +1083,11 @@ def run_isolated_transcription(job_id: str) -> None:
                 code, exit_code = runtime.fault_code(error, phase), None
                 context.update(runtime.fault_location(error))
                 logger.exception("Unexpected transcription error")
+            failure = code
+            trace.change_phase(phase)
+            trace.finish_attempt("failed", failure=code,
+                                 location=error.location if isinstance(error, runtime.WorkerFailure) else None,
+                                 exit_code=exit_code)
             reports.record(code, phase, context, exit_code)
             if live and live.preview:
                 collected.append(live.preview)
@@ -1016,6 +1111,13 @@ def run_isolated_transcription(job_id: str) -> None:
             model_state.update(state="idle", model_key=None, model_label=None, loaded_at=None,
                                message="مدل هنگام شروع پردازش بارگذاری می‌شود")
         if terminal:
+            status = job["status"]
+            trace.finish_attempt(status, failure=failure)
+            if snapshot := trace_snapshot(status):
+                reports.remember("conversions", snapshot)
+            if live:
+                reports.event("live", status, "finish", model=model, error=failure,
+                              recorded_ms=live.received // 32)
             remove_upload(active_file)
             remove_upload(checkpoint_file(job_id))
             if job["status"] == "cancelled" and not job_has_result(job):
@@ -1035,14 +1137,24 @@ def run_jobs(job_ids: list[str]) -> None:
                 reports.record("unexpected_error", "transcribe")
 
 
+def result_text(job: dict[str, Any]) -> str:
+    if isinstance(job.get("edited_text"), str):
+        return job["edited_text"]
+    return job.get("transcript") or " ".join(segment["text"] for segment in job.get("segments", []))
+
+
 def transcript_paragraphs(job: dict[str, Any]) -> Iterator[str]:
-    text = job.get("transcript") or " ".join(segment["text"] for segment in job.get("segments", []))
-    for line in text.splitlines():
-        if not line.strip():
+    sentence_boundary = re.compile(r'(?<=[.!?؟…])[»”’")\]]*(\s+)(?=\S)')
+    for line in result_text(job).splitlines():
+        line = line.strip()
+        if not line:
             continue
-        sentences = re.split(r"(?<=[.!?؟…])\s+", line.strip())
-        for start in range(0, len(sentences), 3):
-            yield " ".join(sentences[start:start + 3])
+        start = 0
+        for count, boundary in enumerate(sentence_boundary.finditer(line), start=1):
+            if count % 5 == 0:
+                yield line[start:boundary.start(1)]
+                start = boundary.end()
+        yield line[start:]
 
 
 def markdown_for(job: dict[str, Any]) -> str:
@@ -1069,7 +1181,7 @@ def pdf_for(job: dict[str, Any]) -> bytes:
     pdf.set_margins(18, 18, 18)
     pdf.set_auto_page_break(auto=True, margin=18)
     pdf.add_font("Transcript", fname=str(find_pdf_font()))
-    pdf.set_title(f"Transcript - {job['original_name']}")
+    pdf.set_title(job.get("history_title") or job["original_name"])
     pdf.set_author("AvaNevis")
     pdf.set_creator("AvaNevis")
     pdf.set_text_shaping(True)
@@ -1078,9 +1190,67 @@ def pdf_for(job: dict[str, Any]) -> bytes:
     pdf.set_font("Transcript", size=11)
     pdf.set_text_color(24, 31, 43)
     for paragraph in transcript_paragraphs(job):
-        pdf.multi_cell(0, 7, paragraph, align="R" if is_rtl(paragraph) else "L", new_x="LMARGIN")
+        pdf.multi_cell(0, 7, paragraph.expandtabs(4), align="R" if is_rtl(paragraph) else "L", new_x="LMARGIN")
         pdf.ln(3)
     return bytes(pdf.output())
+
+
+INVALID_DOCUMENT_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff\ufffe\uffff]")
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def docx_for(job: dict[str, Any]) -> bytes:
+    # A Word document with only an editable body needs three parts in the Open XML package.
+    document = ET.Element("w:document", {"xmlns:w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"})
+    body = ET.SubElement(document, "w:body")
+    for text in transcript_paragraphs(job):
+        paragraph = ET.SubElement(body, "w:p")
+        options = ET.SubElement(paragraph, "w:pPr")
+        ET.SubElement(options, "w:bidi")
+        ET.SubElement(options, "w:spacing", {"w:after": "120"})
+        ET.SubElement(options, "w:jc", {"w:val": "right"})
+        run = ET.SubElement(paragraph, "w:r")
+        properties = ET.SubElement(run, "w:rPr")
+        ET.SubElement(properties, "w:rFonts", {
+            "w:ascii": "B Lotus", "w:hAnsi": "B Lotus", "w:eastAsia": "B Lotus", "w:cs": "B Lotus",
+        })
+        ET.SubElement(properties, "w:sz", {"w:val": "28"})
+        ET.SubElement(properties, "w:szCs", {"w:val": "28"})
+        for index, chunk in enumerate(INVALID_DOCUMENT_CHARACTERS.sub("", text).split("\t")):
+            if index:
+                ET.SubElement(run, "w:tab")
+            ET.SubElement(run, "w:t", {"xml:space": "preserve"}).text = chunk
+    section = ET.SubElement(body, "w:sectPr")
+    ET.SubElement(section, "w:pgSz", {"w:w": "11906", "w:h": "16838"})
+    ET.SubElement(section, "w:pgMar", {
+        "w:top": "1020", "w:right": "1020", "w:bottom": "1020", "w:left": "1020",
+        "w:header": "510", "w:footer": "510", "w:gutter": "0",
+    })
+    output = BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        package.writestr("[Content_Types].xml",
+                         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                         '<Override PartName="/word/document.xml" '
+                         'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                         '</Types>')
+        package.writestr("_rels/.rels",
+                         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                         '<Relationship Id="rId1" Target="word/document.xml" '
+                         'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/>'
+                         '</Relationships>')
+        package.writestr("word/document.xml", ET.tostring(document, encoding="utf-8", xml_declaration=True))
+    return output.getvalue()
+
+
+def transcript_filename(job: dict[str, Any], extension: str) -> str:
+    title = job.get("history_title") or Path(job["original_name"]).stem
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "-", title).strip(" .")
+    # Leave room for the extension even when all characters occupy multiple bytes.
+    name = name.encode("utf-8")[:240].decode("utf-8", errors="ignore").rstrip(" .") or "transcript"
+    if re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", name.split(".")[0].rstrip(), re.IGNORECASE):
+        name = f"_{name}"
+    return f"{name}.{extension}"
 
 
 @app.errorhandler(RequestEntityTooLarge)
@@ -1109,14 +1279,18 @@ def index():
         cpu_thread_limit=runtime.thread_limit(hardware) if hardware else 0,
         cpu_thread_choice=runtime.configured_threads(USER_ROOT, hardware) if hardware else 0,
         goya_profile=runtime.goya_profile(USER_ROOT, hardware) if hardware else {},
+        gpu_compute=bool(hardware) and runtime.has_gpu_package(),
+        compute_mode=runtime.compute_mode(USER_ROOT) if hardware else "auto",
         catalog=model_setup.catalog() if PRODUCT_HOME else {},
         github_model_release=GITHUB_RELEASE,
-        live_models=[model for model in models if model["key"] in runtime.LIVE_MODELS],
+        live_models=[model for model in models if model["key"] in live_model_keys()],
+        goya_live=TINYASR_MODEL_KEY in live_model_keys(),
         nemotron_model_key=runtime.NEMOTRON_MODEL_KEY,
         whats_new=updater.whats_new() if updater else [],
         models_dir=MODELS_DIR,
         has_iransans=interface_font() is not None,
         visual_quality=visual_quality,
+        wave_mode=runtime.wave_mode(USER_ROOT) if PRODUCT_HOME else "auto",
     )
 
 
@@ -1136,17 +1310,19 @@ def system_info():
         last_batch = next((job["batch_id"] for job in sorted(
             jobs.values(), key=lambda item: item.get("created_at", ""), reverse=True
         ) if job.get("batch_id")), None)
+        pending_title = pending_result_title() if PRODUCT_HOME else None
     return jsonify(
         model=selected_default_model(),
         default_model=selected_default_model(),
         models=public_model_specs(),
-        device="CPU",
+        device="GPU+CPU" if active and active.get("inference_device") in {"direct3d", "cuda"} else "CPU",
         compute_type="int8",
         cpu_threads=runtime.effective_threads(USER_ROOT) if ISOLATE_INFERENCE else CPU_THREADS,
         model_state=dict(model_state),
         transcription_active=bool(active and not active.get("live_input")),
         active_model=active["requested_model"] if active and not active.get("live_input") else None,
         last_batch=last_batch,
+        pending_title=pending_title,
         version=APP_VERSION,
     )
 
@@ -1161,10 +1337,29 @@ def save_cpu_threads():
     if type(threads) is not int or not 0 <= threads <= runtime.thread_limit(system):
         return jsonify(error="تعداد رشته‌های پردازنده برای این دستگاه معتبر نیست."), 400
     try:
-        runtime.write_json(USER_ROOT / "performance.json", {"threads": threads})
+        with jobs_lock:
+            path = USER_ROOT / "performance.json"
+            runtime.write_json(path, {**runtime.read_json(path), "threads": threads})
     except OSError:
         return jsonify(error="تنظیم ذخیره نشد. دوباره تلاش کنید."), 503
     return jsonify(threads=threads, effective=runtime.effective_threads(USER_ROOT, system))
+
+
+@app.put("/api/hardware/compute")
+def save_compute_mode():
+    if not ISOLATE_INFERENCE or not runtime.has_gpu_package():
+        abort(404)
+    payload = request.get_json(silent=True)
+    compute = payload.get("compute") if isinstance(payload, dict) else None
+    if compute not in runtime.COMPUTE_MODES:
+        return jsonify(error="روش پردازش انتخاب‌شده معتبر نیست."), 400
+    try:
+        with jobs_lock:
+            path = USER_ROOT / "performance.json"
+            runtime.write_json(path, {**runtime.read_json(path), "compute": compute})
+    except OSError:
+        return jsonify(error="تنظیم ذخیره نشد. دوباره تلاش کنید."), 503
+    return jsonify(compute=compute)
 
 
 @app.route("/api/hardware/goya", methods=["GET", "PUT"])
@@ -1187,6 +1382,23 @@ def goya_hardware():
         except OSError:
             return jsonify(error="تنظیم ذخیره نشد. دوباره تلاش کنید."), 503
     return jsonify(runtime.goya_profile(USER_ROOT, system))
+
+
+@app.put("/api/hardware/wave")
+def save_wave_mode():
+    if not PRODUCT_HOME:
+        abort(404)
+    payload = request.get_json(silent=True)
+    wave = payload.get("wave") if isinstance(payload, dict) else None
+    if wave not in runtime.WAVE_MODES:
+        return jsonify(error="حالت موج پس‌زمینه معتبر نیست."), 400
+    try:
+        with jobs_lock:
+            path = USER_ROOT / "performance.json"
+            runtime.write_json(path, {**runtime.read_json(path), "wave": wave})
+    except OSError:
+        return jsonify(error="تنظیم ذخیره نشد. دوباره تلاش کنید."), 503
+    return jsonify(wave=wave)
 
 
 @app.route("/api/update", methods=["GET", "POST"])
@@ -1251,7 +1463,14 @@ def pending_report():
 def manual_report():
     if not reports:
         abort(404)
-    report = reports.record("manual_report", "request", {"threads": runtime.effective_threads(USER_ROOT)})
+    context = {"threads": runtime.effective_threads(USER_ROOT)}
+    setup = model_setup.status()
+    if setup["state"] == "working":
+        context["active_activity"] = dict(
+            at=runtime.diagnostics.timestamp(), area="model_setup", event="started",
+            phase=setup.get("diagnostic_phase", "transfer"), **model_setup.diagnostic_fields(setup),
+        )
+    report = reports.record("manual_report", "request", context)
     if not report:
         return jsonify(error="آماده‌سازی گزارش انجام نشد. فضای خالی دیسک را بررسی کنید و دوباره تلاش کنید."), 507
     return describe_report(report), 201
@@ -1301,8 +1520,11 @@ def decide_report(report_id):
     if payload.get("action") == "send" and payload.get("confirmed") is True:
         if not reports.endpoint:
             return jsonify(error="نشانی دریافت گزارش تنظیم نشده است. می‌توانید فایل گزارش را ذخیره کنید."), 503
-        if reports.send(report_id):
-            return "", 204
+        try:
+            if reports.send(report_id):
+                return "", 204
+        except runtime.ReportRejected:
+            return jsonify(error="صندوق پشتیبانی قالب گزارش کامل را نپذیرفت. گزارش روی دستگاه باقی ماند و می‌توانید فایلش را ذخیره کنید."), 502
         return jsonify(error="ارسال انجام نشد. گزارش روی همین دستگاه برای تلاش دوباره باقی ماند."), 502
     abort(400)
 
@@ -1343,8 +1565,8 @@ def model_setup_status():
         abort(404)
     if request.method == "GET":
         return jsonify(model_setup.status())
+    key, source = request.args.get("key"), request.args.get("source")
     try:
-        source = request.args.get("source")
         upload = None
         if source == "upload":
             if not request.content_length or request.content_length > 1_650_000_000:
@@ -1355,8 +1577,9 @@ def model_setup_status():
         with jobs_lock:
             if stopping or any(job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()):
                 raise SetupError("برای نصب مدل ابتدا منتظر پایان صف پردازش بمانید.")
-            model_setup.start(request.args.get("key"), source, upload)
+            model_setup.start(key, source, upload)
     except SetupError as exc:
+        record_activity("model_setup", "rejected", "request", model=key, source=source, error="rejected")
         return jsonify(error=str(exc)), 400
     return jsonify(model_setup.status()), 202
 
@@ -1433,16 +1656,54 @@ def exit_product():
     return jsonify(ok=True)
 
 
+def history_metadata(job):
+    fields = ("id", "original_name", "created_at", "history_saved_at", "model_label", "status",
+              "requested_model", "transcription_seconds")
+    return {**{field: job.get(field) for field in fields},
+            "title": job.get("history_title") or job["original_name"]}
+
+
+def pending_result_title():
+    with jobs_lock:
+        pending = min((job for job in jobs.values() if job.get("history_title_pending")
+                       and job["status"] == "completed" and job.get("history_saved_at")),
+                      key=lambda job: job["history_saved_at"], default=None)
+        return history_metadata(pending) if pending else None
+
+
 @app.get("/api/history")
 def saved_results():
     if not PRODUCT_HOME:
         abort(404)
     with jobs_lock:
         results = [
-            {field: job.get(field) for field in ("id", "original_name", "created_at", "history_saved_at", "model_label", "status")}
+            history_metadata(job)
             for job in jobs.values() if job.get("history_saved_at")
         ]
     return jsonify(sorted(results, key=lambda job: job["history_saved_at"], reverse=True))
+
+
+@app.put("/api/history/<job_id>/title")
+def save_result_title(job_id):
+    if not PRODUCT_HOME:
+        abort(404)
+    request.max_content_length = 2048
+    payload = request.get_json(silent=True)
+    title = payload.get("title") if isinstance(payload, dict) else None
+    if not isinstance(title, str) or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", title) or len(title.strip()) > 100:
+        return jsonify(error="نام متن باید حداکثر ۱۰۰ نویسه و در یک خط باشد."), 400
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job or job["status"] != "completed" or not job.get("history_saved_at"):
+            abort(404)
+        if job.get("history_title_pending"):
+            saved = dict(job, history_title=title.strip() or None, history_title_pending=False)
+            try:
+                persist_job(saved)
+            except OSError:
+                return jsonify(error="نام متن ذخیره نشد. دوباره تلاش کنید."), 503
+            job.update(saved)
+        return jsonify(title=job.get("history_title") or job["original_name"], pending_title=pending_result_title())
 
 
 @app.put("/api/history/<job_id>")
@@ -1453,7 +1714,7 @@ def save_result(job_id):
         job = jobs.get(job_id)
         if not job:
             abort(404)
-        if not job_has_result(job) or not job.get("transcript"):
+        if not job_has_result(job) or not result_text(job).strip():
             return jsonify(error="متنی برای ذخیره وجود ندارد."), 409
         if not job.get("history_saved_at"):
             saved = dict(job, history_saved_at=utc_now())
@@ -1563,30 +1824,53 @@ def start_live_capture():
     if options is not None and not isinstance(options, dict):
         return jsonify(error="درخواست انتخاب مدل معتبر نیست."), 400
     requested = (options or {}).get("model")
-    live_models = tuple(key for key in runtime.LIVE_MODELS if key in MODEL_SPECS)
+    language = (options or {}).get("language", "fa")
+    live_models = live_model_keys()
     if requested is not None and requested not in live_models:
         return jsonify(error="این مدل از تبدیل در لحظه پشتیبانی نمی‌کند."), 400
+    if language not in GOYA_LANGUAGES or (language != "fa" and requested != TINYASR_MODEL_KEY):
+        return jsonify(error="زبان انتخاب‌شده برای این مدل در ضبط زنده در دسترس نیست."), 400
     with jobs_lock:
         candidates = (requested,) if requested else live_models
-        model = next((key for key in candidates if model_is_available(key)), None)
+        model = next((key for key in candidates if (model_is_available(key, language)
+                      if key == TINYASR_MODEL_KEY else model_is_available(key))), None)
         if model is None:
-            return jsonify(error="برای تبدیل در لحظه ابتدا مدل شیوا را نصب کنید."), 409
+            record_activity("live", "rejected", "load", model=requested, error="model_error")
+            return jsonify(error="برای ضبط زنده ابتدا مدل یا بستهٔ زبان موردنظر را از تنظیمات نصب کنید."), 409
         if stopping or uploads_active or model_setup.status()["state"] == "working" or any(
             job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()
         ):
+            record_activity("live", "rejected", "capture", model=model, error="busy")
             return jsonify(error="پس از پایان پردازش جاری می‌توانید ضبط را شروع کنید."), 409
         if runtime.resources(USER_ROOT).get("disk_free_mib", 256) < 64:
+            record_activity("live", "rejected", "capture", model=model, error="disk_full")
             return jsonify(error=fault_message("disk_full")), 507
         job_id = uuid.uuid4().hex
         media = JOBS_DIR / job_id / "input.wav"
         media.parent.mkdir()
         name = datetime.now().strftime("ضبط زنده %Y-%m-%d %H-%M-%S.wav")
-        job = queued_job(name, media, "fa", model, 0)
+        job = queued_job(name, media, language, model, 0)
         job["live_input"] = runtime.LiveAudio()
         persist_job(job)
         jobs[job_id] = job
+        record_activity("live", "started", "capture", model=model)
         executor.submit(run_jobs, [job_id])
     return jsonify(id=job_id, model=model), 201
+
+
+@app.post("/api/live/diagnostics")
+def live_diagnostics():
+    if not reports:
+        abort(404)
+    request.max_content_length = 1024
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get("phase") not in ("permission", "capture", "stream", "finish"):
+        abort(400)
+    if data.get("event") not in ("ready", "failed", "paused", "resumed", "interrupted"):
+        abort(400)
+    record_activity("microphone", data["event"], data["phase"],
+                    error=data.get("error"), http_status=data.get("http_status"))
+    return "", 204
 
 
 @app.get("/api/live/<job_id>")
@@ -1601,6 +1885,7 @@ def live_capture_status(job_id):
         offset = max(0, request.args.get("from", 0, type=int))
         return jsonify(status=job["status"], text=[part["text"] for part in parts[offset:]],
                        preview=live.preview["text"] if active and live.preview else "",
+                       device=job.get("inference_device"),
                        recorded_seconds=live.received / 32000, error=job["error"])
 
 
@@ -1620,10 +1905,14 @@ def receive_live_chunk(job_id, index):
             abort(404)
         if index < live.next_index:
             return "", 204
+        if job["requested_model"] == TINYASR_MODEL_KEY and job["status"] in {"queued", "loading_model"}:
+            return jsonify(error="مدل گویا هنوز آمادهٔ ضبط نیست."), 409
         if job["status"] not in ACTIVE_JOB_STATUSES or live.finished.is_set() or index != live.next_index:
             return jsonify(error="این ضبط دیگر صدا دریافت نمی‌کند."), 409
         if live.received + len(packet) > runtime.LIVE_MAX_BYTES:
             live.finished.set()
+            record_activity("live", "interrupted", "stream", model=job["requested_model"],
+                            error="limit", recorded_ms=live.received // 32)
             return jsonify(error="ضبط به سقف دو ساعت رسید. متن دریافت‌شده ذخیره می‌شود."), 413
         try:
             live.packets.put_nowait(packet)
@@ -1709,7 +1998,7 @@ def batch_response(batch_id: str, members: list[dict[str, Any]]) -> dict[str, An
         "id", "original_name", "status", "stage", "progress", "duration_seconds",
         "processed_seconds", "eta_seconds", "preview", "error", "requested_model",
     )
-    return {"id": batch_id, "jobs": [
+    return {"id": batch_id, "pending_title": pending_result_title() if PRODUCT_HOME else None, "jobs": [
         {**{field: job[field] for field in fields},
          "history_saved_at": job.get("history_saved_at"),
          "has_partial_text": job["status"] in {"cancelled", "interrupted"} and job_has_result(job),
@@ -1797,6 +2086,9 @@ def retry_job(job_id):
         update_job(job_id, status="queued", stage="در صف پردازش", progress=3, error=None,
                    processed_seconds=0, duration_seconds=None, eta_seconds=None, transcript="", segments=[],
                    preview="", history_saved_at=None, started_at=None, finished_at=None, transcription_seconds=None,
+                   inference_device=None, inference_backend=None,
+                   history_title=None, history_title_pending=False,
+                   edited_text=None, edit_revision=job.get("edit_revision", 0) + 1,
                    batch_id=batch, batch_index=job.get("batch_index", 0))
         remember_view(batch=batch, job=job_id)
         executor.submit(run_jobs, [job_id])
@@ -1846,6 +2138,40 @@ def get_job(job_id: str):
         return jsonify(public_job(job))
 
 
+@app.put("/api/jobs/<job_id>/transcript")
+def edit_transcript(job_id: str):
+    request.max_content_length = 16 * 1024 * 1024
+    payload = request.get_json(silent=True)
+    text = payload.get("text") if isinstance(payload, dict) else None
+    revision = payload.get("revision") if isinstance(payload, dict) else None
+    if not isinstance(text, str) or type(revision) is not int:
+        return jsonify(error="متن اصلاح‌شده معتبر نیست."), 400
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if INVALID_DOCUMENT_CHARACTERS.search(text):
+        return jsonify(error="متن حاوی نویسه‌ای است که در فایل قابل ذخیره نیست."), 400
+
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            abort(404)
+        current_revision = job.get("edit_revision", 0)
+        if not job_has_result(job):
+            return jsonify(error="نتیجهٔ این تبدیل دیگر قابل ویرایش نیست."), 409
+        if text == result_text(job):
+            return jsonify(revision=current_revision, history_saved_at=job.get("history_saved_at"))
+        if revision != current_revision:
+            return jsonify(error="این متن در پنجرهٔ دیگری تغییر کرده است. پیش از بارگذاری دوباره، ویرایش خود را کپی کنید."), 409
+        saved = dict(job, edited_text=text, edit_revision=current_revision + 1)
+        mark_history(saved)
+        try:
+            persist_job(saved)
+        except OSError:
+            logger.exception("Could not save edited transcript for job %s", job_id)
+            return jsonify(error="ویرایش متن ذخیره نشد. دوباره تلاش کنید."), 503
+        job.update(saved)
+        return jsonify(revision=saved["edit_revision"], history_saved_at=saved.get("history_saved_at"))
+
+
 @app.post("/api/jobs/<job_id>/cancel")
 def cancel_job(job_id: str):
     with jobs_lock:
@@ -1868,27 +2194,23 @@ def download_job(job_id: str, format_name: str):
             abort(404)
         if not job_has_result(job):
             return jsonify(error="پردازش این فایل هنوز کامل نشده است."), 409
-        snapshot = public_job(job)
+        snapshot = dict(job)
 
-    base_name = re.sub(r"[^\w\-]+", "-", Path(snapshot["original_name"]).stem).strip("-")
-    base_name = base_name or "transcript"
-    if format_name == "md":
-        content = markdown_for(snapshot).encode("utf-8")
-        return send_file(
-            BytesIO(content),
-            mimetype="text/markdown; charset=utf-8",
-            as_attachment=True,
-            download_name=f"{base_name}-transcript.md",
-        )
-    if format_name == "pdf":
-        content = pdf_for(snapshot)
-        return send_file(
-            BytesIO(content),
-            mimetype="application/pdf",
-            as_attachment=True,
-            download_name=f"{base_name}-transcript.pdf",
-        )
-    abort(404)
+    try:
+        if format_name == "md":
+            content, mimetype = markdown_for(snapshot).encode("utf-8"), "text/markdown"
+        elif format_name == "pdf":
+            content, mimetype = pdf_for(snapshot), "application/pdf"
+        elif format_name == "docx":
+            content, mimetype = docx_for(snapshot), DOCX_MIME
+        else:
+            abort(404)
+    except Exception as error:
+        if format_name in {"md", "pdf", "docx"}:
+            record_activity("export", "failed", "request", format=format_name, error=runtime.fault_code(error, "request"))
+        raise
+    return send_file(BytesIO(content), mimetype=mimetype, as_attachment=True,
+                     download_name=transcript_filename(snapshot, format_name))
 
 
 def shutdown_executor() -> None:

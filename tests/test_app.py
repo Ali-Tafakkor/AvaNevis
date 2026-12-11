@@ -4,9 +4,12 @@ import json
 import tempfile
 import threading
 import unittest
+import xml.etree.ElementTree as ET
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import unquote
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import app as whisper_app
 
@@ -63,10 +66,12 @@ class AppTests(unittest.TestCase):
         self.assertTrue(all(model["available"] for model in system.json["models"]))
 
     def test_markdown_uses_edited_text_and_groups_sentences_without_metadata(self) -> None:
-        text = "این جملهٔ اول است. عدد 4.2 را بخوانید. جملهٔ سوم؟ جملهٔ چهارم.\nبند دستی."
-        job = dict(SAMPLE_JOB, transcript=text, status="interrupted")
-        self.assertEqual(whisper_app.markdown_for(job),
-                         "این جملهٔ اول است. عدد 4.2 را بخوانید. جملهٔ سوم؟\n\nجملهٔ چهارم.\n\nبند دستی.\n")
+        text = 'این جملهٔ اول است. عدد 4.2 را بخوانید. جملهٔ سوم؟ جملهٔ چهارم. «جملهٔ پنجم.» جملهٔ ششم.\nبند دستی.'
+        job = dict(SAMPLE_JOB, edited_text=text, status="interrupted")
+        self.assertEqual(
+            whisper_app.markdown_for(job),
+            'این جملهٔ اول است. عدد 4.2 را بخوانید. جملهٔ سوم؟ جملهٔ چهارم. «جملهٔ پنجم.»\n\nجملهٔ ششم.\n\nبند دستی.\n',
+        )
 
     def test_unknown_model_is_rejected(self) -> None:
         response = self.client.post(
@@ -199,6 +204,87 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(self.client.delete(f"/api/jobs/{first}").status_code, 204)
                 self.assertEqual([item["id"] for item in self.client.get("/api/history").json], [second])
                 self.assertFalse((root / first).exists())
+
+    def test_names_and_model_metadata_stay_separate_for_the_same_uploaded_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.multiple(whisper_app, PRODUCT_HOME=str(root), USER_ROOT=root, JOBS_DIR=root,
+                               VIEW_FILE=root / "workspace.json", jobs={}),
+                patch.object(whisper_app.executor, "submit"),
+                patch.object(whisper_app, "model_is_available", return_value=True),
+            ):
+                ids = []
+                for model, seconds in (("nava-ct2", 6.25), ("givia-persian-turbo", 2.12)):
+                    response = self.client.post("/api/batches", data={
+                        "model": model, "files": [(BytesIO(b"same audio"), "same.wav")],
+                    })
+                    self.assertEqual(response.status_code, 202)
+                    job_id = response.json["jobs"][0]["id"]
+                    ids.append(job_id)
+                    whisper_app.update_job(job_id, status="completed", transcript=f"Text from {model}",
+                                           transcription_seconds=seconds)
+                first, second = ids
+                self.assertEqual(self.client.get("/api/system").json["pending_title"]["id"], first)
+                url = f"/api/history/{first}/title"
+                self.assertEqual(self.client.put(url, json={"title": "a\nb"}).status_code, 400)
+                named = self.client.put(url, json={"title": " First result "}).json
+                self.assertEqual(named["title"], "First result")
+                self.assertEqual(named["pending_title"]["id"], second)
+                default = self.client.put(f"/api/history/{second}/title", json={"title": ""}).json
+                self.assertEqual(default, {"title": "same.wav", "pending_title": None})
+                whisper_app.jobs.clear()
+                whisper_app.load_saved_jobs()
+                history = {item["id"]: item for item in self.client.get("/api/history").json}
+                self.assertEqual([history[id_]["title"] for id_ in ids], ["First result", "same.wav"])
+                self.assertEqual([history[id_]["model_label"] for id_ in ids], ["نوا", "جیوا"])
+                self.assertEqual([history[id_]["transcription_seconds"] for id_ in ids], [6.25, 2.12])
+                self.assertEqual(self.client.get(f"/api/jobs/{first}").json["original_name"], "same.wav")
+                self.assertIn('"First result.md"',
+                              self.client.get(f"/api/jobs/{first}/download/md").headers["Content-Disposition"])
+
+    def test_edits_persist_and_drive_all_downloads_without_touching_original(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job = dict(SAMPLE_JOB, history_title="گزارش جلسه")
+            job_id = job["id"]
+            url = f"/api/jobs/{job_id}"
+            with patch.multiple(whisper_app, JOBS_DIR=root, jobs={job_id: job}):
+                (root / job_id).mkdir()
+                text = "گزارش اصلاح‌شده (Word 42)\n\nEnglish paragraph"
+                change = {"text": text, "revision": 0}
+                self.assertEqual(self.client.put(f"{url}/transcript", json=change).json["revision"], 1)
+                self.assertEqual(self.client.put(f"{url}/transcript", json=change).json["revision"], 1)
+                self.assertEqual(self.client.put(f"{url}/transcript", json=dict(change, text="stale")).status_code, 409)
+                self.assertEqual(job["transcript"], SAMPLE_JOB["transcript"])
+                self.assertEqual(job["segments"], SAMPLE_JOB["segments"])
+                whisper_app.jobs.clear()
+                whisper_app.load_saved_jobs()
+                self.assertEqual(self.client.get(url).json["transcript"], text)
+                responses = {extension: self.client.get(f"{url}/download/{extension}")
+                             for extension in ("md", "pdf", "docx")}
+                for extension, response in responses.items():
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn(f"گزارش جلسه.{extension}", unquote(response.headers["Content-Disposition"]))
+                self.assertEqual(responses["md"].get_data(as_text=True), text + "\n")
+                self.assertTrue(responses["pdf"].data.startswith(b"%PDF"))
+                self.assertEqual(responses["docx"].mimetype, whisper_app.DOCX_MIME)
+                with ZipFile(BytesIO(responses["docx"].data)) as document:
+                    self.assertIsNone(document.testzip())
+                    body = ET.fromstring(document.read("word/document.xml"))
+                ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+                paragraphs = body.findall("w:body/w:p", ns)
+                self.assertEqual(["".join(node.itertext()) for node in paragraphs], text.split("\n\n"))
+                for paragraph in paragraphs:
+                    self.assertIsNotNone(paragraph.find("w:pPr/w:bidi", ns))
+                    self.assertEqual(paragraph.find("w:pPr/w:jc", ns).get(f"{{{ns['w']}}}val"), "right")
+                    properties = paragraph.find("w:r/w:rPr", ns)
+                    self.assertEqual(set(properties.find("w:rFonts", ns).attrib.values()), {"B Lotus"})
+                    self.assertEqual(properties.find("w:sz", ns).get(f"{{{ns['w']}}}val"), "28")
+                    self.assertEqual(properties.find("w:szCs", ns).get(f"{{{ns['w']}}}val"), "28")
+                self.assertEqual(self.client.put(f"{url}/transcript", json={"text": "", "revision": 1}).status_code, 200)
+                self.assertEqual(self.client.get(url).json["transcript"], "")
+                self.assertEqual(self.client.get(f"{url}/download/md").data, b"")
 
     def test_cancel_keeps_all_finished_segments_and_distinguishes_no_text(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

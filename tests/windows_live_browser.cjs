@@ -45,9 +45,15 @@ async function verify() {
     await page.getByRole("button", { name: "بستن تنظیمات" }).click();
 
     await page.locator("#open-live").click();
+    if (await page.locator("#live-model-next").count()) {
+      await page.locator("#live-model").selectOption(model);
+      await page.locator("#live-model-next").click();
+    }
     await page.locator("#live-device").waitFor();
     assert.ok(await page.locator("#live-device option").count() >= 1);
-    if (await page.locator("#live-model-control").isVisible()) await page.locator("#live-model").selectOption(model);
+    if (!await page.locator("#live-model-next").count() && await page.locator("#live-model-control").isVisible()) {
+      await page.locator("#live-model").selectOption(model);
+    }
     assert.equal(await page.locator("#live-model").inputValue(), model);
     await page.locator("#live-start").click();
     await page.locator("#live-meter.has-signal").waitFor();

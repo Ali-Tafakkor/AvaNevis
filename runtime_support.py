@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import ctypes
 import errno
 import json
@@ -19,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import support_diagnostics as diagnostics
 
 MIB = 1024 * 1024
 LIVE_CHUNK_BYTES = 4 * 16000 * 2
@@ -32,8 +34,11 @@ GIVIA_V5_PACKAGE = "givia-v5"
 TARANEH_MODEL_KEY = "taraneh"
 NEMOTRON_MODEL_KEY = "nemotron"
 LOMBALO_MODEL_KEY = "lombalo"
-LIVE_MODELS = (SHENAVA_MODEL_KEY, NEMOTRON_MODEL_KEY)
+LIVE_MODELS = (SHENAVA_MODEL_KEY, NEMOTRON_MODEL_KEY, TINYASR_MODEL_KEY)
 TINYASR_MODELS = {TINYASR_MODEL_KEY, LOMBALO_MODEL_KEY}
+TINYASR_RUNTIME = Path(__file__).resolve().parent / "tinyasr-runtime"
+COMPUTE_MODES = ("auto", "gpu", "cpu")
+WAVE_MODES = ("auto", "off")
 # Keep schema-1 reports compatible with the deployed intake's model allowlist.
 REPORT_MODELS = {"nava-ct2", GIVIA_MODEL_KEY, SHENAVA_MODEL_KEY}
 MODELS = REPORT_MODELS | TINYASR_MODELS | {TARANEH_MODEL_KEY, NEMOTRON_MODEL_KEY}
@@ -117,27 +122,38 @@ def thread_limit(system: dict) -> int:
 
 
 def goya_limits(system: dict) -> dict[str, int]:
+    ram = system.get("ram_mib", 8192)
+    cpus = system["logical_cpus"]
+    beam = 1 if cpus <= 2 else 2 if cpus <= 4 else 4 if cpus <= 8 or ram < 3072 else 8
+    return {"threads": min(thread_limit(system), 16 if ram >= 3072 else 6), "beam": beam}
+
+
+def goya_runtime_limits(system: dict, *, manual=False) -> dict[str, int]:
+    limits = goya_limits(system)
     available = system.get("available_mib", 2048)
     available = min(available, system.get("commit_available_mib", available))
-    cpus = system["logical_cpus"]
     if available < 768:
         return {"threads": 1, "beam": 1}
     if available < 1536:
-        return {"threads": min(3, thread_limit(system)), "beam": 1 if cpus <= 2 else 2}
-    cap = min(thread_limit(system), 16 if available >= 3072 else 6)
-    beam = 1 if cpus <= 2 else 2 if cpus <= 4 else 4 if cpus <= 8 or available < 3072 else 8
-    return {"threads": cap, "beam": beam}
+        return {"threads": min(3, limits["threads"]), "beam": min(2, limits["beam"])}
+    if not manual and available < 3072:
+        return {"threads": min(6, limits["threads"]), "beam": min(4, limits["beam"])}
+    return limits
 
 
 def goya_profile(root: Path, system: dict) -> dict:
     limits = goya_limits(system)
+    automatic_limits = goya_runtime_limits(system)
+    manual_limits = goya_runtime_limits(system, manual=True)
     saved = read_json(root / "goya-performance.json")
-    automatic = {"threads": min(4, limits["threads"], recommendation(system)), "beam": max(1, limits["beam"] // 2)}
+    automatic = {"threads": min(4, automatic_limits["threads"], recommendation(system)),
+                 "beam": max(1, automatic_limits["beam"] // 2)}
     profile = {}
     for field, limit in limits.items():
         preference = saved.get(field)
         choice = min(preference, limit) if type(preference) is int and preference > 0 else 0
-        profile[field] = {"choice": choice, "limit": limit, "auto": automatic[field], "effective": choice or automatic[field]}
+        effective = min(choice, manual_limits[field]) if choice else automatic[field]
+        profile[field] = {"choice": choice, "limit": limit, "auto": automatic[field], "effective": effective}
     return profile
 
 
@@ -177,6 +193,10 @@ def fault_location(error: Exception) -> dict:
     return {}
 
 
+class ReportRejected(Exception):
+    """The inbox received the request and rejected the full report."""
+
+
 class Reports:
     def __init__(self, root: Path, base: Path, version: str) -> None:
         self.root = root
@@ -186,11 +206,49 @@ class Reports:
         self.endpoint = report_endpoint(base)
         self.lock = threading.RLock()
 
+    def remember(self, group, data):
+        types = {"conversions": "conversion", "activity": "activity"}
+        rule = diagnostics.SCHEMA["objects"]["details"][group]
+        item = diagnostics.sanitize({"at": diagnostics.timestamp(), **data}, types[group])
+        if item is None:
+            return
+        path = self.folder / "activity.json"
+        try:
+            with self.lock:
+                journal = read_json(path)
+                previous = diagnostics.sanitize(journal.get(group), rule) or []
+                # Lifecycle events can repeat when a dialog retries the same action.
+                if group == "activity" and previous and previous[0] == item:
+                    return
+                journal[group] = [item, *previous][:rule["max"]]
+                write_json(path, journal)
+        except OSError:
+            pass
+
+    def event(self, area, event, phase, **fields):
+        self.remember("activity", dict(area=area, event=event, phase=phase, **fields))
+
+    def report_details(self, *, hardware=False, include_active=True):
+        details = read_json(self.folder / "activity.json")
+        if include_active:
+            active = read_json(self.folder / "active.json").get("diagnostic_conversion")
+            if active:
+                details["active_conversion"] = active
+        if hardware:
+            details["machine"] = diagnostics.machine_details()
+        return diagnostics.sanitize(details, "details")
+
     def record(self, code: str, phase: str, context: dict | None = None, exit_code: int | None = None) -> dict | None:
         try:
             context = context or {}
             values = resources(self.root)
             with self.lock:
+                interrupted_run = context.get("diagnostic_conversion") if code in {"engine_exit", "interrupted"} else None
+                if isinstance(interrupted_run, dict):
+                    self.remember("conversions", {
+                        **interrupted_run, "at": diagnostics.timestamp(),
+                        "status": "interrupted", "error": code, "last_phase": phase,
+                    })
                 files = sorted(self.pending.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
                 model = context.get("model")
                 if not isinstance(model, str) or model not in REPORT_MODELS:
@@ -208,6 +266,11 @@ class Reports:
                     "phase": phase if phase in PHASES else "request",
                     **values,
                 }
+                details = self.report_details(hardware=code == "manual_report", include_active=not interrupted_run)
+                if activity := diagnostics.sanitize(context.get("active_activity"), "activity"):
+                    details["activity"] = [activity, *details.get("activity", [])][:18]
+                if details:
+                    report.update(schema=2, details=details)
                 if model:
                     report["model"] = model
                 if device in {"cpu", "cuda"}:
@@ -263,6 +326,8 @@ class Reports:
 
         try:
             response = httpx.post(self.endpoint, json=report, timeout=8.0, follow_redirects=False)
+            if report.get("schema") == 2 and response.status_code in {400, 413}:
+                raise ReportRejected()
             return response.status_code in (200, 201, 202) and response.json().get("id") == report["id"]
         except (httpx.HTTPError, ValueError, AttributeError):
             return False
@@ -296,6 +361,60 @@ def effective_threads(root: Path, system: dict | None = None) -> int:
     if re.fullmatch(r"[0-9]{1,2}", override) and int(override):
         return min(int(override), system["logical_cpus"])
     return recommendation(system)
+
+
+def compute_mode(root: Path) -> str:
+    mode = read_json(root / "performance.json").get("compute")
+    return mode if mode in COMPUTE_MODES else "auto"
+
+
+def wave_mode(root: Path) -> str:
+    mode = read_json(root / "performance.json").get("wave")
+    return mode if mode in WAVE_MODES else "auto"
+
+
+def has_gpu_package() -> bool:
+    return (TINYASR_RUNTIME / "tinyasr.dll").is_file() and (TINYASR_RUNTIME / "projection.cso").is_file()
+
+
+def has_nvidia_driver() -> bool:
+    windows = os.environ.get("SystemRoot")
+    return os.name == "nt" and bool(windows) and (Path(windows) / "System32" / "nvcuda.dll").is_file()
+
+
+def tinyasr_events(payload, stop, on_wait, mode, *, live=None):
+    """Try compatible backends without replaying audio already consumed from a microphone."""
+    backends = []
+    # The accelerator handles full-context projections. Use the CPU for low-latency
+    # live previews by default and honor an explicit preference for the GPU.
+    if (mode == "gpu" or (mode == "auto" and live is None)) and has_gpu_package():
+        if has_nvidia_driver() and (TINYASR_RUNTIME / "projection.ptx").is_file():
+            backends.append("cuda")
+        backends.append("direct3d")
+    if (TINYASR_RUNTIME / "tinyasr.dll").is_file():
+        backends.append("native")
+    backends.append("wasm")
+    for backend in backends:
+        if stop.is_set():
+            return
+        yield {"kind": "backend", "backend": backend}
+        loaded = False
+        try:
+            with contextlib.closing(worker_events(
+                {**payload, "backend": backend, "automatic": mode == "auto"}, stop, on_wait,
+                timeout=60 if backend in {"cuda", "direct3d"} else 600,
+                **({"live": live} if live is not None else {}),
+            )) as events:
+                for event in events:
+                    loaded |= event["kind"] == "loaded"
+                    yield event
+            return
+        except WorkerFailure as error:
+            if ((live is not None and loaded) or backend == "wasm"
+                    or error.code in {"media_error", "disk_full"} or stop.is_set()):
+                raise
+            yield {"kind": "fallback", "backend": backend, "code": error.code, "phase": error.phase,
+                   "exit_code": error.exit_code, "location": error.location}
 
 
 def child_command(module: str) -> list[str]:

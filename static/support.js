@@ -51,9 +51,12 @@
     timeLabel.textContent = timeLabel.hidden ? "" : `زمان ثبت گزارش: ${reportTime.format(recorded)}`;
     get("fault-guidance").textContent = guidance;
     get("fault-guidance").hidden = !guidance;
+    const scope = report.details
+      ? "گزارش شامل مشخصات سخت‌افزار، اطلاعات فنی حداکثر سه تبدیل آخر و رویدادهای اخیر برنامه است. فایل صوتی، نام فایل و متن تبدیل در گزارش درج نمی‌شوند."
+      : "فایل صوتی، نام فایل و متن تبدیل در گزارش درج نمی‌شوند.";
     get("fault-consent").textContent = online
-      ? `آیا مایلید گزارش فنی زیر به ${destination} ارسال شود؟ گزارش شامل فایل صوتی، نام فایل یا متن تبدیل نیست.`
-      : "می‌توانید گزارش فنی را ذخیره و برای پشتیبانی بفرستید. دریافت آنلاین در این نسخه تنظیم نشده است.";
+      ? `گزارش پس از تأیید شما به ${destination} ارسال می‌شود. ${scope}`
+      : `${scope} می‌توانید گزارش را ذخیره و برای پشتیبانی بفرستید.`;
     get("fault-preview").textContent = JSON.stringify(report, null, 2);
     get("fault-feedback").textContent = "";
     get("fault-file").href = `/api/reports/${report.id}/download`;

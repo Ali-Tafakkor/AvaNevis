@@ -41,8 +41,6 @@ const elements = {
   audio: $("#result-audio"),
   video: $("#result-video"),
   mediaDownload: $("#media-download"),
-  downloadPdf: $("#download-pdf"),
-  downloadMd: $("#download-md"),
   copy: $("#copy-button"),
   saveText: $("#save-text"),
   copyFeedback: $("#copy-feedback"),
@@ -51,6 +49,8 @@ const elements = {
   errorMessage: $("#error-message"),
 };
 
+const downloads = { pdf: $("#download-pdf"), md: $("#download-md"), docx: $("#download-docx") };
+const transcriptEdits = new Map();
 const selectedFiles = [];
 const queueRows = new Map();
 const persianDigits = new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 0 });
@@ -76,6 +76,9 @@ let preferredResultId = null;
 let pollTimer = null;
 let systemTimer = null;
 let systemRequest;
+const resultNameDialog = $("#result-name-dialog");
+const namedResults = new Set();
+let pendingTitle;
 
 function formatBytes(bytes) {
   if (!bytes) return "۰ بایت";
@@ -92,6 +95,156 @@ function formatDuration(seconds) {
   const s = value % 60;
   const raw = h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
   return raw.replace(/\d/g, (digit) => "۰۱۲۳۴۵۶۷۸۹"[Number(digit)]);
+}
+
+function conversionMetadata(result) {
+  const seconds = result.transcription_seconds;
+  const time = typeof seconds === "number" && Number.isFinite(seconds)
+    ? (seconds < 60 ? `${new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 2 }).format(seconds)} ثانیه`
+      : formatDuration(seconds))
+    : null;
+  return [result.model_label, time && `زمان تبدیل ${time}`].filter(Boolean).join(" · ");
+}
+
+async function saveTranscript(id) {
+  const edit = transcriptEdits.get(id);
+  if (!edit) return;
+  clearTimeout(edit.timer);
+  while (edit.request || edit.saved !== edit.value) {
+    if (!edit.request) {
+      const text = edit.value;
+      edit.request = (async () => {
+        const response = await fetch(`/api/jobs/${id}/transcript`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, revision: edit.revision }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || "ویرایش متن ذخیره نشد. دوباره تلاش کنید.");
+        edit.saved = text;
+        edit.revision = data.revision;
+        if (displayedResult?.id === id) {
+          displayedResult.transcript = text;
+          displayedResult.edit_revision = data.revision;
+          if (elements.saveText && !displayedResult.history_saved_at && data.history_saved_at) {
+            displayedResult.history_saved_at = data.history_saved_at;
+            elements.saveText.disabled = true;
+            elements.saveText.textContent = "در تاریخچه ذخیره شد";
+            window.dispatchEvent(new Event("history-changed"));
+          }
+        }
+      })().finally(() => { edit.request = null; });
+    }
+    await edit.request;
+  }
+}
+
+elements.transcript.addEventListener("input", () => {
+  const result = displayedResult;
+  if (!result) return;
+  const edit = transcriptEdits.get(result.id) || {
+    saved: result.transcript || "", revision: result.edit_revision || 0,
+  };
+  edit.value = elements.transcript.value;
+  transcriptEdits.set(result.id, edit);
+  elements.copy.disabled = edit.value === "";
+  if (elements.saveText) elements.saveText.disabled = !edit.value.trim() || Boolean(result.history_saved_at);
+  setMessage(elements.copyFeedback, "");
+  clearTimeout(edit.timer);
+  edit.timer = setTimeout(() => {
+    saveTranscript(result.id).catch(error => {
+      if (displayedResult?.id === result.id) setMessage(elements.copyFeedback, error.message);
+    });
+  }, 400);
+});
+
+for (const link of Object.values(downloads)) {
+  link.addEventListener("click", async event => {
+    const result = displayedResult;
+    const edit = transcriptEdits.get(result?.id);
+    if (!edit || (edit.saved === edit.value && !edit.request)) return;
+    event.preventDefault();
+    const url = link.href;
+    try {
+      await saveTranscript(result.id);
+      if (displayedResult?.id !== result.id) return;
+      const file = document.createElement("a");
+      file.href = url;
+      file.download = "";
+      file.click();
+      setMessage(elements.copyFeedback, "");
+    } catch (error) {
+      if (displayedResult?.id === result.id) setMessage(elements.copyFeedback, error.message);
+    }
+  });
+}
+
+function showResultName() {
+  if (!resultNameDialog || !pendingTitle || document.hidden || $("dialog[open]")) return;
+  const job = pendingTitle;
+  pendingTitle = null;
+  resultNameDialog.dataset.jobId = job.id;
+  $("#result-name-details").textContent = [job.original_name, conversionMetadata(job)].filter(Boolean).join(" · ");
+  const input = $("#result-name-input");
+  input.value = "";
+  input.placeholder = job.original_name;
+  setMessage($("#result-name-error"), "");
+  resultNameDialog.showModal();
+}
+
+function offerResultName(job) {
+  if (!resultNameDialog || !job || namedResults.has(job.id) || resultNameDialog.dataset.jobId === job.id) return;
+  pendingTitle = job;
+  showResultName();
+}
+
+if (resultNameDialog) {
+  const form = $("#result-name-form");
+  const input = $("#result-name-input");
+  const error = $("#result-name-error");
+  let saving = false;
+
+  async function saveName(title) {
+    if (saving || !resultNameDialog.open) return;
+    saving = true;
+    const jobId = resultNameDialog.dataset.jobId;
+    const controls = [...form.elements];
+    controls.forEach(control => { control.disabled = true; });
+    try {
+      const response = await fetch(`/api/history/${jobId}/title`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok && response.status !== 404) throw new Error(result.error || "نام متن ذخیره نشد. دوباره تلاش کنید.");
+      namedResults.add(jobId);
+      if (displayedResult?.id === jobId && result.title) {
+        elements.resultTitle.textContent = result.title;
+      }
+      delete resultNameDialog.dataset.jobId;
+      resultNameDialog.close();
+      offerResultName(result.pending_title);
+      window.dispatchEvent(new Event("history-changed"));
+    } catch (failure) {
+      setMessage(error, failure.message);
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+      saving = false;
+    }
+  }
+
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    saveName(input.value);
+  });
+  $("#result-name-default").addEventListener("click", () => saveName(""));
+  resultNameDialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    saveName("");
+  });
+  document.addEventListener("close", showResultName, true);
+  document.addEventListener("visibilitychange", showResultName);
 }
 
 function formatEta(seconds) {
@@ -346,20 +499,34 @@ async function showResult(job, navigate = false) {
     displayedResult = result;
     elements.resultStatus.textContent = result.status === "completed" ? "تکمیل شد" : "متن ناتمام";
     if (retryResult) retryResult.hidden = !result.can_retry;
-    elements.resultTitle.textContent = result.original_name;
-    elements.transcript.textContent = result.transcript || "متنی در فایل تشخیص داده نشد.";
+    elements.resultTitle.textContent = result.history_title || result.original_name;
+    const edit = transcriptEdits.get(result.id);
+    if (edit && (edit.saved !== edit.value || edit.revision >= (result.edit_revision || 0))) {
+      elements.transcript.value = edit.value;
+    } else {
+      transcriptEdits.delete(result.id);
+      elements.transcript.value = result.transcript || "";
+    }
     const probability = result.language_probability
       ? ` · اطمینان زبان ${persianDigits.format(Math.round(result.language_probability * 100))}٪`
       : "";
     const language = languageNames[result.detected_language] || result.detected_language || "نامشخص";
-    elements.resultMeta.textContent = `مدل: ${result.model_label} · زبان: ${language} · مدت فایل ${formatDuration(result.duration_seconds)} · زمان پردازش ${formatDuration(result.transcription_seconds)}${probability}`;
-    elements.copy.disabled = !result.transcript;
+    const devices = {
+      cuda: "گرافیک + پردازنده (CUDA)",
+      direct3d: "گرافیک + پردازنده (Direct3D)",
+      cpu: "پردازنده",
+      cpu_fallback: "پردازنده (ادامهٔ خودکار)",
+    };
+    const device = Object.hasOwn(devices, result.inference_device) ? ` · ${devices[result.inference_device]}` : "";
+    elements.resultMeta.textContent = `مدل: ${result.model_label} · زبان: ${language} · مدت فایل ${formatDuration(result.duration_seconds)} · زمان پردازش ${formatDuration(result.transcription_seconds)}${probability}${device}`;
+    elements.copy.disabled = !elements.transcript.value;
     if (elements.saveText) {
-      elements.saveText.disabled = !result.transcript || Boolean(result.history_saved_at);
+      elements.saveText.disabled = !elements.transcript.value.trim() || Boolean(result.history_saved_at);
       elements.saveText.textContent = result.history_saved_at ? "در تاریخچه ذخیره شد" : "ذخیرهٔ متن";
     }
-    elements.downloadPdf.href = `/api/jobs/${result.id}/download/pdf`;
-    elements.downloadMd.href = `/api/jobs/${result.id}/download/md`;
+    Object.entries(downloads).forEach(([format, link]) => {
+      link.href = `/api/jobs/${result.id}/download/${format}`;
+    });
     showMedia(result);
     elements.resultCard.hidden = false;
     if (navigate) elements.resultCard.scrollIntoView({ block: "nearest" });
@@ -373,11 +540,13 @@ async function showResult(job, navigate = false) {
 async function retryResultFile(id, button) {
   button.disabled = true;
   try {
+    await saveTranscript(id);
     const response = await fetch(`/api/jobs/${id}/retry`, { method: "POST" });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       throw new Error(data.error || "شروع دوباره انجام نشد.");
     }
+    transcriptEdits.delete(id);
     const job = await response.json();
     if (job.batch_id && job.batch_id !== batchId) {
       navigateToBatch(job.batch_id);
@@ -396,6 +565,7 @@ async function retryResultFile(id, button) {
 }
 
 function renderBatch(batch) {
+  offerResultName(batch.pending_title);
   const { jobs } = batch;
   const present = new Set(jobs.map((job) => job.id));
   for (const [id, button] of queueRows) {
@@ -597,10 +767,11 @@ elements.cancel.addEventListener("click", async () => {
 
 elements.copy.addEventListener("click", async () => {
   const result = displayedResult;
-  if (!result?.transcript) return;
+  const text = elements.transcript.value;
+  if (!result || !text) return;
   let message = "متن کپی شد.";
   try {
-    await navigator.clipboard.writeText(result.transcript);
+    await navigator.clipboard.writeText(text);
   } catch {
     message = "کپی انجام نشد. متن را انتخاب و دستی کپی کنید.";
   }
@@ -625,6 +796,7 @@ async function refreshSystem() {
     if (!response.ok) throw new Error();
     const data = await response.json();
     if (request.signal.aborted) return;
+    offerResultName(data.pending_title);
     if ($("#history-card") && !batchId && elements.lastBatch.hidden && data.last_batch) {
       elements.lastBatch.href = `?batch=${data.last_batch}`;
       elements.lastBatch.hidden = false;
@@ -682,27 +854,36 @@ if (historyCard) {
         title.type = "button";
         title.className = "text-button history-title";
         title.dir = "auto";
-        title.textContent = result.original_name;
+        title.textContent = result.title || result.original_name;
         title.addEventListener("click", () => {
           if (batchId && !queueRows.has(result.id)) navigateToBatch(null);
           showResult({ ...result, has_partial_text: result.status !== "completed" }, true);
         });
-        const date = document.createElement("small");
-        if (result.history_saved_at) {
-          const savedAt = dates.format(new Date(result.history_saved_at));
-          date.textContent = result.status !== "completed" ? `متن ناتمام · ${savedAt}` : savedAt;
-        }
+        const info = document.createElement("small");
+        const savedAt = result.history_saved_at ? dates.format(new Date(result.history_saved_at)) : "";
+        info.textContent = [conversionMetadata(result), result.status !== "completed" ? "متن ناتمام" : "", savedAt]
+          .filter(Boolean).join(" · ");
+        const entry = document.createElement("div");
+        entry.className = "history-entry";
+        const source = document.createElement("small");
+        source.className = "history-source";
+        const filename = document.createElement("bdi");
+        filename.textContent = result.original_name;
+        source.append("فایل اصلی ", filename);
+        entry.append(title, source, info);
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "text-button danger";
         remove.textContent = "حذف این فایل";
-        remove.setAttribute("aria-label", `حذف این فایل از تاریخچه: ${result.original_name}`);
+        remove.setAttribute("aria-label", `حذف این فایل از تاریخچه: ${title.textContent}`);
         remove.addEventListener("click", async () => {
-          if (!await window.confirmAction(`متن «${result.original_name}» و فایل اصلی آن در صورت وجود برای همیشه حذف شوند؟`, "حذف این فایل")) return;
+          if (!await window.confirmAction(`متن «${title.textContent}» و فایل اصلی آن در صورت وجود برای همیشه حذف شوند؟`, "حذف این فایل")) return;
           try {
             if (displayedResult?.id === result.id) unloadMedia();
             const response = await fetch(`/api/jobs/${result.id}`, { method: "DELETE" });
             if (!response.ok) throw new Error();
+            clearTimeout(transcriptEdits.get(result.id)?.timer);
+            transcriptEdits.delete(result.id);
             if (queueRows.has(result.id) && queueRows.size > 1) navigateToBatch(batchId);
             else if (selectedResultId === result.id || queueRows.has(result.id)) navigateToBatch(null);
             loadHistory();
@@ -710,7 +891,7 @@ if (historyCard) {
             historyStatus.textContent = "حذف متن انجام نشد. دوباره تلاش کنید.";
           }
         });
-        row.append(title, date, remove);
+        row.append(entry, remove);
         historyList.append(row);
       }
     } catch {
@@ -721,9 +902,10 @@ if (historyCard) {
   window.addEventListener("history-changed", () => { if (historyCard.open) loadHistory(); });
   elements.saveText.addEventListener("click", async () => {
     const result = displayedResult;
-    if (!result?.transcript || elements.saveText.disabled) return;
+    if (!result || elements.saveText.disabled) return;
     elements.saveText.disabled = true;
     try {
+      await saveTranscript(result.id);
       const response = await fetch(`/api/history/${result.id}`, { method: "PUT" });
       if (!response.ok) throw new Error();
       if (displayedResult?.id === result.id) {
@@ -778,6 +960,7 @@ if (historyCard) {
     }
     exitButton.disabled = exitYes.disabled = true;
     try {
+      await Promise.all([...transcriptEdits.keys()].map(saveTranscript));
       const response = await fetch("/api/exit", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ confirmed }),
@@ -794,8 +977,8 @@ if (historyCard) {
         window.close();
         showProductMessage("برنامه بسته شد. این زبانه را می‌توانید ببندید.");
       }
-    } catch {
-      showProductMessage("ارتباط با برنامه برقرار نشد.");
+    } catch (error) {
+      showProductMessage(error.message || "ارتباط با برنامه برقرار نشد.");
     } finally {
       exitButton.disabled = exitYes.disabled = false;
     }

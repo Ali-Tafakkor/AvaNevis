@@ -6,6 +6,8 @@
 
 ## دانلود و شروع
 
+- [پیش‌انتشار Pilot ۱٫۹٫۴](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/v1.9.4)
+
 - [انتشارهای آوانویس](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases)
 - [نصب‌کنندهٔ ۱٫۸٫۰ ویندوز ۶۴بیتی](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/v1.8.0/AvaNevis-1.8.0-Windows-x64-Setup.exe)
 - [یادداشت‌های انتشار و چک‌سام SHA-256](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/v1.8.0)

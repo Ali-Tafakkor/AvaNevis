@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -16,6 +17,7 @@ import httpx
 from runtime_support import (
     GIVIA_MODEL_KEY, GIVIA_V5_PACKAGE, LOMBALO_MODEL_KEY, NEMOTRON_MODEL_KEY,
     SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_ARABIC_PACKAGE, TINYASR_MODEL_KEY,
+    fault_code,
 )
 
 logger = logging.getLogger(__name__)
@@ -185,10 +187,11 @@ def verify_file(path: Path, size: int, sha256: str) -> bool:
 
 
 class ModelSetup:
-    def __init__(self, paths: dict[str, Path], validate, legacy_root: Path | None = None):
+    def __init__(self, paths: dict[str, Path], validate, legacy_root: Path | None = None, diagnostic=None):
         self.paths = paths
         self.validate = validate
         self.legacy_root = legacy_root
+        self.diagnostic = diagnostic
         self.lock = threading.Lock()
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-setup")
         self.requested_action = None
@@ -198,6 +201,34 @@ class ModelSetup:
     def status(self):
         with self.lock:
             return dict(self.state)
+
+    def diagnostic_fields(self, state=None):
+        state = self.status() if state is None else state
+        return dict(model=state["key"], source=state["source"],
+                    received_mib=state["received"] // BLOCK, total_mib=state["total"] // BLOCK)
+
+    def report(self, event, phase, *, started=None, error=None, state=None):
+        if not self.diagnostic:
+            return
+        fields = self.diagnostic_fields(state)
+        if started is not None:
+            fields["elapsed_ms"] = (time.monotonic_ns() - started) // 1_000_000
+        if isinstance(error, str):
+            fields["error"] = error
+        elif isinstance(error, httpx.HTTPStatusError):
+            fields.update(error="http_status", http_status=error.response.status_code)
+        elif isinstance(error, httpx.HTTPError):
+            fields["error"] = "network"
+        elif isinstance(error, SourceUnavailable):
+            fields["error"] = "unavailable"
+        elif error is not None:
+            code = fault_code(error, "setup")
+            fields["error"] = (
+                code if code in {"disk_full", "low_memory"} else
+                "model_error" if phase == "verify" else
+                "io_error" if isinstance(error, OSError) else "invalid_package"
+            )
+        self.diagnostic("model_setup", event, phase, **fields)
 
     def update(self, **changes):
         with self.lock:
@@ -223,10 +254,13 @@ class ModelSetup:
                 return
             elif action == "cancel" and state in {"paused", "error"}:
                 self.finish_interruption("cancel", self.staging_directory(key))
+                if self.diagnostic:
+                    self.diagnostic("model_setup", self.state["state"] if self.state["state"] == "cancelled" else "failed",
+                                    "transfer", model=key, source=source)
                 return
             else:
                 raise SetupError("این گزینه در وضعیت فعلی دانلود در دسترس نیست.")
-        self.start(key, source)
+        self.start(key, source, resuming=True)
 
     def staging_directory(self, key):
         target = self.paths[key]
@@ -284,7 +318,7 @@ class ModelSetup:
             for key, info in CATALOG.items() if key in self.paths
         }
 
-    def start(self, key, source, upload=None):
+    def start(self, key, source, upload=None, *, resuming=False):
         if key not in self.paths or key not in CATALOG or source not in DOWNLOAD_SOURCES | {"nearby", "upload", "legacy"}:
             raise SetupError("بستهٔ مدل معتبر نیست.")
         archive = self.nearby(key) if source == "nearby" else None
@@ -306,8 +340,11 @@ class ModelSetup:
             self.requested_action = None
             self.state.update(state="working", key=key, source=source, progress=0, action=None,
                               received=0, total=0 if source == "github" else size,
-                              retryable=True, message="در حال آماده‌سازی مدل…")
+                              diagnostic_phase="transfer", retryable=True, message="در حال آماده‌سازی مدل…")
 
+        started = time.monotonic_ns()
+        self.report("resumed" if resuming else "started", "transfer")
+        out_of_space = False
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             staging = self.staging_directory(key)
@@ -315,27 +352,31 @@ class ModelSetup:
             downloaded = sum(min((staging / name).stat().st_size, length)
                              for name, (length, _) in info["files"].items() if (staging / name).is_file())
             if shutil.disk_usage(target.parent).free < size - downloaded + HEADROOM + (size if upload else 0):
+                out_of_space = True
                 raise SetupError("فضای آزاد کافی نیست. فضای دیسک را آزاد کنید و دوباره تلاش کنید.")
             if upload:
                 archive = target.parent / f".{target.name}.upload.zip"
                 upload.save(archive)
-            self.worker.submit(self.install, key, target, staging, archive, legacy, upload is not None, source)
+            self.worker.submit(self.install, key, target, staging, archive, legacy, upload is not None, source, started)
         except Exception as exc:
             if upload and archive is not None:
                 archive.unlink(missing_ok=True)
             message = str(exc) if isinstance(exc, SetupError) else "ذخیرهٔ بسته انجام نشد. فضای آزاد دیسک را بررسی کنید."
             self.update(state="error", message=message)
+            self.report("failed", "transfer", started=started, error="disk_full" if out_of_space else exc)
             if not isinstance(exc, SetupError):
                 logger.exception("Could not stage model package")
             raise SetupError(message) from exc
 
-    def install(self, key, target, staging, archive, legacy, uploaded, source):
+    def install(self, key, target, staging, archive, legacy, uploaded, source, started):
         info = CATALOG[key]
         total = sum(size for size, _ in info["files"].values())
         completed = 0
         copying = archive is not None or legacy is not None
         verifying_runtime = False
         downloaded_archive = None
+        phase = "transfer"
+        diagnostic_error = None
 
         def report(received):
             self.check_transfer()
@@ -382,21 +423,25 @@ class ModelSetup:
                     if downloaded_archive is None:
                         report(completed)
             verifying_runtime = True
-            self.update(message="در حال بررسی اجرای مدل روی این رایانه…")
+            phase = "verify"
+            self.update(diagnostic_phase=phase, message="در حال بررسی اجرای مدل روی این رایانه…")
             self.validate(staging, key)
             with self.lock:
                 if self.requested_action is not None:
                     raise TransferInterrupted()
+                phase = "install"
                 for cached_archive in staging.glob(".github-*.zip.part"):
                     cached_archive.unlink()
                 staging.rename(target)
-                self.state.update(state="ready", progress=100, message="مدل آماده است.")
+                self.state.update(state="ready", progress=100, diagnostic_phase=phase, message="مدل آماده است.")
+                outcome = dict(self.state)
         except Exception as exc:
             with self.lock:
                 if self.requested_action is not None:
                     self.finish_interruption(self.requested_action, staging)
                     self.requested_action = None
                 else:
+                    diagnostic_error = exc
                     if not isinstance(exc, (SetupError, httpx.HTTPError)):
                         logger.exception("Model preparation failed from %s", source)
                     if isinstance(exc, SetupError):
@@ -420,9 +465,13 @@ class ModelSetup:
                         except OSError:
                             logger.warning("Could not remove invalid GitHub archive")
                     self.state.update(state="error", action=None, retryable=not unavailable, message=message)
+                outcome = dict(self.state)
         finally:
             if uploaded:
                 archive.unlink(missing_ok=True)
+        status = outcome["state"]
+        event = "completed" if status == "ready" else status if status in {"paused", "cancelled"} else "failed"
+        self.report(event, phase, started=started, error=diagnostic_error, state=outcome)
 
     def download_github(self, client, info, staging):
         headers = {"X-GitHub-Api-Version": "2022-11-28", "Accept": "application/vnd.github+json"}

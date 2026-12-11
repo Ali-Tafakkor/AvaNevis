@@ -6,6 +6,16 @@ Worker با نام `avanevis-report-intake` و پایگاه `avanevis-reports` �
 
 گزارش دستی آوانویس از ۱٫۶٫۳ با کد `manual_report` ثبت می‌شود. نظرات و پیشنهادات از ۱٫۶٫۴ با کد `feedback` و فیلد `message` تا سقف ۵۰۰ نویسه ثبت می‌شوند. برای پذیرش هر دو، نسخهٔ فعلی `intake.mjs` را روی Worker مستقر کنید. هر دو نوع گزارش از همان مسیر به همان جدول خصوصی `reports` می‌رسند.
 
+از ۱٫۹٫۱، قالب ۲ حداکثر سه تبدیل اخیر، تبدیل در حال اجرا در صورت وجود و حداکثر ۱۸ رویداد فنی بخش‌های برنامه را در `details` نگه می‌دارد. مسیر اجرایی، آزمون انتخاب موتور، زمان‌های مراحل، خطای بازگشت، مصرف حافظه و مشخصات سخت‌افزاری موجود در همان پیش‌نمایش دیده می‌شوند. نام فایل، مسیر، ضبط، متن، شناسهٔ میکروفون و پیام خام خطا جزو قالب نیستند. گزارش دست‌نخورده پس از تأیید ارسال می‌شود. در صورت رد درخواست، همان گزارش محلی برای ذخیره یا تلاش دوباره می‌ماند.
+
+قالب ۲ با استقرار Worker و فایل `diagnostics-schema.json` فعال می‌شود. گزارش‌های قالب ۱ و نظرات همچنان پذیرفته می‌شوند و جدول D1 نیاز به مهاجرت ندارد. `GET /v1/capabilities` نسخه‌های قابل‌پذیرش را بدون ثبت گزارش برمی‌گرداند. برای استقرار از ویرایشگر وب، فایل سنجیده‌شدهٔ تک‌ماژولی را از دستور زیر بسازید.
+
+```powershell
+npx esbuild support/intake.mjs --bundle --platform=browser --target=es2022 --format=esm --outfile=tmp/worker.mjs
+```
+
+استقرار `025b1716` قالب‌های ۱ و ۲ را روی نشانی موجود فعال کرد. پس از استقرار، پاسخ ۲۰۱ و بازگشت شناسه برای یک گزارش ساختگی کامل در همان صندوق تأیید شد. گزارش آزمایش با نسخهٔ `0.0.0` قابل تشخیص است.
+
 از ۱٫۷٫۱، گزارش‌های گرافیک می‌توانند فیلد اختیاری `graphics` داشته باشند. این فیلد شامل وضعیت و مرحلهٔ آزمون، علت دسته‌بندی‌شده، نام کارت NVIDIA، نسخهٔ درایور، حافظهٔ گرافیکی، نوع پردازش و زمان‌های موجود CPU و CUDA است. گزارش خروج غیرمنتظره می‌تواند مرحلهٔ آخر و کد خروج را هم داشته باشد. در گزارش دستی، آخرین سنجش ثبت‌شده یا نتیجهٔ تشخیص اولیه درج می‌شود. گزارش گرافیک فقط داده‌های فنی پیش‌نمایش‌شده را ارسال می‌کند. اگر Worker قدیمی قالب جدید را با پاسخ ۴۰۰ رد کند، کلاینت همان اطلاعات و همان شناسه را در پیام ماشین‌خوان با پیشوند `gpu-diagnostic:` می‌فرستد. در صورت نیاز به رعایت سقف پیام، شمارهٔ خط و نام فایل کد از نسخهٔ فشرده کنار گذاشته می‌شوند. Worker تازه قالب‌های قدیمی را هم می‌پذیرد و جدول D1 به مهاجرت نیاز ندارد.
 
 حذف زمان‌بندی‌شده در استقرار فعلی فعال نیست. فعال‌سازی پاک‌سازی روزانهٔ گزارش‌های قدیمی‌تر از ۳۰ روز به تأیید مالک نیاز دارد.
@@ -24,6 +34,24 @@ npx wrangler deploy
 
 ```powershell
 npx wrangler d1 execute avanevis-reports --remote --command "SELECT received_at, body FROM reports ORDER BY received_at DESC LIMIT 20;"
+```
+
+برای دیدن تبدیل‌ها به‌صورت ردیف‌های جدا، این پرس‌وجو را در کنسول D1 اجرا کنید.
+
+```sql
+SELECT reports.received_at,
+       json_extract(reports.body, '$.version') AS version,
+       json_extract(run.value, '$.at') AS started_at,
+       json_extract(run.value, '$.model') AS model,
+       json_extract(run.value, '$.input') AS input,
+       json_extract(run.value, '$.device') AS device,
+       json_extract(run.value, '$.status') AS status,
+       json_extract(run.value, '$.elapsed_ms') AS elapsed_ms,
+       json_extract(run.value, '$.audio_ms') AS audio_ms,
+       json_extract(run.value, '$.attempts') AS attempts
+FROM reports, json_each(reports.body, '$.details.conversions') AS run
+ORDER BY reports.received_at DESC, run.key
+LIMIT 30;
 ```
 
 برای مرور خطاهای گرافیکی می‌توانید این پرس‌وجو را در کنسول D1 اجرا کنید.

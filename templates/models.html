@@ -92,7 +92,7 @@
               </div>
               {% endfor %}
               <div class="goya-setting-status">
-                <p id="goya-effective" class="field-hint">اجرای بعدی با {{ goya_profile.threads.effective }} رشته و Beam {{ goya_profile.beam.effective }}.</p>
+                <p id="goya-effective" class="field-hint">اجرای بعدی با {{ goya_profile.threads.effective }} رشته و Beam {{ goya_profile.beam.effective }}.{% if goya_profile.threads.choice > goya_profile.threads.effective or goya_profile.beam.choice > goya_profile.beam.effective %} حافظهٔ آزاد کم است و تنظیم انتخابی موقتاً محدود می‌شود.{% endif %}</p>
                 <p id="goya-status" class="field-hint" role="status"></p>
               </div>
             </div>
@@ -129,8 +129,33 @@
     <p id="support-feedback" role="status"></p>
   </details>
 
+  <details class="sidebar-details" id="appearance-settings">
+    <summary>ظاهر برنامه</summary>
+    <div class="hardware-compute">
+      <label for="wave-mode">موج پس‌زمینه</label>
+      <select id="wave-mode" aria-describedby="wave-hint wave-status">
+        <option value="auto" {% if wave_mode == 'auto' %}selected{% endif %}>خودکار</option>
+        <option value="off" {% if wave_mode == 'off' %}selected{% endif %}>خاموش</option>
+      </select>
+      <p id="wave-hint" class="field-hint">در حالت خودکار، اگر نمایش موج باعث کندی پیوسته شود، پس‌زمینه ثابت می‌شود.</p>
+      <p id="wave-status" role="status"></p>
+    </div>
+  </details>
+
   <details class="sidebar-details">
     <summary>تنظیمات سخت‌افزار</summary>
+    {% if gpu_compute %}
+    <div class="hardware-compute">
+      <label for="compute-mode">روش پردازش گویا و رسا</label>
+      <select id="compute-mode" aria-describedby="compute-hint compute-status">
+        <option value="auto" {% if compute_mode == 'auto' %}selected{% endif %}>خودکار (انتخاب مسیر سریع‌تر)</option>
+        <option value="gpu" {% if compute_mode == 'gpu' %}selected{% endif %}>اولویت با گرافیک</option>
+        <option value="cpu" {% if compute_mode == 'cpu' %}selected{% endif %}>فقط پردازنده</option>
+      </select>
+      <p id="compute-hint">حالت خودکار سرعت گرافیک و پردازنده را روی قسمت کوتاهی از فایل می‌سنجد. اگر گرافیک قابل استفاده نباشد، تبدیل با پردازنده انجام می‌شود.</p>
+      <p id="compute-status" role="status"></p>
+    </div>
+    {% endif %}
     <label for="cpu-threads">تعداد رشته‌های پردازنده برای مدل</label>
     <select id="cpu-threads" aria-describedby="cpu-thread-hint cpu-thread-status">
       <option value="0" {% if not cpu_thread_choice %}selected{% endif %}>خودکار</option>

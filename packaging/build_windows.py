@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 from model_setup import CATALOG, TINYASR_RUNTIME_REVISION, verify_file
 from windows_update import installed_changes
 
-VERSION = "1.8.0"
+VERSION = "1.9.4"
 WEBVIEW2_SDK = "1.0.3912.50"
 WEBVIEW2_SHA256 = "8dd696301d8e5ad8389f26b636329bbf35754b793974e82168b1f6dda234eb07"
 MODELS = {"nava-ct2": "nava-ct2", "givia-persian-turbo": "faster-whisper-large-v3-turbo-persian"}
@@ -117,7 +117,7 @@ def stage_tinyasr(stage: Path) -> None:
 
 
 def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: str | None = None,
-                  pilot: bool = False) -> None:
+                  pilot: bool = False, tinyasr_native: Path | None = None) -> None:
     if not installed_changes(ROOT, version):
         raise SystemExit(f"Add user-facing changes for {version} to release_notes.json before building.")
     shutil.copy2(ROOT / "release_notes.json", stage)
@@ -126,10 +126,14 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: s
     (runtime / "python313._pth").write_text("python313.zip\n.\n..\n..\\libraries\n", encoding="ascii")
     for source in (ROOT / "app.py", ROOT / "model_setup.py", ROOT / "runtime_support.py",
                    ROOT / "inference_worker.py", ROOT / "tinyasr_engine.py", ROOT / "windows_update.py",
+                   ROOT / "tinyasr_native.py", ROOT / "gpu_projection.py", ROOT / "d3d_projection.py",
+                   ROOT / "cuda_projection.py", ROOT / "support_diagnostics.py",
                    SOURCES / "product_start.py"):
         py_compile.compile(str(source), cfile=str(stage / source.with_suffix(".pyc").name),
                            dfile=source.name, doraise=True)
     (stage / "support.json").write_text(json.dumps({"report_url": report_url}), encoding="utf-8")
+    (stage / "support").mkdir()
+    shutil.copy2(ROOT / "support" / "diagnostics-schema.json", stage / "support")
     shutil.copy2(ROOT / "LICENSE", stage / "AvaNevis-LICENSE.txt")
     shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", stage)
     shutil.copy2(SOURCES / "راهنمای آوانویس.txt", stage)
@@ -138,6 +142,16 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: s
         shutil.copytree(ROOT / folder, stage / folder)
     copy_dependencies(stage / "libraries")
     stage_tinyasr(stage)
+    if tinyasr_native:
+        target = stage / "tinyasr-runtime"
+        for name in ("tinyasr.dll", "projection.cso", "projection.ptx", "projection-sm75.cubin"):
+            shutil.copy2(tinyasr_native / name, target / name)
+        with (target / "SOURCE.txt").open("a", encoding="ascii") as notice:
+            notice.write("AvaNevis encoder adapter and shaders: packaging/tinyasr_cuda in the AvaNevis source.\n")
+        smoke = ("import ctypes, tinyasr_native; "
+                 "engine = ctypes.CDLL(str(tinyasr_native.RUNTIME_DIR / 'tinyasr.dll')); "
+                 "assert engine.tinyasr_version() == 9 and engine.avanevis_set_projection")
+        subprocess.run([str(runtime / "python.exe"), "-B", "-c", smoke], cwd=stage, check=True)
     if crt_dir:
         for item in crt_dir.glob("*.dll"):
             if item.name.startswith(("msvcp140", "vcruntime140", "concrt140")) and "_clr" not in item.name:
@@ -204,6 +218,8 @@ def main():
     parser.add_argument("--report-url", help="HTTPS address of the optional private diagnostic intake.")
     parser.add_argument("--pilot", action="store_true", help="Isolated installer identity for local verification.")
     parser.add_argument("--models", action="store_true", help="Also build optional online-independent model ZIPs.")
+    parser.add_argument("--tinyasr-native", type=Path, required=True,
+                        help="Output folder from packaging/tinyasr_cuda/build.py.")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
         parser.error("--version must be major.minor.patch")
@@ -224,7 +240,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="whisper-build-", dir=work) as build:
         stage = Path(build) / "payload"
         stage.mkdir()
-        stage_program(stage, args.crt_dir, args.version, args.report_url, args.pilot)
+        stage_program(stage, args.crt_dir, args.version, args.report_url, args.pilot, args.tinyasr_native)
         defines = ["/DPilot=1"] if args.pilot else []
         subprocess.run([str(args.iscc.resolve()), "/Qp", *defines, f"/DProductVersion={args.version}",
                         f"/DStage={stage}",

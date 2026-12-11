@@ -18,6 +18,34 @@ STACK_BYTES = 1024 * 1024
 MEMORY_BYTES = 512 * 1024 * 1024
 
 
+def model_files(path: Path, language: str, unpacked: bool):
+    weight_file = "ar.tzf" if language == "ar" else "en-fa.tzf"
+    def contents(name: str) -> bytes:
+        asset = path / name if unpacked else path / f"{name}.gz"
+        with (asset.open("rb") if unpacked else gzip.open(asset, "rb")) as source:
+            return source.read()
+
+    return contents(weight_file), contents("silero_vad.onnx")
+
+
+def word_segment(words):
+    if words:
+        text = " ".join(word["text"] for word in words).strip()
+        if text:
+            return words[0]["start"], words[-1]["end"], text
+    return None
+
+
+def live_word_segment(words):
+    if not words:
+        return None
+    text = "".join(("" if index == 0 or word.get("join") else " ") + word["text"]
+                   for index, word in enumerate(words)).strip()
+    if text:
+        return words[0]["start"], words[-1]["end"], text
+    return None
+
+
 class TinyASR:
     def __init__(self, path: Path, threads: int = 1, beam: int = 1, language: str = "fa", *,
                  unpacked: bool = False) -> None:
@@ -49,14 +77,7 @@ class TinyASR:
         if threads == 1:
             self.memory = self.exports["memory"]
 
-        weight_file = "ar.tzf" if language == "ar" else "en-fa.tzf"
-        def contents(name: str) -> bytes:
-            asset = path / name if unpacked else path / f"{name}.gz"
-            with (asset.open("rb") if unpacked else gzip.open(asset, "rb")) as source:
-                return source.read()
-
-        weights = contents(weight_file)
-        vad = contents("silero_vad.onnx")
+        weights, vad = model_files(path, language, unpacked)
         error_size = 256
         with self.buffer(weights) as model_ptr, self.buffer(vad) as vad_ptr, self.buffer(bytes(error_size)) as error_ptr:
             self.model = self.call("load", model_ptr, len(weights), vad_ptr, len(vad), error_ptr, error_size)
@@ -150,13 +171,29 @@ class TinyASR:
             raise RuntimeError("TinyASR could not open the decoded audio")
         try:
             while pointer := self.call("file_next", handle):
-                words = json.loads(self.read_string(pointer))
-                if words:
-                    text = " ".join(word["text"] for word in words).strip()
-                    if text:
-                        yield words[0]["start"], words[-1]["end"], text
+                if part := word_segment(json.loads(self.read_string(pointer))):
+                    yield part
         finally:
             self.call("file_free", handle)
+
+    @contextmanager
+    def live_session(self):
+        with self.buffer(self.language) as language:
+            handle = self.call("session_new", self.model, language, language, 0, self.beam, 1)
+        if not handle:
+            raise RuntimeError("TinyASR could not start a live session")
+        try:
+            yield handle
+        finally:
+            self.call("session_free", handle)
+
+    def live_events(self, handle, audio=None):
+        if audio is None:
+            pointer = self.call("session_finish", handle)
+        else:
+            with self.buffer(audio.astype("<f4", copy=False).tobytes()) as pcm:
+                pointer = self.call("session_push", handle, pcm, len(audio))
+        return json.loads(self.read_string(pointer))
 
     def close(self) -> None:
         if self.pool:

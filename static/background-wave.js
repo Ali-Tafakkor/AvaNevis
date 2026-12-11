@@ -3,6 +3,8 @@
 
   const palette = ['#081A23', '#0E4D55', '#147878', '#5FA69B', '#B8CEC6', '#F0F0EA'];
   const canvas = document.querySelector('.background-wave');
+  const control = document.querySelector('#wave-mode');
+  const status = document.querySelector('#wave-status');
   const context = canvas.getContext('2d', { alpha: false });
   const glowCanvas = document.createElement('canvas');
   const glow = glowCanvas.getContext('2d');
@@ -31,6 +33,17 @@
   let rampStartSpeed = 1;
   let rampDuration = 0;
   let rampElapsed = 0;
+  let slow = false;
+  let measurementStart;
+  let frames = 0;
+  let delayedFrames = 0;
+  let paints = 0;
+  let expensivePaints = 0;
+  let slowPeriods = 0;
+
+  function showWave() {
+    return canvas.dataset.mode !== 'off' && !slow;
+  }
 
   function makeGrain() {
     const tile = document.createElement('canvas');
@@ -227,11 +240,38 @@
     const target = shenavaActive ? 5 : active ? activeSpeed : 1;
     const distance = advanceSpeed(elapsed, target);
     phase = (phase + TAU * distance / loopDuration) % TAU;
-    if (lastPaint == null || now - lastPaint >= (light ? 50 : 30)) {
+    const paint = lastPaint == null || now - lastPaint >= (light ? 50 : 30);
+    if (paint) {
+      const start = performance.now();
       draw(phase);
+      paints++;
+      if (performance.now() - start > 20) expensivePaints++;
       lastPaint = now;
     }
+    measurementStart ??= now;
+    if (elapsed) {
+      frames++;
+      if (elapsed > 55) delayedFrames++;
+    }
+    if (now - measurementStart >= 2200 && frames >= 5) {
+      const lagging = delayedFrames / frames >= .25 || (paints >= 8 && expensivePaints / paints >= .5);
+      slowPeriods = lagging ? slowPeriods + 1 : 0;
+      measurementStart = now;
+      frames = delayedFrames = paints = expensivePaints = 0;
+      if (slowPeriods >= 2) {
+        slow = true;
+        resize();
+        updateMotion();
+        return;
+      }
+    }
     frame = requestAnimationFrame(animate);
+  }
+
+  function drawStill() {
+    if (!width || !height) return;
+    if (showWave()) draw(reducedMotion.matches ? 0 : phase);
+    else context.drawImage(backdrop, 0, 0, width, height);
   }
 
   function resize() {
@@ -239,32 +279,66 @@
     height = canvas.clientHeight;
     if (!width || !height) return;
     span = Math.min(width, height);
-    const density = light ? 1 : Math.min(devicePixelRatio || 1, Math.sqrt(12_000_000 / (width * height)));
+    const density = light || !showWave() ? 1 : Math.min(devicePixelRatio || 1, Math.sqrt(12_000_000 / (width * height)));
     canvas.width = Math.round(width * density);
     canvas.height = Math.round(height * density);
     context.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
-    glowCanvas.width = Math.ceil(canvas.width * glowScale);
-    glowCanvas.height = Math.ceil(canvas.height * glowScale);
-    glow.setTransform(glowCanvas.width / width, 0, 0, glowCanvas.height / height, 0, 0);
-    glow.lineJoin = 'round';
-    glow.lineCap = 'round';
+    glowCanvas.width = showWave() ? Math.ceil(canvas.width * glowScale) : 1;
+    glowCanvas.height = showWave() ? Math.ceil(canvas.height * glowScale) : 1;
+    if (showWave()) {
+      glow.setTransform(glowCanvas.width / width, 0, 0, glowCanvas.height / height, 0, 0);
+      glow.lineJoin = 'round';
+      glow.lineCap = 'round';
+    }
     paintBackdrop();
-    draw(reducedMotion.matches ? 0 : phase);
+    drawStill();
   }
 
   function updateMotion() {
     cancelAnimationFrame(frame);
     lastFrame = lastPaint = undefined;
+    measurementStart = undefined;
+    frames = delayedFrames = paints = expensivePaints = slowPeriods = 0;
+    const motion = canvas.dataset.mode === 'off' ? 'off' : slow ? 'slow' : reducedMotion.matches ? 'reduced' : 'active';
+    canvas.dataset.motion = motion;
+    if (status) {
+      status.textContent = {
+        off: 'موج خاموش است.',
+        slow: 'برای جلوگیری از کندی، موج در این نشست متوقف شد.',
+        reduced: 'به‌دلیل تنظیم کاهش حرکت دستگاه، موج ثابت است.',
+      }[motion] || '';
+    }
     if (document.hidden) return;
-    if (reducedMotion.matches) draw(0);
+    if (motion !== 'active') drawStill();
     else frame = requestAnimationFrame(animate);
   }
+
+  control?.addEventListener('change', async () => {
+    control.disabled = true;
+    try {
+      const response = await fetch('/api/hardware/wave', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wave: control.value }),
+      });
+      if (!response.ok) throw new Error();
+      canvas.dataset.mode = control.value;
+      slow = false;
+      resize();
+      updateMotion();
+    } catch {
+      control.value = canvas.dataset.mode;
+      status.textContent = 'تنظیم موج ذخیره نشد. دوباره تلاش کنید.';
+    } finally {
+      control.disabled = false;
+    }
+  });
 
   const ornament = new Image();
   ornament.addEventListener('load', () => {
     pattern = recolorPattern(ornament);
     paintBackdrop();
-    draw(reducedMotion.matches ? 0 : phase);
+    drawStill();
   });
   ornament.src = canvas.dataset.pattern;
   addEventListener('resize', resize);

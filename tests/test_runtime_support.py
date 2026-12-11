@@ -38,10 +38,24 @@ class RuntimeSupportTests(unittest.TestCase):
         with patch.object(runtime, "resources", return_value=low):
             limited = self.client.get(url).json
             self.assertEqual((limited["threads"]["effective"], limited["beam"]["effective"]), (1, 1))
+            self.assertEqual([limited[field]["choice"] for field in ("threads", "beam")], [10, 8])
+            self.assertEqual([limited[field]["limit"] for field in ("threads", "beam")], [14, 8])
+        with patch.object(runtime, "resources", return_value={**ample, "available_mib": 2350}):
+            moderate = self.client.put(url, json={"threads": 14, "beam": 8}).json
+            self.assertEqual([moderate[field]["effective"] for field in ("threads", "beam")], [14, 8])
+            self.client.put(url, json={"threads": 10})
         with patch.object(runtime, "resources", return_value=ample):
             self.assertEqual(self.client.get(url).json, manual)
             reset = self.client.put(url, json={"beam": 0}).json
             self.assertEqual((reset["threads"]["effective"], reset["beam"]["effective"]), (10, 4))
+
+    def test_wave_preference_preserves_other_settings(self):
+        runtime.write_json(self.root / "performance.json", {"threads": 4, "compute": "cpu"})
+        self.assertEqual(runtime.wave_mode(self.root), "auto")
+        route = "/api/hardware/wave"
+        self.assertEqual(self.client.put(route, json={"wave": "slow"}).status_code, 400)
+        self.assertEqual(self.client.put(route, json={"wave": "off"}).json, {"wave": "off"})
+        self.assertEqual(runtime.read_json(self.root / "performance.json"), {"threads": 4, "compute": "cpu", "wave": "off"})
 
     def test_fails_without_consent_and_preserves_report_when_send_fails(self):
         self.reports.endpoint = "https://support.example/v1/reports"
@@ -174,6 +188,85 @@ class RuntimeSupportTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/performance").status_code, 404)
         self.assertEqual(self.client.post("/api/performance/benchmark").status_code, 404)
 
+    def test_compute_mode_persists_with_cpu_threads(self):
+        route = "/api/hardware/compute"
+        with patch.object(runtime, "has_gpu_package", return_value=True):
+            self.assertEqual(runtime.compute_mode(self.root), "auto")
+            for value in (None, True, "cuda", []):
+                self.assertEqual(self.client.put(route, json={"compute": value}).status_code, 400)
+            for mode in ("gpu", "cpu", "auto"):
+                self.assertEqual(self.client.put(route, json={"compute": mode}).json, {"compute": mode})
+                self.client.put("/api/hardware/threads", json={"threads": 1})
+                self.assertEqual(runtime.compute_mode(self.root), mode)
+            self.assertEqual(runtime.read_json(self.root / "performance.json"), {"compute": "auto", "threads": 1})
+
+    def test_tinyasr_retries_on_cpu_after_a_gpu_worker_exit(self):
+        def finish_or_crash(payload, *_args, **_kwargs):
+            yield {"kind": "loaded"}
+            yield {"kind": "audio", "duration": 8.0}
+            device = payload["backend"]
+            yield {"kind": "segment", "text": device, "start": 0.0, "end": 4.0}
+            if device == "direct3d":
+                raise runtime.WorkerFailure("worker_exit", "transcribe")
+            yield {"kind": "done", "duration": 8.0}
+
+        key = runtime.TINYASR_MODEL_KEY
+        spec = {"label": "گویا", "short_label": "گویا", "path": self.root, "forced_language": None}
+        with (
+            patch.object(app.executor, "submit"),
+            patch.object(app, "model_is_available", return_value=True),
+            patch.dict(app.MODEL_SPECS, {key: spec}),
+        ):
+            batch = self.client.post("/api/batches", data={
+                "model": key, "language": "fa", "files": (BytesIO(b"audio"), "sample.wav"),
+            }).json
+        job = batch["jobs"][0]["id"]
+        with (
+            patch.object(runtime, "has_gpu_package", return_value=True),
+            patch.object(runtime, "has_nvidia_driver", return_value=False),
+            patch.object(runtime, "TINYASR_RUNTIME", self.root),
+            patch.object(runtime, "worker_events", side_effect=finish_or_crash) as worker,
+            patch.dict(app.MODEL_SPECS, {key: spec}),
+            patch.dict(app.model_paths, {key: self.root}),
+        ):
+            (self.root / "tinyasr.dll").touch()
+            app.run_transcription(job)
+        self.assertEqual([call.args[0]["backend"] for call in worker.call_args_list], ["direct3d", "native"])
+        result = self.client.get(f"/api/jobs/{job}").json
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["transcript"], "native")
+        self.assertEqual(result["inference_device"], "cpu_fallback")
+        trace = self.client.post("/api/reports/manual").json["report"]["details"]["conversions"][0]
+        self.assertEqual(trace["device"], "cpu_fallback")
+        self.assertEqual([attempt["status"] for attempt in trace["attempts"]], ["fallback", "completed"])
+        self.assertEqual(trace["attempts"][0]["error"], "worker_exit")
+
+    def test_manual_report_includes_three_runs_and_other_activity_without_private_data(self):
+        for duration in range(1, 5):
+            self.reports.remember("conversions", {
+                "model": runtime.TINYASR_MODEL_KEY, "input": "file", "status": "completed", "audio_ms": duration,
+                "filename": "private.wav", "transcript": "Private text", "attempts": [
+                    {"backend": "direct3d", "device": "direct3d", "elapsed_ms": 400, "path": "Private path"},
+                ],
+            })
+        self.reports.event("model_setup", "failed", "transfer", source="github", error="network", url="unsafe")
+        self.client.post("/api/live/diagnostics", json={
+            "event": "failed", "phase": "permission", "error": "permission_denied", "device_id": "private",
+        })
+        report = self.client.post("/api/reports/manual").json["report"]
+        self.assertEqual(report["schema"], 2)
+        details = report["details"]
+        self.assertEqual([run["audio_ms"] for run in details["conversions"]], [4, 3, 2])
+        self.assertEqual({event["area"] for event in details["activity"]}, {"microphone", "model_setup"})
+        self.assertTrue(all(word.lower() not in json.dumps(details).lower() for word in ("Private", "unsafe", "device_id")))
+        self.reports.endpoint = "https://support.example/v1/reports"
+        report_url = f"/api/reports/{report['id']}"
+        with patch("httpx.post", return_value=Mock(status_code=400)) as sender:
+            response = self.client.post(report_url, json={"action": "send", "confirmed": True})
+            self.assertEqual(response.status_code, 502)
+            sender.assert_called_once()
+        self.assertEqual(self.client.get(report_url + "/download").json, report)
+
     def test_supervisor_reports_interruption_only_with_active_conversion(self):
         marker = self.reports.folder / "session.json"
         active = self.reports.folder / "active.json"
@@ -245,6 +338,28 @@ class RuntimeSupportTests(unittest.TestCase):
             self.assertEqual(job["status"], "interrupted")
             self.assertEqual(job["transcript"], "first sentence last phrase")
             self.assertEqual(self.client.get("/api/history").json[0]["id"], job_id)
+
+    def test_goya_live_requires_pilot_and_waits_for_model_before_reading_audio(self):
+        key = runtime.TINYASR_MODEL_KEY
+        spec = {key: {"label": "گویا", "path": self.root}}
+        request = {"model": key, "language": "en"}
+        with patch.dict(app.MODEL_SPECS, spec), patch.object(app.executor, "submit"), \
+                patch.object(app, "model_is_available", return_value=True) as available:
+            with patch.dict(os.environ, AVANEVIS_PILOT="0"):
+                self.assertEqual(self.client.post("/api/live", json=request).status_code, 400)
+            with patch.dict(os.environ, AVANEVIS_PILOT="1"):
+                self.assertEqual(self.client.post("/api/live", json={**request, "language": "invalid"}).status_code, 400)
+                response = self.client.post("/api/live", json=request)
+            self.assertEqual(response.status_code, 201)
+            available.assert_called_once_with(key, "en")
+            job_id = response.json["id"]
+            self.assertEqual(app.jobs[job_id]["requested_language"], "en")
+            url = f"/api/live/{job_id}/chunks/0"
+            self.assertEqual(self.client.put(url, data=b"ab", content_type="application/octet-stream").status_code, 409)
+            self.assertEqual(app.jobs[job_id]["live_input"].next_index, 0)
+            app.update_job(job_id, status="transcribing")
+            self.assertEqual(self.client.put(url, data=b"ab", content_type="application/octet-stream").status_code, 204)
+            self.assertEqual(app.jobs[job_id]["live_input"].received, 2)
 
 
 if __name__ == "__main__":

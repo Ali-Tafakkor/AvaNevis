@@ -1,3 +1,5 @@
+import diagnostics from "./diagnostics-schema.json" with { type: "json" };
+
 const codes = new Set([
   "worker_exit", "engine_exit", "interrupted", "desktop_error", "webview_error",
   "low_memory", "disk_full", "media_error", "model_error", "gpu_error", "slow_operation", "unexpected_error",
@@ -12,7 +14,7 @@ const numbers = [
   "windows_build", "threads", "duration_seconds", "processed_seconds", "min_available_mib", "line",
 ];
 const baseFields = ["schema", "id", "version", "at", "code", "phase"];
-const fields = new Set([...baseFields, "model", "device", "exit_code", "source", "graphics", ...numbers]);
+const fields = new Set([...baseFields, "model", "device", "exit_code", "source", "graphics", "details", ...numbers]);
 const feedbackFields = new Set([...baseFields, "message"]);
 const graphicsChoices = {
   stage: ["probe", "load", "inference", "cleanup", "compare"],
@@ -45,17 +47,41 @@ function validGraphics(graphics) {
     && graphicsNumbers.every((key) => !(key in graphics) || boundedInteger(graphics[key]));
 }
 
+const diagnosticPatterns = {
+  hardware_name: /^[A-Za-z0-9][A-Za-z0-9 .&+()_\-]{0,95}$/,
+  timestamp: /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00$/,
+  hex_code: /^[A-F0-9]{8}$/,
+};
+
+function validDiagnostic(value, rule) {
+  if (typeof rule === "object") {
+    return Array.isArray(value) && value.length <= rule.max && value.every(item => validDiagnostic(item, rule.items));
+  }
+  if (Object.hasOwn(diagnostics.objects, rule)) {
+    const fields = diagnostics.objects[rule];
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+      && (diagnostics.required[rule] || []).every(key => Object.hasOwn(value, key))
+      && Object.entries(value).every(([key, item]) => Object.hasOwn(fields, key) && validDiagnostic(item, fields[key]));
+  }
+  if (rule === "number") return Number.isSafeInteger(value) && value >= 0 && value <= 2_147_483_647;
+  if (Object.hasOwn(diagnosticPatterns, rule)) {
+    return typeof value === "string" && !/[\r\n]/.test(value) && diagnosticPatterns[rule].test(value);
+  }
+  return diagnostics.enums[rule].includes(value);
+}
+
 function valid(report) {
-  if (!report || typeof report !== "object" || report.schema !== 1 || !matches(report.id, /^[a-f0-9]{32}$/)
+  if (!report || typeof report !== "object" || ![1, 2].includes(report.schema) || !matches(report.id, /^[a-f0-9]{32}$/)
     || !matches(report.version, /^[0-9.]{1,24}$/)
     || !matches(report.at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$/)
     || !codes.has(report.code) || !phases.has(report.phase)) return false;
   if (report.code === "feedback") {
-    return report.phase === "request" && Object.keys(report).every((key) => feedbackFields.has(key))
+    return report.schema === 1 && report.phase === "request" && Object.keys(report).every((key) => feedbackFields.has(key))
       && typeof report.message === "string" && Boolean(report.message.trim())
       && [...report.message].length <= 500 && !/[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]/u.test(report.message);
   }
   return Object.keys(report).every((key) => fields.has(key))
+    && (report.schema === 1 ? !("details" in report) : validDiagnostic(report.details, "details"))
     && (!("model" in report) || models.has(report.model))
     && (!("device" in report) || ["cpu", "cuda"].includes(report.device))
     && (!("exit_code" in report) || matches(report.exit_code, /^[0-9A-F]{8}$/))
@@ -65,7 +91,7 @@ function valid(report) {
 }
 
 async function readBody(request) {
-  const bytes = new Uint8Array(4096);
+  const bytes = new Uint8Array(24 * 1024);
   let size = 0;
   if (!request.body) return null;
   const reader = request.body.getReader();
@@ -84,7 +110,11 @@ async function readBody(request) {
 
 export default {
   async fetch(request, env) {
-    if (new URL(request.url).pathname !== "/v1/reports" || request.method !== "POST") {
+    const path = new URL(request.url).pathname;
+    if (path === "/v1/capabilities" && request.method === "GET") {
+      return Response.json({ report_schemas: [1, 2] }, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (path !== "/v1/reports" || request.method !== "POST") {
       return new Response(null, { status: 404 });
     }
     if (!(request.headers.get("Content-Type") || "").toLowerCase().startsWith("application/json")) {

@@ -9,11 +9,13 @@ import sys
 import threading
 import time
 import wave
+from contextlib import nullcontext
 from pathlib import Path
 
+from support_diagnostics import peak_working_set_mib
 from runtime_support import (
     GIVIA_V5_PACKAGE, LIVE_CHUNK_BYTES, LIVE_MODELS, LOMBALO_MODEL_KEY, NEMOTRON_MODEL_KEY,
-    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_MODELS, fault_code, fault_location,
+    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_MODEL_KEY, TINYASR_MODELS, fault_code, fault_location,
 )
 
 
@@ -25,6 +27,14 @@ NEMOTRON_CHUNK_SAMPLES = 1120 * SAMPLE_RATE // 1000
 
 def emit(kind: str, **fields) -> None:
     print(json.dumps({"kind": kind, **fields}, ensure_ascii=True), flush=True)
+
+
+def emit_metrics(model, *, memory=False) -> None:
+    values = model.metrics() if hasattr(model, "metrics") else {}
+    if memory and (peak := peak_working_set_mib()) is not None:
+        values["peak_working_set_mib"] = peak
+    if values:
+        emit("metrics", **values)
 
 
 def watch_parent() -> None:
@@ -53,6 +63,13 @@ def load_model(payload: dict):
     key = payload["model"]
     directory = Path(payload["model_path"])
     if key in TINYASR_MODELS:
+        backend = payload.get("backend", "wasm")
+        if backend in {"native", "cuda", "direct3d"}:
+            from tinyasr_native import NativeTinyASR
+
+            return NativeTinyASR(directory, payload["threads"], payload.get("beam", 1),
+                                 payload.get("language", "fa"), unpacked=key == LOMBALO_MODEL_KEY,
+                                 backend=backend, automatic=payload.get("automatic", False))
         from tinyasr_engine import TinyASR
 
         return TinyASR(directory, threads=payload["threads"], beam=payload.get("beam", 1),
@@ -248,6 +265,7 @@ def convert(payload: dict, model, set_phase) -> None:
         streaming = NemotronStream(model) if key == NEMOTRON_MODEL_KEY else None
         prompt = ""
         actual = 0.0
+        device = "cpu"
         for offset, audio in audio_windows(container, stream, window_seconds):
             actual = offset + len(audio) / SAMPLE_RATE
             set_phase("transcribe")
@@ -260,6 +278,8 @@ def convert(payload: dict, model, set_phase) -> None:
             elif key == SHENAVA_MODEL_KEY:
                 parts = shenava_segments(model, audio)
             elif key in TINYASR_MODELS:
+                if hasattr(model, "prepare"):
+                    model.prepare(audio)
                 parts = model.segments(audio)
             elif key == "nava-ct2":
                 parts = nava_segments(model, audio)
@@ -268,11 +288,19 @@ def convert(payload: dict, model, set_phase) -> None:
             else:
                 parts = givia_segments(model, audio, prompt)
             for start, end, text in parts:
+                used = getattr(model, "device", "cpu") if key in TINYASR_MODELS else "cpu"
+                if used != device:
+                    device = used
+                    emit("device", device=device)
                 start = max(0.0, min(start, len(audio) / SAMPLE_RATE))
                 end = max(start, min(end, len(audio) / SAMPLE_RATE))
                 if text:
                     prompt = (prompt + " " + text)[-160:]
                     emit("segment", start=offset + start, end=offset + end, text=text)
+            if key in TINYASR_MODELS and (used := getattr(model, "device", "cpu")) != device:
+                device = used
+                emit("device", device=device)
+            emit_metrics(model)
             emit("progress", seconds=actual)
             set_phase("decode")
         if not actual:
@@ -280,17 +308,37 @@ def convert(payload: dict, model, set_phase) -> None:
         if streaming:
             set_phase("transcribe")
             emit_segments(streaming.finish())
+        emit_metrics(model, memory=True)
         emit("done", duration=actual)
+
+
+def emit_goya_live(events, duration):
+    from tinyasr_engine import live_word_segment
+
+    for event in events:
+        if event["type"] == "commit":
+            if part := live_word_segment(event["words"]):
+                start, end, text = part
+                start = max(0.0, min(start, duration))
+                emit("segment", start=start, end=max(start, min(end, duration)), text=text)
+        elif event["type"] == "partial":
+            part = live_word_segment(event["open"] + event["tail"])
+            start, end, text = part if part else (duration, duration, "")
+            emit("preview", start=max(0.0, min(start, duration)), end=min(end, duration), text=text)
 
 
 def convert_live(payload: dict, model, set_phase) -> None:
     import numpy as np
 
     samples = 0
-    streaming = NemotronStream(model) if payload["model"] == NEMOTRON_MODEL_KEY else None
-    set_phase("decode")
-    with wave.open(payload["media"], "wb") as recording:
+    key = payload["model"]
+    streaming = NemotronStream(model) if key == NEMOTRON_MODEL_KEY else None
+    goya_session = model.live_session() if key == TINYASR_MODEL_KEY else nullcontext()
+    device = "cpu"
+    with goya_session as goya, wave.open(payload["media"], "wb") as recording:
         recording.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+        emit("loaded")
+        set_phase("decode")
         for line in sys.stdin:
             if not line.strip():
                 emit("heartbeat")
@@ -306,13 +354,24 @@ def convert_live(payload: dict, model, set_phase) -> None:
             if streaming:
                 emit_segments(streaming.accept(audio))
                 emit("preview", start=streaming.start, end=streaming.duration, text=streaming.preview)
+            elif goya is not None:
+                emit_goya_live(model.live_events(goya, audio), samples / SAMPLE_RATE)
+                if (used := getattr(model, "device", "cpu")) != device:
+                    device = used
+                    emit("device", device=device)
             else:
                 emit_segments((offset + start, offset + end, text) for start, end, text in shenava_segments(model, audio))
             emit("progress", seconds=samples / SAMPLE_RATE)
             set_phase("decode")
-    if streaming:
-        set_phase("transcribe")
-        emit_segments(streaming.finish())
+        if streaming:
+            set_phase("transcribe")
+            emit_segments(streaming.finish())
+        elif goya is not None:
+            set_phase("transcribe")
+            emit_goya_live(model.live_events(goya), samples / SAMPLE_RATE)
+            if (used := getattr(model, "device", "cpu")) != device:
+                emit("device", device=used)
+    emit_metrics(model, memory=True)
     emit("done", duration=samples / SAMPLE_RATE)
 
 
@@ -331,14 +390,16 @@ def main() -> None:
     try:
         set_phase(phase)
         model = load_model(payload)
-        emit("loaded")
+        emit_metrics(model)
         if action == "convert":
+            emit("loaded")
             convert(payload, model, set_phase)
         elif action == "live":
             if payload["model"] not in LIVE_MODELS:
                 raise ValueError("Unsupported model for microphone capture")
             convert_live(payload, model, set_phase)
         else:
+            emit("loaded")
             key = payload["model"]
             if key in TINYASR_MODELS | set(LIVE_MODELS):
                 import numpy as np
@@ -355,7 +416,16 @@ def main() -> None:
                     next(shenava_segments(model, silence))
             emit("done")
     except Exception as error:
-        emit("error", code=fault_code(error, phase), location=fault_location(error))
+        from gpu_projection import GpuError
+
+        details = fault_location(error)
+        code = fault_code(error, phase)
+        if isinstance(error, GpuError):
+            code = "gpu_error"
+            details["gpu_reason"] = error.reason
+            if error.status is not None:
+                details["driver_code"] = f"{error.status & 0xFFFFFFFF:08X}"
+        emit("error", code=code, location=details)
     finally:
         if model is not None and payload["model"] in TINYASR_MODELS:
             model.close()
