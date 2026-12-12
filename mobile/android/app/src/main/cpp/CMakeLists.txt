@@ -33,11 +33,17 @@ add_library(tinyasr STATIC IMPORTED)
 set_target_properties(tinyasr PROPERTIES IMPORTED_LOCATION "${RUST_ARCHIVE}")
 add_dependencies(tinyasr tinyasr_build)
 
-add_library(ava_native SHARED ava_native.c)
+add_library(shine SHARED shine/bitstream.c shine/huffman.c shine/l3bitstream.c
+    shine/l3loop.c shine/l3mdct.c shine/l3subband.c shine/layer3.c
+    shine/reservoir.c shine/tables.c)
+target_link_options(shine PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+target_link_libraries(shine PRIVATE m)
+
+add_library(ava_native SHARED ava_native.c mp3_native.c)
 target_include_directories(ava_native PRIVATE "${TINYASR_ROOT}/include")
 target_compile_features(ava_native PRIVATE c_std_11)
 target_compile_options(ava_native PRIVATE -Wall -Wextra -Werror -fvisibility=hidden)
 target_link_options(ava_native PRIVATE
     -Wl,--exclude-libs,ALL -Wl,--no-undefined
     -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
-target_link_libraries(ava_native PRIVATE tinyasr dl log m)
+target_link_libraries(ava_native PRIVATE tinyasr shine dl log m)

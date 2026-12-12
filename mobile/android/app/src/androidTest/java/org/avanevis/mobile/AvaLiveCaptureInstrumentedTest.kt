@@ -1,7 +1,10 @@
 package org.avanevis.mobile
 
 import android.content.Intent
+import android.content.ContextWrapper
 import android.net.Uri
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -13,6 +16,8 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.FutureTask
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -20,6 +25,43 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class AvaLiveCaptureInstrumentedTest {
+    @Test
+    fun migratesLegacyMicrophoneLiveAndImportedSources() {
+        val source = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = java.nio.file.Files.createTempDirectory(source.cacheDir.toPath(), "workspace-v1-").toFile()
+        val context = object : ContextWrapper(source) {
+            override fun getNoBackupFilesDir() = directory
+        }
+        try {
+            val media = File(directory, "media").apply { mkdir() }
+            val microphone = Uri.fromFile(File(media, "microphone.m4a").apply { writeText("audio placeholder") })
+            val live = Uri.fromFile(File(media, "live.wav").apply { writeText("audio placeholder") })
+            val external = Uri.parse("content://example.test/recording.wav")
+            fun queue(id: String, uri: Uri) = JSONObject().put("id", id).put("status", "COMPLETE")
+                .put("source", uri.toString()).put("language", "fa").put("text", "متن")
+            fun history(id: String, title: String, uri: Uri? = null) = JSONObject()
+                .put("id", id).put("title", title).put("originalTitle", "$id.wav").put("text", "متن")
+                .put("createdAt", 123L).put("language", "fa").put("recordingSource", uri?.toString())
+            File(directory, "workspace.json").writeText(JSONObject().put("version", 1)
+                .put("queue", JSONArray().put(queue("microphone", microphone)).put(queue("file", external)))
+                .put("history", JSONArray().put(history("microphone", "نام متن")).put(history("file", "نام فایل"))
+                    .put(history("live", "نام تبدیل زنده", live))).toString())
+            val storage = WorkspaceStorage(context)
+            val saved = storage.read()
+            val transcripts = saved.history.associateBy(Transcript::id)
+            assertEquals(InputKind.MICROPHONE, transcripts.getValue("microphone").kind)
+            assertEquals(InputKind.LIVE, transcripts.getValue("live").kind)
+            assertEquals(InputKind.FILE, transcripts.getValue("file").kind)
+            assertEquals(external, transcripts.getValue("file").recordingSource)
+            assertEquals("نام متن", saved.recordings.single { it.id == "microphone" }.textTitle)
+            assertEquals(2, saved.recordings.size)
+            storage.write(saved)
+            assertEquals(saved, storage.read())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun finishingARecordingKeepsItsTextAndWavInHistoryAndOnScreen() {
         val instrument = InstrumentationRegistry.getInstrumentation()
@@ -70,11 +112,31 @@ class AvaLiveCaptureInstrumentedTest {
                     AppStore.get(context).snapshot().history.any { it.id == id })
             }
             await("saved recording") { onMain { AppStore.get(context).snapshot().liveResult?.id == id } }
+            val wavSource = onMain {
+                val store = AppStore.get(context)
+                assertTrue(store.nameRecording(id, "صدای آزمایشی", "متن آزمایشی"))
+                requireNotNull(store.snapshot().liveResult?.recordingSource)
+            }
+            val mp3 = AudioExport.prepare(context, wavSource, "صدای آزمایشی")
+            assertEquals("audio/mpeg", context.contentResolver.getType(mp3))
+            val extractor = MediaExtractor()
+            try {
+                extractor.setDataSource(context, mp3, emptyMap())
+                val format = extractor.getTrackFormat(0)
+                assertEquals("audio/mpeg", format.getString(MediaFormat.KEY_MIME))
+                assertEquals(16_000, format.getInteger(MediaFormat.KEY_SAMPLE_RATE))
+            } finally {
+                extractor.release()
+            }
             onMain {
                 val root = activity.window.decorView
                 val result = requireNotNull(AppStore.get(context).snapshot().liveResult)
                 val stored = WorkspaceStorage(context).read().history.single { it.id == id }
                 assertEquals(result.text, stored.text)
+                assertEquals(InputKind.LIVE, stored.kind)
+                assertEquals("متن آزمایشی", stored.title)
+                assertEquals("صدای آزمایشی", stored.originalTitle)
+                assertTrue(requireNotNull(stored.durationMillis) > 0)
                 assertTrue(stored.text.contains("fellow Americans", ignoreCase = true))
                 val recording = File(requireNotNull(stored.recordingSource?.path))
                 val header = ByteArray(4)
@@ -82,7 +144,12 @@ class AvaLiveCaptureInstrumentedTest {
                     header.decodeToString() == "RIFF")
                 val viewport = root.findViewById<LiveTranscriptView>(R.id.live_transcript_scroll)
                 assertEquals(stored.text, (viewport.getChildAt(0) as TextView).text.toString())
-                AppStore.get(context).deleteTranscript(id)
+                val store = AppStore.get(context)
+                assertTrue(store.deleteRecordings(setOf(id)))
+                assertTrue(!recording.exists())
+                assertEquals(stored.text, store.snapshot().history.single { it.id == id }.text)
+                assertEquals(null, store.snapshot().history.single { it.id == id }.recordingSource)
+                assertTrue(store.deleteTranscript(id))
             }
         } finally {
             onMain { activity.finish() }

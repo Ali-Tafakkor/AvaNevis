@@ -20,6 +20,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 enum class JobStatus { IMPORTING, WAITING, PROCESSING, COMPLETE, PARTIAL, FAILED }
 
+enum class InputKind(val label: String) {
+    FILE("انتخاب فایل"), MICROPHONE("ضبط صدا"), LIVE("تبدیل در لحظه")
+}
+
+internal data class SavedRecording(
+    val id: String,
+    val source: Uri,
+    val kind: InputKind,
+    val audioTitle: String,
+    val textTitle: String,
+    val createdAt: Long,
+    val durationMillis: Long?,
+)
+
 data class QueueItem(
     val id: String,
     val title: String,
@@ -30,6 +44,8 @@ data class QueueItem(
     internal val source: Uri? = null,
     internal val language: Language? = null,
     internal val elapsedMillis: Long? = null,
+    val kind: InputKind = InputKind.FILE,
+    val durationMillis: Long? = null,
 )
 
 data class Transcript(
@@ -42,6 +58,8 @@ data class Transcript(
     val originalTitle: String = title,
     val elapsedMillis: Long? = null,
     internal val recordingSource: Uri? = null,
+    val kind: InputKind = InputKind.FILE,
+    val durationMillis: Long? = null,
 )
 
 data class ModelStatus(val ready: Boolean, val downloading: Boolean, val progress: Int, val error: String?)
@@ -71,6 +89,7 @@ class AppStore private constructor(private val context: Context) {
     private val saved = storage.read()
     private val queue = saved.queue.toMutableList()
     private val history = saved.history.toMutableList()
+    private val recordings = saved.recordings.toMutableList()
     private val mediaDir = File(context.noBackupFilesDir, "media")
     private val pendingImports = mutableMapOf<String, AtomicBoolean>()
     private var language = saved.language
@@ -82,10 +101,14 @@ class AppStore private constructor(private val context: Context) {
     private var recording: Recording? = null
     private var live: LiveCapture? = null
     private var liveStatus: LiveStatus? = null
+    private var nameLiveResult = false
     private var lastLiveId: String? = null
+    internal var pendingRecordingName: String? = null
+        private set
     internal val diagnostics = MobileDiagnostics(context)
 
     init {
+        recoverRemovedRecordings()
         for ((index, item) in queue.withIndex()) {
             when (item.status) {
                 JobStatus.IMPORTING -> queue[index] = if (item.source == null) {
@@ -184,7 +207,7 @@ class AppStore private constructor(private val context: Context) {
             } catch (_: SecurityException) { false }
             val item = QueueItem(UUID.randomUUID().toString(), "فایل رسانه‌ای", JobStatus.IMPORTING, source = uri.takeIf { persisted })
             val cancelled = AtomicBoolean()
-            queue += item
+            queue.add(0, item)
             pendingImports[item.id] = cancelled
             imports.execute { import(item.id, uri, persisted, cancelled) }
         }
@@ -343,6 +366,8 @@ class AppStore private constructor(private val context: Context) {
         val result = StringBuilder()
         var progress = 0
         var lastSaved = 0L
+        var duration = item.durationMillis
+        var decodedSamples = 0L
         setItem(item.copy(status = JobStatus.PROCESSING, language = language), save = true)
         var outcome = JobStatus.COMPLETE
         var problem: String? = null
@@ -351,6 +376,8 @@ class AppStore private constructor(private val context: Context) {
             val engine = model.open(language, profile.threads)
             try {
                 decoder.process(requireNotNull(item.source), stopped::get) { pcm, processed, expectedMicros ->
+                    if (expectedMicros != null) duration = expectedMicros / 1000
+                    decodedSamples = processed + pcm.size
                     checkCancelled(stopped::get)
                     val beam = InferenceProfile.select(context).beam.coerceAtMost(profile.beam)
                     val session = NativeAva.start(engine, pcm, language.code, beam)
@@ -401,8 +428,11 @@ class AppStore private constructor(private val context: Context) {
             else -> progress
         }
         val elapsed = SystemClock.elapsedRealtime() - started
+        if (duration == null && outcome == JobStatus.COMPLETE && decodedSamples > 0) {
+            duration = decodedSamples * 1000 / AudioDecoder.SAMPLE_RATE
+        }
         val finished = item.copy(status = outcome, progress = finalProgress, text = result.toString(), error = problem,
-            language = language, elapsedMillis = elapsed)
+            language = language, elapsedMillis = elapsed, durationMillis = duration)
         diagnostics.conversion("file", language, outcome, elapsed)
         setItem(finished, save = true)
     }
@@ -410,9 +440,10 @@ class AppStore private constructor(private val context: Context) {
     private fun setItem(state: QueueItem, save: Boolean) = main.post {
         val index = queue.indexOfFirst { it.id == state.id }
         if (index >= 0) {
-            queue[index] = state
+            val retained = state.copy(title = queue[index].title)
+            queue[index] = retained
             if (state.status == JobStatus.COMPLETE || state.status == JobStatus.PARTIAL) {
-                remember(state, state.status == JobStatus.PARTIAL)
+                remember(retained, state.status == JobStatus.PARTIAL)
             }
             if (save) persist()
             notifyListeners()
@@ -424,24 +455,88 @@ class AppStore private constructor(private val context: Context) {
         val existing = history.indexOfFirst { it.id == item.id }
         val created = if (existing < 0) System.currentTimeMillis() else history[existing].createdAt
         val old = history.getOrNull(existing)
-        val value = Transcript(item.id, old?.title ?: item.title, item.text, partial, created, item.language,
-            item.title, item.elapsedMillis, old?.recordingSource)
+        val recording = recordings.firstOrNull { it.id == item.id }
+        val value = Transcript(item.id, old?.title ?: recording?.textTitle ?: item.title, item.text, partial,
+            old?.createdAt ?: recording?.createdAt ?: created, item.language,
+            recording?.audioTitle ?: item.title, item.elapsedMillis, item.source, item.kind, item.durationMillis)
         if (existing < 0) history.add(0, value) else history[existing] = value
     }
 
-    fun deleteTranscript(id: String) {
-        if (live?.id == id) return
-        if (currentRun != null && queue.any { it.id == id }) return
-        val record = history.firstOrNull { it.id == id } ?: return
-        history.remove(record)
-        val index = queue.indexOfFirst { it.id == id }
-        val source = queue.getOrNull(index)?.source
-        if (index >= 0) queue.removeAt(index)
-        persist()
-        releaseSource(source)
-        releaseSource(record.recordingSource)
+    fun deleteTranscript(id: String) = deleteTranscripts(setOf(id))
+
+    fun deleteTranscripts(ids: Set<String>): Boolean {
+        val removed = history.filter { it.id in ids && it.id != live?.id &&
+            (currentRun == null || queue.none { item -> item.id == it.id }) }
+        if (removed.isEmpty()) return false
+        val keys = removed.map(Transcript::id).toSet()
+        val related = queue.filter { it.id in keys }
+        if (!saveWorkspace(queue.filterNot { it.id in keys }, history - removed.toSet(), recordings)) return false
+        (related.map { it.source } + removed.map { it.recordingSource }).toSet().forEach(::releaseSource)
         notifyListeners()
+        return true
     }
+
+    internal fun savedRecordings() = recordings.filter { recordingFile(it.source)?.isFile == true }
+        .sortedByDescending(SavedRecording::createdAt)
+
+    internal fun deleteRecordings(ids: Set<String>): Boolean {
+        if (currentRun != null || live != null || recording != null) return false
+        val selected = savedRecordings().filter { it.id in ids }
+        if (selected.isEmpty()) return false
+        val sources = selected.map(SavedRecording::source).toSet()
+        val newQueue = queue.mapNotNull { item ->
+            if (item.source !in sources) item
+            else if (item.text.isNotBlank()) item.copy(source = null) else null
+        }
+        val newHistory = history.map { if (it.recordingSource in sources) it.copy(recordingSource = null) else it }
+        val moved = mutableListOf<Pair<File, File>>()
+        for (source in sources) {
+            val original = requireNotNull(recordingFile(source))
+            val staged = File(mediaDir, "${original.name}.removed")
+            if (staged.exists() || !original.renameTo(staged)) {
+                moved.forEach { (file, holding) -> holding.renameTo(file) }
+                return false
+            }
+            moved.add(original to staged)
+        }
+        if (!saveWorkspace(newQueue, newHistory, recordings - selected.toSet())) {
+            moved.forEach { (file, holding) -> holding.renameTo(file) }
+            return false
+        }
+        moved.forEach { (_, holding) -> holding.delete() }
+        notifyListeners()
+        return true
+    }
+
+    private fun recoverRemovedRecordings() {
+        val kept = recordings.mapNotNull { recordingFile(it.source)?.name }.toSet()
+        mediaDir.listFiles()?.filter { it.extension == "removed" }?.forEach { staged ->
+            val name = staged.nameWithoutExtension
+            val original = File(mediaDir, name)
+            if (name in kept && !original.exists()) staged.renameTo(original)
+            else staged.delete()
+        }
+    }
+
+    internal fun nameRecording(id: String, audioName: String, textName: String): Boolean {
+        val old = recordings.firstOrNull { it.id == id } ?: return false
+        val audio = audioName.trim().ifBlank { old.audioTitle }
+        val title = textName.trim().ifBlank { old.textTitle }
+        if (!validName(audio) || !validName(title)) return false
+        val next = old.copy(audioTitle = audio, textTitle = title)
+        if (!saveWorkspace(queue.map { if (it.id == id) it.copy(title = audio) else it },
+                history.map { if (it.id == id) it.copy(title = title, originalTitle = audio) else it },
+                recordings.map { if (it.id == id) next else it })) return false
+        dismissRecordingName(id)
+        notifyListeners()
+        return true
+    }
+
+    internal fun dismissRecordingName(id: String) {
+        if (pendingRecordingName == id) pendingRecordingName = null
+    }
+
+    private fun validName(value: String) = value.length <= 100 && value.none(Char::isISOControl)
 
     fun updateTranscript(id: String, text: String) {
         if (text.isBlank()) return
@@ -457,10 +552,11 @@ class AppStore private constructor(private val context: Context) {
     fun renameTranscript(id: String, title: String): Boolean {
         val index = history.indexOfFirst { it.id == id }
         val value = title.trim()
-        if (index < 0 || value.length > 100 || value.any(Char::isISOControl)) return false
+        if (index < 0 || !validName(value)) return false
         val saved = history[index]
-        history[index] = saved.copy(title = value.ifBlank { saved.originalTitle })
-        persist()
+        val titleValue = value.ifBlank { saved.originalTitle }
+        if (!saveWorkspace(queue, history.map { if (it.id == id) it.copy(title = titleValue) else it },
+                recordings.map { if (it.id == id) it.copy(textTitle = titleValue) else it })) return false
         notifyListeners()
         return true
     }
@@ -478,15 +574,16 @@ class AppStore private constructor(private val context: Context) {
         }
         val capture = makeCapture(id, File(mediaDir, "$id.wav"))
         val created = System.currentTimeMillis()
-        val title = "ضبط زنده " + java.text.DateFormat.getDateTimeInstance(3, 3, java.util.Locale.forLanguageTag("fa-IR"))
-            .format(java.util.Date(created))
-        fun saveResult(text: String, partial: Boolean, elapsed: Long?, source: Uri?) {
-            val entry = Transcript(id, title, text, partial, created, target, elapsedMillis = elapsed, recordingSource = source)
+        val title = defaultRecordingName(InputKind.LIVE, created)
+        fun saveResult(text: String, partial: Boolean, elapsed: Long?, source: Uri?, duration: Long? = null) {
+            val entry = Transcript(id, title, text, partial, created, target, elapsedMillis = elapsed,
+                recordingSource = source, kind = InputKind.LIVE, durationMillis = duration)
             val existing = history.indexOfFirst { it.id == id }
             if (existing < 0) history.add(0, entry) else history[existing] = entry
             persist()
         }
         live = capture
+        nameLiveResult = false
         lastLiveId = null
         liveStatus = LiveStatus(id)
         error = null
@@ -509,13 +606,17 @@ class AppStore private constructor(private val context: Context) {
                 val cancelled = capture.action == LiveCapture.Action.CANCEL
                 if (!cancelled && result.samples > 0) {
                     val source = Uri.fromFile(capture.file)
+                    val duration = result.samples.toLong() * 1000 / AudioDecoder.SAMPLE_RATE
+                    recordings.add(0, SavedRecording(id, source, InputKind.LIVE, title, title, created, duration))
+                    if (nameLiveResult) pendingRecordingName = id
                     val text = result.text.ifBlank { liveStatus?.text.orEmpty() }
                     if (text.isBlank()) {
-                        queue += QueueItem(id, title, JobStatus.WAITING, source = source)
+                        queue.add(0, QueueItem(id, title, JobStatus.WAITING, source = source,
+                            kind = InputKind.LIVE, durationMillis = duration))
                         error = "متنی از این ضبط به دست نیامد. صدا در صف تبدیل ذخیره شد."
                         persist()
                     } else {
-                        saveResult(text, result.interrupted || result.text.isBlank(), elapsed, source)
+                        saveResult(text, result.interrupted || result.text.isBlank(), elapsed, source, duration)
                         lastLiveId = id
                     }
                 } else {
@@ -549,17 +650,17 @@ class AppStore private constructor(private val context: Context) {
         notifyListeners()
     }
 
-    fun finishLive(save: Boolean) {
+    fun finishLive(save: Boolean, askForNames: Boolean = false) {
         val capture = live ?: return
         if (liveStatus?.finishing == true) return
+        nameLiveResult = save && askForNames
         capture.action = if (save) LiveCapture.Action.SAVE else LiveCapture.Action.CANCEL
         liveStatus = liveStatus?.copy(finishing = true)
         val visible = liveStatus?.text.orEmpty()
         if (save && visible.isNotBlank() && history.none { it.id == capture.id }) {
             val now = System.currentTimeMillis()
-            val title = "ضبط زنده " + java.text.DateFormat.getDateTimeInstance(3, 3, java.util.Locale.forLanguageTag("fa-IR"))
-                .format(java.util.Date(now))
-            history.add(0, Transcript(capture.id, title, visible, true, now, language))
+            val title = defaultRecordingName(InputKind.LIVE, now)
+            history.add(0, Transcript(capture.id, title, visible, true, now, language, kind = InputKind.LIVE))
             persist()
         }
         notifyListeners()
@@ -572,7 +673,7 @@ class AppStore private constructor(private val context: Context) {
     }
 
     fun startRecording() {
-        if (recording != null || currentRun != null || live != null) return
+        if (recording != null || currentRun != null || live != null || download != null) return
         var pending: MediaRecorder? = null
         var path: File? = null
         error = null
@@ -602,7 +703,7 @@ class AppStore private constructor(private val context: Context) {
             }
             recorder.prepare()
             recorder.start()
-            recording = Recording(id, file, recorder)
+            recording = Recording(id, file, recorder, System.currentTimeMillis(), SystemClock.elapsedRealtime())
         } catch (failure: Exception) {
             Log.w(TAG, "Microphone could not start", failure)
             pending?.release()
@@ -612,7 +713,7 @@ class AppStore private constructor(private val context: Context) {
         notifyListeners()
     }
 
-    fun stopRecording(keep: Boolean, transcribe: Boolean = true) {
+    fun stopRecording(keep: Boolean, transcribe: Boolean = true, askForNames: Boolean = false) {
         val capture = recording ?: return
         recording = null
         var successful = false
@@ -625,16 +726,29 @@ class AppStore private constructor(private val context: Context) {
             capture.recorder.release()
         }
         if (keep && successful) {
-            val label = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT, java.util.Locale.forLanguageTag("fa-IR"))
-                .format(java.util.Date())
-            queue += QueueItem(capture.id, "ضبط میکروفون $label", JobStatus.WAITING, source = Uri.fromFile(capture.file))
+            val duration = (SystemClock.elapsedRealtime() - capture.began).coerceAtLeast(0)
+            val title = defaultRecordingName(InputKind.MICROPHONE, capture.createdAt)
+            val source = Uri.fromFile(capture.file)
+            recordings.add(0, SavedRecording(capture.id, source, InputKind.MICROPHONE, title, title, capture.createdAt, duration))
+            queue.add(0, QueueItem(capture.id, title, JobStatus.WAITING, source = source,
+                kind = InputKind.MICROPHONE, durationMillis = duration))
+            if (askForNames) pendingRecordingName = capture.id
             persist()
         } else {
             capture.file.delete()
             if (keep) error = "زمان ضبط خیلی کوتاه بود یا صدایی ذخیره نشد."
         }
         notifyListeners()
-        if (keep && successful && transcribe) start()
+        if (keep && successful && transcribe && !askForNames) start()
+    }
+
+    internal fun microphoneLevel(): Int = runCatching { recording?.recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
+
+    private fun defaultRecordingName(kind: InputKind, time: Long) = "${kind.label} " +
+        java.text.SimpleDateFormat("yyyy-MM-dd HH-mm-ss", java.util.Locale.ROOT).format(java.util.Date(time))
+
+    private fun recordingFile(uri: Uri): File? = uri.path?.let(::File)?.takeIf {
+        uri.scheme == "file" && it.parentFile == mediaDir
     }
 
     private fun ensureMediaDirectory() {
@@ -642,7 +756,8 @@ class AppStore private constructor(private val context: Context) {
     }
 
     private fun releaseSource(uri: Uri?) {
-        if (uri == null || queue.any { it.source == uri } || history.any { it.recordingSource == uri }) return
+        if (uri == null || queue.any { it.source == uri } || history.any { it.recordingSource == uri } ||
+            recordings.any { it.source == uri }) return
         when (uri.scheme) {
             "content" -> try {
                 context.contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -651,20 +766,41 @@ class AppStore private constructor(private val context: Context) {
         }
     }
 
-    private fun persist() {
-        try {
-            storage.write(WorkspaceStorage.Saved(queue, history, language))
+    private fun persist() = writeWorkspace(queue, history, recordings)
+
+    private fun writeWorkspace(items: List<QueueItem>, entries: List<Transcript>, audio: List<SavedRecording>): Boolean {
+        return try {
+            storage.write(WorkspaceStorage.Saved(items, entries, language, audio))
+            true
         } catch (failure: Exception) {
             Log.w(TAG, "Could not save workspace", failure)
             error = "ذخیرهٔ تغییرات ممکن نبود. فضای آزاد دستگاه را بررسی کنید."
+            false
         }
+    }
+
+    private fun saveWorkspace(items: List<QueueItem>, entries: List<Transcript>, audio: List<SavedRecording>): Boolean {
+        if (!writeWorkspace(items, entries, audio)) return false
+        if (items !== queue) {
+            queue.clear()
+            queue.addAll(items)
+        }
+        if (entries !== history) {
+            history.clear()
+            history.addAll(entries)
+        }
+        if (audio !== recordings) {
+            recordings.clear()
+            recordings.addAll(audio)
+        }
+        return true
     }
 
     private fun notifyListeners() {
         callbacks.toList().forEach { it() }
     }
 
-    private data class Recording(val id: String, val file: File, val recorder: MediaRecorder)
+    private data class Recording(val id: String, val file: File, val recorder: MediaRecorder, val createdAt: Long, val began: Long)
 
     companion object {
         private const val TAG = "AvaNevis"

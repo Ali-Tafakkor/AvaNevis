@@ -1,6 +1,5 @@
 package org.avanevis.mobile
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Canvas
@@ -9,13 +8,11 @@ import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
-import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -232,47 +229,18 @@ private class LineIcon(private val icon: MobileIcon, color: Int, private val siz
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
-internal class AvaWave(context: Context, private val enabled: Boolean, private val onSlow: () -> Unit) : View(context) {
+internal class AvaWave(context: Context) : View(context) {
     private val path = Path()
-    private val visible = Rect()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = context.resources.displayMetrics.density
     }
-    private var speed = 1f
-    private var phase = 0.0
-    private var lastFrame = 0L
-    private var delayedFrames = 0
-    private var slow = false
-    private val power = context.getSystemService(android.os.PowerManager::class.java)
-    var processing = false
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
     override fun onDraw(canvas: Canvas) {
-        val animate = enabled && !slow && !power.isPowerSaveMode && ValueAnimator.areAnimatorsEnabled() && isShown && windowVisibility == VISIBLE &&
-            hasWindowFocus() && getGlobalVisibleRect(visible)
-        if (animate) {
-            val now = SystemClock.uptimeMillis()
-            if (lastFrame != 0L && now - lastFrame > 70L) delayedFrames++ else delayedFrames = 0
-            if (delayedFrames >= 10) {
-                slow = true
-                onSlow()
-            }
-            val elapsed = if (lastFrame == 0L) 0f else (now - lastFrame).coerceAtMost(80L) / 1000f
-            val target = if (processing) 3.7f else 1f
-            val rate = if (processing) 2.7f else 1.35f
-            speed = if (target > speed) (speed + rate * elapsed).coerceAtMost(target)
-                else (speed - rate * elapsed).coerceAtLeast(target)
-            phase = (phase + elapsed * speed * .72) % (2 * PI)
-            lastFrame = now
-            postInvalidateDelayed(32)
-        } else {
-            lastFrame = 0L
-        }
-
         val baseline = height * .59f
         for (index in 0..6) {
             val spacing = height * (.073f + index * .011f)
@@ -285,8 +253,8 @@ internal class AvaWave(context: Context, private val enabled: Boolean, private v
             for (segment in 0..48) {
                 val fraction = segment / 48.0
                 val envelope = sin(fraction * PI).coerceAtLeast(.12)
-                val rhythm = sin(fraction * 12.5 + phase + index * .43) * 1.7 +
-                    sin(fraction * 22 + phase * .72 + index * .20) * .55
+                val rhythm = sin(fraction * 12.5 + index * .43) * 1.7 +
+                    sin(fraction * 22 + index * .20) * .55
                 val x = fraction.toFloat() * width
                 val y = baseline + (spacing * envelope * rhythm).toFloat() + (index - 2) * height * .027f
                 if (segment == 0) path.moveTo(x, y) else path.lineTo(x, y)
@@ -295,8 +263,39 @@ internal class AvaWave(context: Context, private val enabled: Boolean, private v
         }
     }
 
-    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        super.onWindowFocusChanged(hasWindowFocus)
-        if (hasWindowFocus) invalidate()
+}
+
+internal class RecordingMeter(context: Context, private val level: () -> Int) : View(context) {
+    private val values = FloatArray(34)
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = MobileColors.mint }
+    private val sample = object : Runnable {
+        override fun run() {
+            values.copyInto(values, 0, 1)
+            values[values.lastIndex] = kotlin.math.sqrt(level().coerceIn(0, 32767) / 32767f)
+            invalidate()
+            postDelayed(this, 75)
+        }
+    }
+
+    init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        post(sample)
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(sample)
+        super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val step = width.toFloat() / values.size
+        val center = height / 2f
+        for ((index, value) in values.withIndex()) {
+            val length = (height * value * .44f).coerceAtLeast(1f)
+            val x = index * step
+            canvas.drawRoundRect(x, center - length, x + step * .58f, center + length, step / 3, step / 3, paint)
+        }
     }
 }

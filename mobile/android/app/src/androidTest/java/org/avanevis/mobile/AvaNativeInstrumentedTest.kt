@@ -126,12 +126,18 @@ class AvaNativeInstrumentedTest {
         }
         val document = requireNotNull(parts["word/document.xml"])
         assertTrue(document.contains("<w:bidi/>") && document.contains("&amp; متن &lt;ویرایش‌شده&gt;"))
+        fun release(version: String, draft: Boolean = false, digest: String = "sha256:" + "f".repeat(64)): JSONObject {
+            val name = "AvaNevis-$version-Android-arm64.apk"
+            val url = "https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/android-v$version/$name"
+            val asset = JSONObject().put("name", name).put("browser_download_url", url).put("size", 1_000_000)
+                .put("digest", digest).put("state", "uploaded")
+            return JSONObject().put("tag_name", "android-v$version").put("draft", draft)
+                .put("assets", JSONArray().put(asset))
+        }
         val releases = JSONArray().put(JSONObject().put("tag_name", "v1.9.4"))
-            .put(JSONObject().put("tag_name", "android-v0.3.0").put("assets", JSONArray().put(
-                JSONObject().put("name", "AvaNevis-0.3.0-Android-arm64.apk"),
-            )))
-        assertEquals("0.3.0", MobileSupport.newerRelease("0.2.0", releases)?.version)
-        assertEquals(null, MobileSupport.newerRelease("0.3.0", releases))
+            .put(release("0.3.0")).put(release("0.4.0", draft = true)).put(release("0.4.1", digest = ""))
+        assertEquals("0.3.0", AndroidReleases.newest("0.2.0", releases)?.version)
+        assertEquals(null, AndroidReleases.newest("0.3.0", releases))
     }
 
     private fun descendants(view: View): Sequence<View> = sequence {
