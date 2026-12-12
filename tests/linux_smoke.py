@@ -81,6 +81,7 @@ def check_microphone(address, token, sample, client):
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(f"{address}/open?key={token}")
             assert page.locator("#update-settings").count() == 0
+            page.locator("#new-job").click()
             page.locator("#open-live").click()
             assert page.locator("#live-model").input_value() == ""
             assert page.locator("#live-device-controls").is_hidden()

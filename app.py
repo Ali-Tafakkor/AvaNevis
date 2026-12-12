@@ -2232,7 +2232,7 @@ def bind_product_socket(preferred_port: int) -> socket.socket:
         try:
             listener.bind(("127.0.0.1", preferred_port))
         except OSError:
-            logger.info("Preferred localhost port %s unavailable; asking Windows for a free port", preferred_port)
+            logger.info("Preferred localhost port %s unavailable; using a free port", preferred_port)
             listener.bind(("127.0.0.1", 0))
         return listener
     except OSError:
