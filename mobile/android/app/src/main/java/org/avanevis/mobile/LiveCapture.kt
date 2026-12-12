@@ -62,7 +62,7 @@ internal class LiveWords {
     }
 }
 
-internal class LiveCapture(val id: String, val file: File, private val inputFactory: () -> LiveInput = ::microphone) {
+internal class LiveCapture(val id: String, val file: File?, private val inputFactory: () -> LiveInput = ::microphone) {
     enum class Action { RECORD, PAUSE, SAVE, CANCEL }
 
     @Volatile var action = Action.RECORD
@@ -86,14 +86,16 @@ internal class LiveCapture(val id: String, val file: File, private val inputFact
             input = source
             val pcm = ShortArray(rate * 320 / 1000)
             val packet = ByteBuffer.allocate(pcm.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-            RandomAccessFile(file, "rw").use { wav ->
-                wav.setLength(44)
+            file?.let { RandomAccessFile(it, "rw") }.use { wav ->
+                wav?.setLength(44)
                 var buffered = 0
                 fun writeAudio(count: Int) {
                     if (count == 0) return
-                    packet.clear()
-                    for (index in 0 until count) packet.putShort(pcm[index])
-                    wav.write(packet.array(), 0, count * 2)
+                    if (wav != null) {
+                        packet.clear()
+                        for (index in 0 until count) packet.putShort(pcm[index])
+                        wav.write(packet.array(), 0, count * 2)
+                    }
                     frames += count
                     words.accept(NativeAva.pushLive(session, FloatArray(count) { pcm[it] / 32768f }))
                 }
@@ -125,7 +127,7 @@ internal class LiveCapture(val id: String, val file: File, private val inputFact
                         writeAudio(buffered)
                         update(words.text())
                         buffered = 0
-                        if (frames >= rate * 7200L) action = Action.SAVE
+                        if (frames >= rate * 7200L && action == Action.RECORD) action = Action.SAVE
                     }
                     if (action == Action.SAVE) {
                         if (capturing && buffered < pcm.size) {
@@ -134,8 +136,8 @@ internal class LiveCapture(val id: String, val file: File, private val inputFact
                         writeAudio(buffered)
                     }
                 } finally {
-                    wav.seek(0)
-                    wav.write(header(frames, rate))
+                    wav?.seek(0)
+                    wav?.write(header(frames, rate))
                 }
             }
             if (action == Action.SAVE && frames > 0) words.accept(NativeAva.finishLive(session))
@@ -152,7 +154,7 @@ internal class LiveCapture(val id: String, val file: File, private val inputFact
         }
         try {
             var text = words.finalText()
-            if (action != Action.CANCEL && text.isBlank() && frames > 0 && modelHandle != 0L) {
+            if (file != null && action != Action.CANCEL && text.isBlank() && frames > 0 && modelHandle != 0L) {
                 // Short clips and interrupted sessions can leave no streaming result. The WAV is already complete.
                 val recovered = StringBuilder()
                 try {

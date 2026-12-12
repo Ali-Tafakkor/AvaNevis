@@ -1,0 +1,5 @@
+<input-method xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsSwitchingToNextInputMethod="true">
+    <subtype android:label="@string/voice_name" android:imeSubtypeMode="voice"
+        android:imeSubtypeLocale="fa_IR" android:languageTag="fa-IR" />
+</input-method>

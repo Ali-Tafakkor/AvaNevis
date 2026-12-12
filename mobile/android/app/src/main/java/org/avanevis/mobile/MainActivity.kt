@@ -90,6 +90,7 @@ class MainActivity : Activity() {
     private var removeListener: (() -> Unit)? = null
     private var removeUpdateListener: (() -> Unit)? = null
     private var resumed = false
+    private var pendingKeyboardEnable = false
     private var audioExportUri: Uri? = null
     private var startAfterAudioExport = false
     private var preparingAudio = false
@@ -117,16 +118,20 @@ class MainActivity : Activity() {
         liveScrollPosition = savedInstanceState?.getInt("liveScrollPosition", -1)?.takeIf { it >= 0 }
         revealedLiveId = savedInstanceState?.getString("revealedLiveId")
         pageOffsets[page] = savedInstanceState?.getInt("pageOffset") ?: 0
+        pendingKeyboardEnable = savedInstanceState?.getBoolean("pendingKeyboardEnable") == true
+        if (savedInstanceState == null && intent.action == VoiceKeyboard.SETUP) page = Page.SETTINGS
         createShell()
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::goBack)
         }
         render()
-        if (savedInstanceState == null) {
-            importShare(intent)
-            val info = packageManager.getPackageInfo(packageName, 0)
-            if (info.lastUpdateTime > info.firstInstallTime &&
-                getPreferences(MODE_PRIVATE).getString("seenVersion", null) != info.versionName) showWhatsNew()
+        if (savedInstanceState == null) importShare(intent)
+        val info = packageManager.getPackageInfo(packageName, 0)
+        val settings = getPreferences(MODE_PRIVATE)
+        val build = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+        if (info.lastUpdateTime > info.firstInstallTime && settings.getLong("seenBuild", -1L) != build) {
+            showWhatsNew()
+            settings.edit().putLong("seenBuild", build).apply()
         }
     }
 
@@ -141,6 +146,15 @@ class MainActivity : Activity() {
     override fun onPostResume() {
         super.onPostResume()
         resumed = true
+        if (pendingKeyboardEnable) {
+            pendingKeyboardEnable = false
+            if (voiceEnabled() && microphoneGranted()) setVoiceActive(true)
+            else toast("فعال‌سازی کامل نشد. تایپ صوتی خاموش است.")
+        }
+        if (page == Page.SETTINGS && detailId == null) {
+            pageOffsets[page] = scroll.scrollY
+            render()
+        }
         showInstallerConfirmation()
         maybeNameRecording()
     }
@@ -156,16 +170,16 @@ class MainActivity : Activity() {
         removeUpdateListener?.invoke()
         removeUpdateListener = null
         mediaPreview?.pausePlayback()
-        if (!isChangingConfigurations && store.snapshot().recording) {
-            store.stopRecording(keep = true, transcribe = false)
-        }
-        if (!isChangingConfigurations && store.snapshot().live != null) store.finishLive(true)
         super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        when (intent.action) {
+            VoiceKeyboard.SETUP -> navigate(Page.SETTINGS)
+            CaptureService.OPEN -> navigate(Page.TRANSCRIBE)
+        }
         importShare(intent)
     }
 
@@ -181,6 +195,7 @@ class MainActivity : Activity() {
         outState.putStringArrayList("selectedHistory", ArrayList(selectedHistory))
         outState.putString("liveScrollId", liveScrollId)
         outState.putInt("liveScrollPosition", liveScrollPosition ?: -1)
+        outState.putBoolean("pendingKeyboardEnable", pendingKeyboardEnable)
         outState.putString("revealedLiveId", revealedLiveId)
         outState.putInt("pageOffset", if (detailId == null) scroll.scrollY else pageOffsets[page] ?: 0)
         super.onSaveInstanceState(outState)
@@ -534,7 +549,7 @@ class MainActivity : Activity() {
                 accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             })
             status.addView(RecordingMeter(this, store::microphoneLevel), LinearLayout.LayoutParams(MATCH, style.dp(39)))
-            status.addView(style.text("با خروج از برنامه، ضبط فعلی در صف ذخیره می‌شود.", 13, MobileColors.muted))
+            status.addView(style.text("ضبط با خروج از صفحه یا خاموش شدن نمایشگر ادامه دارد. از اعلان یا همین‌جا آن را پایان دهید.", 13, MobileColors.muted))
             with(style) { status.space(8) }
             status.addView(style.button("لغو ضبط", ButtonStyle.SECONDARY, MobileIcon.STOP) {
                 confirm("لغو ضبط", "صدای این ضبط ذخیره نمی‌شود.", "لغو ضبط") { store.stopRecording(false) }
@@ -585,6 +600,7 @@ class MainActivity : Activity() {
         if (live == null && saved != null) {
             card.addView(style.button("مشاهدهٔ متن و صوت", ButtonStyle.PLAIN, MobileIcon.FILE) { openResult(saved.id) })
         } else if (live != null && !live.finishing) {
+            card.addView(style.text("تبدیل با خاموش شدن صفحه ادامه دارد. می‌توانید از اعلان هم آن را پایان دهید.", 13, MobileColors.muted))
             val controls = style.row()
             addAction(controls, if (live.paused) "ادامه" else "مکث", MobileIcon.MIC) { store.pauseLive() }
             addAction(controls, "اتمام و ذخیره", MobileIcon.STOP) { store.finishLive(true, askForNames = true) }
@@ -787,9 +803,93 @@ class MainActivity : Activity() {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
     }
 
+    private fun microphoneGranted() =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun setVoiceActive(active: Boolean) {
+        voicePreferences.edit().putBoolean(VOICE_ACTIVE, active).apply()
+        if (page == Page.SETTINGS) {
+            pageOffsets[page] = scroll.scrollY
+            render()
+        }
+    }
+
+    private fun enableVoice() {
+        when {
+            !microphoneGranted() -> requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), VOICE_PERMISSION)
+            !voiceEnabled() -> confirm("افزودن صفحه‌کلید صوتی",
+                "در فهرست صفحه‌کلیدهای اندروید، «تایپ صوتی آوانویس» را روشن کنید و به برنامه برگردید. صدا و متن تایپ صوتی در آوانویس ذخیره نمی‌شوند.",
+                "فهرست صفحه‌کلیدها") {
+                pendingKeyboardEnable = true
+                openSystemSettings(Settings.ACTION_INPUT_METHOD_SETTINGS)
+            }
+            else -> setVoiceActive(true)
+        }
+    }
+
+    private fun voiceSettings(): LinearLayout = style.card().apply {
+        val active = voiceActive() && voiceEnabled() && microphoneGranted()
+        val title = "تایپ صوتی در کیبورد"
+        val toggle = android.widget.Switch(this@MainActivity).apply {
+            isChecked = active
+            contentDescription = title
+            minHeight = style.dp(48)
+            minWidth = style.dp(60)
+            thumbTintList = ColorStateList.valueOf(if (active) MobileColors.mint else MobileColors.muted)
+            trackTintList = ColorStateList.valueOf(if (active) MobileColors.green else MobileColors.border)
+            setOnCheckedChangeListener { _, checked ->
+                if (!checked) setVoiceActive(false) else {
+                    // Android suppresses recursive checked-change callbacks during setup.
+                    isChecked = false
+                    enableVoice()
+                }
+            }
+        }
+        addView(style.row().apply {
+            addView(style.text(title, 18, emphasis = true), LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(toggle)
+            setOnClickListener { toggle.performClick() }
+        })
+        addView(style.text("در پیام‌رسان‌ها و برنامه‌های دیگر، با انتخاب آوانویس از فهرست کیبوردها حرف بزنید تا متن همان‌جا نوشته شود.", 14, MobileColors.muted))
+        if (active) {
+            with(style) { space(8) }
+            val ready = store.snapshot().model.ready
+            addView(style.text(if (ready) "فعال · ${store.snapshot().language.label} · پردازش روی گوشی" else "برای شروع، مدل آوا را دریافت کنید.",
+                14, if (ready) MobileColors.mint else MobileColors.warning, true))
+            addView(style.text("«شروع گفتار» را بزنید. با پایان گفتار به کیبورد قبلی برمی‌گردید. صدا و متن در آوانویس ذخیره نمی‌شوند.", 13, MobileColors.muted))
+            if (Build.VERSION.SDK_INT >= 30) {
+                with(style) { space(10) }
+                addView(style.text("برای میانبر اختیاری، «میانبر تایپ صوتی آوانویس» را در دسترس‌پذیری روشن کنید. آیکون میکروفون را می‌توانید به چپ و راست بکشید.", 14, MobileColors.muted))
+                with(style) { space(8) }
+                addView(style.button("تنظیم میانبر شناور", ButtonStyle.SECONDARY, MobileIcon.MIC) {
+                    confirm("میانبر اختیاری", getString(R.string.shortcut_description) +
+                        " برای خاموش کردن، همین سرویس را در دسترس‌پذیری غیرفعال کنید.", "باز کردن تنظیمات") {
+                        openSystemSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    }
+                })
+            }
+        }
+        if (voiceEnabled()) {
+            addView(style.button("مدیریت صفحه‌کلیدهای اندروید", ButtonStyle.PLAIN) {
+                openSystemSettings(Settings.ACTION_INPUT_METHOD_SETTINGS)
+            })
+        }
+    }
+
+    private fun openSystemSettings(action: String) {
+        try {
+            startActivity(Intent(action))
+        } catch (_: ActivityNotFoundException) {
+            pendingKeyboardEnable = false
+            toast("این بخش را از تنظیمات گوشی باز کنید.")
+        }
+    }
+
     private fun drawSettings(snapshot: AppSnapshot) {
         heading("تنظیمات")
         gap(10)
+        add(voiceSettings())
+        gap(12)
         val model = style.card()
         val top = style.row()
         top.addView(style.text("مدل آوا", 19, emphasis = true), LinearLayout.LayoutParams(0, WRAP, 1f))
@@ -1167,6 +1267,7 @@ class MainActivity : Activity() {
             "آماده‌سازی مدل" to "زبان را انتخاب کنید و بستهٔ آوا را بگیرید. فارسی و انگلیسی از یک بسته استفاده می‌کنند و عربی جداگانه دریافت می‌شود.",
             "تبدیل فایل" to "یک یا چند فایل انتخاب کنید یا آن‌ها را از برنامه‌ای دیگر با آوانویس به اشتراک بگذارید. در صف می‌توانید ترتیب فایل‌های در انتظار را عوض کنید.",
             "ضبط صدا و تبدیل در لحظه" to "بعد از پایان ضبط، نام صوت و متن را انتخاب کنید. از همان پنجره می‌توانید یک نسخهٔ MP3 روی گوشی ذخیره کنید.",
+            "تایپ صوتی" to "در تنظیمات، آوانویس را به صفحه‌کلیدها اضافه کنید. از کادر متن روی گوشی به آوانویس بروید، شروع گفتار و سپس پایان گفتار را بزنید. با خروج از کادر، شنیدن متوقف می‌شود.",
             "تاریخچه و خروجی" to "متن و صوت از تاریخچه در دسترس‌اند. می‌توانید آن‌ها را با هم یا جداگانه به اشتراک بگذارید یا صداهای ضبط‌شده را جدا از متن حذف کنید."
         )
         val body = style.column().apply {
@@ -1185,38 +1286,42 @@ class MainActivity : Activity() {
     private fun showWhatsNew() {
         val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         val cards = listOf(
-            "به‌روزرسانی درون‌برنامه‌ای" to "هنگام باز کردن آوانویس نسخهٔ تازه بررسی می‌شود. دانلود و نصب از صفحهٔ به‌روزرسانی در دسترس است.",
-            "نام‌گذاری صوت و متن" to "بعد از ضبط یا تبدیل در لحظه، برای صوت و متن نام جدا بگذارید و در صورت نیاز صدای MP3 ذخیره کنید.",
-            "مدیریت تاریخچه" to "صداهای ضبط‌شده و متن‌ها را جداگانه حذف کنید یا از صفحهٔ نتیجه به اشتراک بگذارید.",
+            "تایپ صوتی آوانویس" to "در تنظیمات، «تایپ صوتی در کیبورد» را روشن کنید. با شروع گفتار، متن در کادر پیام نوشته می‌شود. پیام و صدای شما در آوانویس ذخیره نمی‌شوند.",
+            "میانبر میکروفون" to "در اندروید ۱۱ به بالا می‌توانید از تنظیمات آوانویس یک دکمهٔ کوچک برای رفتن از کیبورد معمولی به تایپ صوتی فعال کنید.",
+            "ضبط در پس‌زمینه" to "ضبط صدا و تبدیل در لحظهٔ داخل برنامه با خاموش شدن صفحه ادامه دارند. برای پایان و ذخیره از اعلان یا خود برنامه استفاده کنید.",
         )
-        val heading = style.text("", 19, emphasis = true)
-        val message = style.text("", 16)
-        var index = 0
-        val previous = style.button("قبلی", ButtonStyle.PLAIN) { }
-        val next = style.button("بعدی", ButtonStyle.SECONDARY) { }
-        fun showCard() {
-            heading.text = cards[index].first
-            message.text = cards[index].second
-            previous.visibility = if (index > 0) View.VISIBLE else View.INVISIBLE
-            next.visibility = if (index < cards.lastIndex) View.VISIBLE else View.INVISIBLE
+        val body = style.card()
+        val title = style.row()
+        title.addView(style.text("تازه‌های آوانویس", 20, emphasis = true), LinearLayout.LayoutParams(0, WRAP, 1f))
+        title.addView(style.status("نسخهٔ ${fa(version)}"))
+        body.addView(title)
+        with(style) { body.space(14) }
+        val icons = listOf(MobileIcon.MIC, MobileIcon.SETTINGS, MobileIcon.QUEUE)
+        cards.forEachIndexed { index, (label, text) ->
+            if (index == 1 && Build.VERSION.SDK_INT < 30) return@forEachIndexed
+            val feature = style.column().apply {
+                background = style.shape(MobileColors.raised, 17)
+                val pad = style.dp(13)
+                setPadding(pad, pad, pad, pad)
+                addView(style.text(label, 16, MobileColors.mint, true).apply {
+                    setCompoundDrawablesRelativeWithIntrinsicBounds(style.glyph(icons[index], MobileColors.mint), null, null, null)
+                    compoundDrawablePadding = style.dp(8)
+                })
+                with(style) { space(4) }
+                addView(style.text(text, 14))
+            }
+            body.addView(feature)
+            with(style) { body.space(10) }
         }
-        previous.setOnClickListener { if (index > 0) { index--; showCard() } }
-        next.setOnClickListener { if (index < cards.lastIndex) { index++; showCard() } }
-        val body = style.column().apply {
-            setPadding(style.dp(20), 0, style.dp(20), style.dp(8))
-            addView(heading)
-            addView(message)
-            with(style) { space(12) }
-            addView(style.row().apply {
-                addView(previous, LinearLayout.LayoutParams(0, WRAP, 1f))
-                addView(next, LinearLayout.LayoutParams(0, WRAP, 1f))
-            })
-        }
-        showCard()
-        val dialog = AlertDialog.Builder(this).setCustomTitle(dialogTitle("تازه‌های نسخهٔ ${fa(version)}"))
-            .setView(body).setPositiveButton("بستن", null).create()
-        dialog.setOnDismissListener { getPreferences(MODE_PRIVATE).edit().putString("seenVersion", version).apply() }
+        val dialog = AlertDialog.Builder(this).setView(ScrollView(this).apply { addView(body) }).create()
+        body.addView(style.button("تنظیم تایپ صوتی", ButtonStyle.PRIMARY, MobileIcon.MIC) {
+            dialog.dismiss()
+            navigate(Page.SETTINGS)
+            scroll.post { scroll.scrollTo(0, 0) }
+        })
+        body.addView(style.button("بستن", ButtonStyle.PLAIN) { dialog.dismiss() })
         showDialog(dialog)
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
     }
 
     private fun drawUpdates(snapshot: AppSnapshot) {
@@ -1392,7 +1497,8 @@ class MainActivity : Activity() {
 
     private fun requestRecording(live: Boolean = false) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            if (live) store.startLive() else store.startRecording()
+            CaptureService.start(this, live)
+            requestNotificationsForActiveWork(captureRequested = true)
         } else {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), if (live) RECORD_LIVE else RECORD_AUDIO)
         }
@@ -1403,8 +1509,8 @@ class MainActivity : Activity() {
         requestNotificationsForActiveWork()
     }
 
-    private fun requestNotificationsForActiveWork() {
-        if (!store.snapshot().active) return
+    private fun requestNotificationsForActiveWork(captureRequested: Boolean = false) {
+        if (!captureRequested && !store.snapshot().active) return
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             val flags = getPreferences(MODE_PRIVATE)
             if (!flags.getBoolean("askedNotifications", false)) {
@@ -1422,9 +1528,16 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, results)
         if (requestCode == RECORD_AUDIO || requestCode == RECORD_LIVE) {
             if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-                if (requestCode == RECORD_LIVE) store.startLive() else store.startRecording()
+                requestRecording(requestCode == RECORD_LIVE)
             }
             else toast("برای ضبط صدا، دسترسی میکروفون لازم است.")
+        }
+        if (requestCode == VOICE_PERMISSION) {
+            if (microphoneGranted()) enableVoice()
+            else confirm("دسترسی میکروفون", "برای تایپ صوتی، اجازهٔ میکروفون را در مجوزهای آوانویس فعال کنید.",
+                "تنظیمات برنامه") {
+                launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }
         }
         if (requestCode == SHOW_UPDATE_NOTIFICATION && page == Page.UPDATES) render()
     }
@@ -1596,5 +1709,6 @@ class MainActivity : Activity() {
         const val ALLOW_UPDATE_INSTALL = 229
         const val SHOW_UPDATE_NOTIFICATION = 230
         const val SHOW_STATUS = 224
+        const val VOICE_PERMISSION = 231
     }
 }
