@@ -1,0 +1,46 @@
+name: Ubuntu Pilot
+
+on:
+  push:
+    branches:
+      - pilot/ubuntu-24.04
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare build tools
+        run: |
+          python3 -m venv .venv-linux
+          .venv-linux/bin/python -m pip install packaging Pillow httpx playwright
+          rustup update stable --no-self-update
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+      - name: Build and install
+        run: |
+          .venv-linux/bin/python packaging/linux/build.py --output dist/ubuntu-pilot
+          cd dist/ubuntu-pilot
+          sha256sum --check SHA256SUMS.txt
+          sudo apt-get install -y ./avanevis-pilot_*_amd64.deb
+      - name: Test installed package and browser microphone
+        run: |
+          .venv-linux/bin/python -m playwright install --with-deps chromium
+          espeak-ng -v fa -s 125 -w /tmp/avanevis-test-input.wav 'سلام. امروز می‌خواهیم صدای فارسی را به متن تبدیل کنیم. آوانویس گفتار را از میکروفون می‌شنود و متن را در برنامه نشان می‌دهد.'
+          ffmpeg -hide_banner -loglevel error -i /tmp/avanevis-test-input.wav -ar 16000 -ac 1 -c:a pcm_s16le /tmp/avanevis-test.wav
+          .venv-linux/bin/python -B tests/linux_smoke.py /tmp/avanevis-test.wav
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avanevis-ubuntu-pilot
+          path: |
+            dist/ubuntu-pilot/*.deb
+            dist/ubuntu-pilot/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error

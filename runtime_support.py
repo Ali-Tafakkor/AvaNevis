@@ -37,6 +37,7 @@ LOMBALO_MODEL_KEY = "lombalo"
 LIVE_MODELS = (SHENAVA_MODEL_KEY, NEMOTRON_MODEL_KEY, TINYASR_MODEL_KEY)
 TINYASR_MODELS = {TINYASR_MODEL_KEY, LOMBALO_MODEL_KEY}
 TINYASR_RUNTIME = Path(__file__).resolve().parent / "tinyasr-runtime"
+NATIVE_TINYASR_LIBRARY = "libtinyasr.so" if sys.platform == "linux" else "tinyasr.dll"
 COMPUTE_MODES = ("auto", "gpu", "cpu")
 WAVE_MODES = ("auto", "off")
 # Keep schema-1 reports compatible with the deployed intake's model allowlist.
@@ -83,7 +84,7 @@ def read_json(path: Path) -> dict:
 
 
 def resources(root: Path) -> dict:
-    values = {"logical_cpus": os.process_cpu_count() or 1}
+    values = {"logical_cpus": getattr(os, "process_cpu_count", os.cpu_count)() or 1}
     if os.name == "nt":
         class Memory(ctypes.Structure):
             _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
@@ -99,6 +100,14 @@ def resources(root: Path) -> dict:
             values.update(ram_mib=memory.total // MIB, available_mib=memory.available // MIB,
                           commit_available_mib=memory.commit_available // MIB)
         values["windows_build"] = sys.getwindowsversion().build
+    elif sys.platform == "linux":
+        try:
+            with Path("/proc/meminfo").open(encoding="ascii") as source:
+                memory = {key: int(kib) // 1024 for key, kib in
+                          re.findall(r"^(MemTotal|MemAvailable):\s+(\d+)\s+kB", source.read(), re.MULTILINE)}
+            values.update(ram_mib=memory["MemTotal"], available_mib=memory["MemAvailable"])
+        except (OSError, KeyError, ValueError):
+            pass
     try:
         values["disk_free_mib"] = shutil.disk_usage(root).free // MIB
     except OSError:
@@ -374,7 +383,8 @@ def wave_mode(root: Path) -> str:
 
 
 def has_gpu_package() -> bool:
-    return (TINYASR_RUNTIME / "tinyasr.dll").is_file() and (TINYASR_RUNTIME / "projection.cso").is_file()
+    return (os.name == "nt" and (TINYASR_RUNTIME / NATIVE_TINYASR_LIBRARY).is_file()
+            and (TINYASR_RUNTIME / "projection.cso").is_file())
 
 
 def has_nvidia_driver() -> bool:
@@ -391,7 +401,7 @@ def tinyasr_events(payload, stop, on_wait, mode, *, live=None):
         if has_nvidia_driver() and (TINYASR_RUNTIME / "projection.ptx").is_file():
             backends.append("cuda")
         backends.append("direct3d")
-    if (TINYASR_RUNTIME / "tinyasr.dll").is_file():
+    if (TINYASR_RUNTIME / NATIVE_TINYASR_LIBRARY).is_file():
         backends.append("native")
     backends.append("wasm")
     for backend in backends:

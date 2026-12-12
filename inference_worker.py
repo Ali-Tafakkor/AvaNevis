@@ -39,7 +39,17 @@ def emit_metrics(model, *, memory=False) -> None:
 
 def watch_parent() -> None:
     parent = os.environ.get("AVANEVIS_PARENT_PID")
-    if os.name != "nt" or not parent:
+    if not parent:
+        return
+    if sys.platform == "linux":
+        def watch_linux() -> None:
+            while os.getppid() == int(parent):
+                time.sleep(0.5)
+            os._exit(1)
+
+        threading.Thread(target=watch_linux, daemon=True).start()
+        return
+    if os.name != "nt":
         return
     kernel = ctypes.windll.kernel32
     kernel.OpenProcess.restype = ctypes.c_void_p

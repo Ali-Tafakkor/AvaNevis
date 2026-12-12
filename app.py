@@ -11,6 +11,7 @@ import queue
 import re
 import shutil
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -37,7 +38,8 @@ BASE_DIR = Path(__file__).resolve().parent
 PRODUCT_HOME = os.environ.get("WHISPER_PRODUCT_HOME")
 ISOLATE_INFERENCE = bool(PRODUCT_HOME)
 USER_ROOT = Path(PRODUCT_HOME) if PRODUCT_HOME else BASE_DIR
-MODELS_DIR = BASE_DIR / "models"
+LINUX_PRODUCT = bool(PRODUCT_HOME) and sys.platform == "linux"
+MODELS_DIR = (USER_ROOT if LINUX_PRODUCT else BASE_DIR) / "models"
 DATA_DIR = USER_ROOT / "data"
 JOBS_DIR = DATA_DIR / "jobs"
 VIEW_FILE = DATA_DIR / "workspace.json"
@@ -161,7 +163,7 @@ def record_activity(area, event, phase, **fields):
 
 
 updater = (WindowsUpdate(USER_ROOT, BASE_DIR, APP_VERSION, os.environ.get("AVANEVIS_PILOT") == "1",
-                         diagnostic=record_activity) if ISOLATE_INFERENCE else None)
+                         diagnostic=record_activity) if ISOLATE_INFERENCE and not LINUX_PRODUCT else None)
 setup_worker_stop = threading.Event()
 model_state: dict[str, Any] = {
     "state": "idle",
@@ -209,7 +211,7 @@ if ISOLATE_INFERENCE:
 model_setup = ModelSetup(
     model_paths,
     verify_model_load,
-    legacy_root=USER_ROOT / "models" if PRODUCT_HOME else None,
+    legacy_root=USER_ROOT / "models" if PRODUCT_HOME and not LINUX_PRODUCT else None,
     diagnostic=record_activity,
 )
 
@@ -1167,6 +1169,9 @@ def find_pdf_font() -> Path:
         font = Path(r"C:\Windows\Fonts") / name
         if font.exists():
             return font
+    bundled = BASE_DIR / "static" / "fonts" / "Vazirmatn.ttf"
+    if bundled.is_file():
+        return bundled
     raise FileNotFoundError("فونت Unicode مناسب برای ساخت PDF پیدا نشد.")
 
 
@@ -1274,6 +1279,8 @@ def index():
         has_models=any(model["available"] for model in models),
         default_model=selected_default_model(),
         product=bool(PRODUCT_HOME),
+        linux_product=LINUX_PRODUCT,
+        windows_update=updater is not None,
         feedback_max_length=runtime.FEEDBACK_MAX_LENGTH,
         version=APP_VERSION,
         cpu_thread_limit=runtime.thread_limit(hardware) if hardware else 0,
@@ -2242,12 +2249,13 @@ if __name__ == "__main__":
 
     options = dict(threads=4, max_request_body_size=MAX_UPLOAD_BYTES)
     if PRODUCT_HOME:
-        import ctypes
+        if os.name == "nt":
+            import ctypes
 
-        create_mutex = ctypes.windll.kernel32.CreateMutexW
-        create_mutex.restype = ctypes.c_void_p
-        mutex_name = "Local\\WhisperLocalPilotRunning" if os.environ.get("AVANEVIS_PILOT") else "Local\\WhisperLocalProductRunning"
-        product_mutex = create_mutex(None, False, mutex_name)
+            create_mutex = ctypes.windll.kernel32.CreateMutexW
+            create_mutex.restype = ctypes.c_void_p
+            mutex_name = "Local\\WhisperLocalPilotRunning" if os.environ.get("AVANEVIS_PILOT") else "Local\\WhisperLocalProductRunning"
+            product_mutex = create_mutex(None, False, mutex_name)
         restart_port = os.environ.get("AVANEVIS_RESTART_PORT", "7861")
         preferred = int(restart_port) if restart_port.isdecimal() and 0 < int(restart_port) < 65536 else 7861
         server = create_server(app, sockets=[bind_product_socket(preferred)], **options)

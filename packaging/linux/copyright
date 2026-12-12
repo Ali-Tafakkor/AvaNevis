@@ -1,0 +1,16 @@
+AvaNevis is Copyright 2026 Ali Tafakkor and the AvaNevis contributors.
+It is distributed under GPL-3.0-or-later. See /opt/avanevis-pilot/LICENSE.
+Corresponding source and packaging scripts:
+https://github.com/Ali-Tafakkor/AvaNevis/tree/linux-v1.9.4
+
+TinyASR is distributed under GPL-3.0-or-later. See tinyasr-runtime/LICENSE in
+the application directory. Linux native and WebAssembly builds use this revision:
+https://github.com/dkaraush/tinyasr/tree/9511b37225efa610c9b7c7740d735c81f3fd03aa
+
+The bundled Vazirmatn font uses the SIL Open Font License 1.1.
+See static/fonts/OFL-Vazirmatn.txt in the application directory.
+
+Python package metadata and licenses are in the libraries directory. PyAV's
+Linux wheels include FFmpeg. The upstream platform wheel build definition
+and its bundled dependency sources are documented at:
+https://github.com/PyAV-Org/pyav-ffmpeg/tree/8.1.3-1

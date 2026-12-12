@@ -106,6 +106,7 @@
 
   <a class="model-source" href="{{ github_model_release }}" target="_blank" rel="noopener noreferrer">صفحهٔ عمومی بسته‌های مدل در گیت‌هاب</a>
 
+  {% if windows_update %}
   <details class="sidebar-details" id="update-settings">
     <summary>به‌روزرسانی برنامه</summary>
     <p id="update-current" class="field-hint"></p>
@@ -118,6 +119,12 @@
       <button class="secondary-button glass" id="update-cancel" type="button" hidden>لغو دریافت</button>
     </div>
   </details>
+  {% elif linux_product %}
+  <details class="sidebar-details">
+    <summary>به‌روزرسانی برنامه</summary>
+    <a class="model-source" href="https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/linux-v1.9.4" target="_blank" rel="noopener noreferrer">صفحهٔ دریافت نسخهٔ لینوکس</a>
+  </details>
+  {% endif %}
 
   <details class="sidebar-details" id="support-settings">
     <summary>پشتیبانی</summary>
@@ -167,7 +174,7 @@
     <p id="cpu-thread-status" class="field-hint" role="status"></p>
     <dl>
       <dt>سیستم‌عامل</dt>
-      <dd>ویندوز ۱۰ یا ۱۱ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.</dd>
+      <dd>{% if linux_product %}اوبونتو ۲۴٫۰۴ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.{% else %}ویندوز ۱۰ یا ۱۱ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.{% endif %}</dd>
       <dt>حداقل پیشنهادی</dt>
       <dd>۸ گیگابایت رم و پردازندهٔ ۴ هسته‌ای در حد <bdi>Core i5-8250U</bdi> یا <bdi>Ryzen 5 2500U</bdi>.</dd>
       <dt>برای فایل‌های طولانی</dt>

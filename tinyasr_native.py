@@ -1,4 +1,4 @@
-"""Use the TinyASR C API in the isolated Windows inference process."""
+"""Use the TinyASR C API in the isolated inference process."""
 
 import ctypes as C
 import json
@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from gpu_projection import PROJECTION
+from runtime_support import NATIVE_TINYASR_LIBRARY
 from tinyasr_engine import RUNTIME_DIR, model_files, word_segment
 
 
@@ -24,7 +25,7 @@ class NativeTinyASR:
         self.automatic = automatic
         self.probe_attempts = 0
         self.statistics = {}
-        self.library = C.CDLL(str(RUNTIME_DIR / "tinyasr.dll"))
+        self.library = C.CDLL(str(RUNTIME_DIR / NATIVE_TINYASR_LIBRARY))
         addr, string, size, unsigned = C.c_void_p, C.c_char_p, C.c_size_t, C.c_uint
         for name, result, arguments in (
             ("tinyasr_load", addr, (string, size, string, size, addr, size)),
@@ -37,12 +38,15 @@ class NativeTinyASR:
             ("tinyasr_session_push", string, (addr, addr, size)),
             ("tinyasr_session_finish", string, (addr,)),
             ("tinyasr_session_free", None, (addr,)),
-            ("avanevis_set_projection", None, (PROJECTION, size)),
         ):
             function = getattr(self.library, name)
             function.restype = result
             function.argtypes = arguments
         try:
+            if backend in {"cuda", "direct3d"}:
+                projection = self.library.avanevis_set_projection
+                projection.restype = None
+                projection.argtypes = (PROJECTION, size)
             if backend == "cuda":
                 from cuda_projection import CudaProjection
 

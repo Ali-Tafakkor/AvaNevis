@@ -306,10 +306,12 @@
       </form>
     </dialog>
     {% endif %}
+    {% if windows_update %}
     <aside id="update-toast" class="glass update-toast" aria-label="اعلان به‌روزرسانی" hidden>
       <button id="update-toast-open" class="text-button" type="button"></button>
       <button id="update-toast-close" class="icon-button glass" type="button" aria-label="بستن اعلان به‌روزرسانی">×</button>
     </aside>
+    {% endif %}
     {% macro support_success() %}
       <div class="support-success" hidden>
         <p role="status" aria-live="polite"></p>
@@ -390,7 +392,7 @@
     <script src="{{ url_for('static', filename='background-wave.js') }}" defer></script>
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
     {% if product %}<script src="{{ url_for('static', filename='support.js') }}" defer></script>{% endif %}
-    {% if product %}<script src="{{ url_for('static', filename='update.js') }}" defer></script>{% endif %}
+    {% if windows_update %}<script src="{{ url_for('static', filename='update.js') }}" defer></script>{% endif %}
     {% if product %}<script src="{{ url_for('static', filename='live.js') }}" defer></script>{% endif %}
     {% if product %}<script src="{{ url_for('static', filename='setup.js') }}" type="module"></script>{% endif %}
   </body>

@@ -101,7 +101,7 @@
   }
 
   function microphoneError(error) {
-    if (error.name === "NotAllowedError" || error.name === "SecurityError") return "دسترسی میکروفون داده نشد. مجوز را در تنظیمات حریم خصوصی ویندوز بررسی کنید و دوباره تلاش کنید.";
+    if (error.name === "NotAllowedError" || error.name === "SecurityError") return "دسترسی میکروفون داده نشد. مجوز میکروفون برنامه را بررسی کنید و دوباره تلاش کنید.";
     if (error.name === "NotFoundError" || error.name === "OverconstrainedError") return "میکروفون پیدا نشد. اتصال آن را بررسی کنید و دوباره انتخاب کنید.";
     if (error.name === "NotReadableError") return "میکروفون در دسترس نیست. آن را از برنامهٔ دیگر آزاد کنید یا میکروفون دیگری انتخاب کنید.";
     return error.message || "راه‌اندازی میکروفون ممکن نشد.";
