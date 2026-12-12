@@ -38,7 +38,7 @@ class CaptureService : Service() {
             if (Build.VERSION.SDK_INT >= 30) {
                 startForeground(ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
             } else startForeground(ID, initial)
-            if (store.dictating || store.captureId != null) {
+            if (store.captureId != null) {
                 store.reportCaptureFailure()
                 shutdown()
                 return START_NOT_STICKY

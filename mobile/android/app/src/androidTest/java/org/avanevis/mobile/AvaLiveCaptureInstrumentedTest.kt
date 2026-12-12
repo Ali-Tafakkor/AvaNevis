@@ -6,7 +6,6 @@ import android.net.Uri
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.SystemClock
-import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -181,65 +180,6 @@ class AvaLiveCaptureInstrumentedTest {
             layout()
             assertTrue(!view.canScrollVertically(1))
         }
-    }
-
-    @Test
-    fun dictationRejectsPasswordsAndNonTextEditors() {
-        assertTrue(canDictate(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE))
-        assertTrue(canDictate(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE))
-        for (variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD, InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
-            InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) {
-            assertTrue(!canDictate(InputType.TYPE_CLASS_TEXT or variation or InputType.TYPE_TEXT_FLAG_MULTI_LINE))
-        }
-        assertTrue(!canDictate(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD))
-        assertTrue(!canDictate(InputType.TYPE_NULL))
-    }
-
-    @Test
-    fun voiceTypingUsesMemoryOnlyAndExcludesOtherSessions() {
-        val instrument = InstrumentationRegistry.getInstrumentation()
-        val context = instrument.targetContext
-        val model = AvaModel(context)
-        val offline = File(context.cacheDir, "qa-model.zip").takeIf(File::isFile)?.let(Uri::fromFile)
-        if (!model.ready(Language.ENGLISH)) model.install(Language.ENGLISH, { false }, offline) {}
-        val bytes = instrument.context.assets.open("jfk-inaugural-sample.wav").use { it.readBytes() }
-        val pcm = ByteBuffer.wrap(bytes, 44, bytes.size - 44).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-        lateinit var job: LiveCapture
-        job = LiveCapture("ime-test", null) {
-            object : LiveInput {
-                override fun start() = Unit
-                override fun stop() = Unit
-                override fun close() = Unit
-                override fun read(buffer: ShortArray, offset: Int): Int {
-                    val count = minOf(buffer.size - offset, pcm.remaining())
-                    pcm.get(buffer, offset, count)
-                    if (!pcm.hasRemaining()) job.action = LiveCapture.Action.SAVE
-                    return count
-                }
-            }
-        }
-        val result = java.util.concurrent.CompletableFuture<LiveCapture.Result>()
-        val media = File(context.noBackupFilesDir, "media")
-        val files = media.list()?.toSet().orEmpty()
-        lateinit var before: AppSnapshot
-        var sawText = false
-        instrument.runOnMainSync {
-            val store = AppStore.get(context)
-            store.setLanguage(Language.ENGLISH)
-            before = store.snapshot()
-            assertTrue(store.dictate(job, { if (it.isNotBlank()) sawText = true }, { result.complete(it) }))
-            assertTrue(!store.dictate(LiveCapture("second", null), {}, {}))
-            store.startRecording()
-            assertTrue(!store.snapshot().recording)
-        }
-        val completed = result.get(30, java.util.concurrent.TimeUnit.SECONDS)
-        assertTrue(sawText && !completed.interrupted && completed.text.contains("fellow", ignoreCase = true))
-        instrument.runOnMainSync {
-            val store = AppStore.get(context)
-            assertTrue(!store.dictating)
-            assertEquals(before, store.snapshot())
-        }
-        assertEquals(files, media.list()?.toSet().orEmpty())
     }
 
     @Test

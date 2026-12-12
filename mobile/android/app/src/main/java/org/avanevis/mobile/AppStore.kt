@@ -99,7 +99,6 @@ class AppStore private constructor(private val context: Context) {
     private var downloadProgress = 0
     private var currentRun: AtomicBoolean? = null
     private var recording: Recording? = null
-    private var dictation: LiveCapture? = null
     private var live: LiveCapture? = null
     private var liveStatus: LiveStatus? = null
     private var nameLiveResult = false
@@ -153,7 +152,7 @@ class AppStore private constructor(private val context: Context) {
     }
 
     fun downloadModel(packageUri: Uri? = null) {
-        if (dictation != null || download != null || currentRun != null || live != null || recording != null ||
+        if (download != null || currentRun != null || live != null || recording != null ||
             (packageUri == null && model.ready(language))) return
         val target = language
         val stopped = AtomicBoolean()
@@ -320,7 +319,7 @@ class AppStore private constructor(private val context: Context) {
     }
 
     fun start() {
-        if (live != null || dictation != null) return
+        if (live != null) return
         if (currentRun != null || recording != null || download != null) return
         if (queue.any { it.status == JobStatus.IMPORTING }) return
         val work = queue.filter { it.status == JobStatus.WAITING && it.source != null }
@@ -344,7 +343,6 @@ class AppStore private constructor(private val context: Context) {
     }
 
     internal val captureId get() = recording?.id ?: live?.id
-    internal val dictating get() = dictation != null
 
     internal fun reportCaptureFailure() {
         error = "ضبط شروع نشد. دسترسی میکروفون را بررسی کنید و پس از پایان کار جاری دوباره تلاش کنید."
@@ -570,32 +568,10 @@ class AppStore private constructor(private val context: Context) {
         return true
     }
 
-    // IME sessions share the recognizer and microphone, but have no file or history entry.
-    internal fun dictate(capture: LiveCapture, update: (String) -> Unit, done: (LiveCapture.Result) -> Unit): Boolean {
-        if (recording != null || live != null || dictation != null || currentRun != null ||
-            download != null || !model.ready(language)) return false
-        dictation = capture
-        val target = language
-        recognition.execute {
-            val result = try {
-                capture.run(context, model, target) { text -> main.post { update(text) } }
-            } catch (_: Exception) {
-                LiveCapture.Result("", 0, true)
-            } catch (_: LinkageError) {
-                LiveCapture.Result("", 0, true)
-            }
-            main.post {
-                dictation = null
-                done(result)
-            }
-        }
-        return true
-    }
-
     fun startLive() = startLive { id, file -> LiveCapture(id, file) }
 
     internal fun startLive(makeCapture: (String, File) -> LiveCapture) {
-        if (dictation != null || recording != null || live != null || currentRun != null || download != null || !model.ready(language)) return
+        if (recording != null || live != null || currentRun != null || download != null || !model.ready(language)) return
         val target = language
         val id = UUID.randomUUID().toString()
         if (!mediaDir.isDirectory && !mediaDir.mkdirs()) {
@@ -636,7 +612,7 @@ class AppStore private constructor(private val context: Context) {
             main.post {
                 val cancelled = capture.action == LiveCapture.Action.CANCEL
                 if (!cancelled && result.samples > 0) {
-                    val source = Uri.fromFile(requireNotNull(capture.file))
+                    val source = Uri.fromFile(capture.file)
                     val duration = result.samples.toLong() * 1000 / AudioDecoder.SAMPLE_RATE
                     recordings.add(0, SavedRecording(id, source, InputKind.LIVE, title, title, created, duration))
                     if (nameLiveResult) pendingRecordingName = id
@@ -651,7 +627,7 @@ class AppStore private constructor(private val context: Context) {
                         lastLiveId = id
                     }
                 } else {
-                    capture.file?.delete()
+                    capture.file.delete()
                     if (!cancelled) {
                         error = if (result.interrupted) "صدایی ثبت نشد. دسترسی میکروفون و آماده‌بودن مدل را بررسی کنید."
                             else "پیش از اتمام، صدایی ثبت نشد."
@@ -704,7 +680,7 @@ class AppStore private constructor(private val context: Context) {
     }
 
     fun startRecording() {
-        if (dictation != null || recording != null || currentRun != null || live != null || download != null) return
+        if (recording != null || currentRun != null || live != null || download != null) return
         var pending: MediaRecorder? = null
         var path: File? = null
         error = null

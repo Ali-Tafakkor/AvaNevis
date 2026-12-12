@@ -67,6 +67,8 @@ internal object AndroidReleases {
     }.getOrNull()
 
     private fun verifiedMetadata(version: String, url: String, size: Long, hash: String): AndroidRelease? {
+        // The withdrawn preview can still be cached on devices upgrading from 0.3.0.
+        if (version == "0.4.0") return null
         if (!versionPattern.matches(version) || url != "${BASE}android-v$version/${assetName(version)}" ||
             size !in 1..MAX_BYTES || !hashPattern.matches(hash)) return null
         return AndroidRelease(version, url, size, hash)

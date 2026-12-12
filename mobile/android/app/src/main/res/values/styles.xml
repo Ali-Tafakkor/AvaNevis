@@ -1,11 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">آوانویس</string>
-    <string name="launcher_name" translatable="false">AvaNevis 0.4.0</string>
-    <string name="voice_name">تایپ صوتی آوانویس</string>
-    <string name="shortcut_name">میانبر تایپ صوتی آوانویس</string>
-    <string name="shortcut_description">برای کسانی که تعویض صفحه‌کلید یا تایپ برایشان دشوار است، یک دکمهٔ جابه‌جاشدنی کنار صفحه‌کلید نشان می‌دهد. فقط جای پنجرهٔ صفحه‌کلید را بررسی می‌کند. با لمس دکمه به تایپ صوتی آوانویس می‌روید. متن پنجره‌ها خوانده یا ذخیره نمی‌شود.</string>
-    <bool name="shortcut_available">false</bool>
+    <string name="launcher_name" translatable="false">AvaNevis 0.3.5</string>
     <item name="live_transcript_scroll" type="id" />
     <color name="app_background">#081A23</color>
     <color name="app_accent">#72CCC0</color>

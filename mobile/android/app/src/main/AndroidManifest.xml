@@ -44,21 +44,6 @@
 
         <service android:name=".CaptureService" android:exported="false"
             android:foregroundServiceType="microphone" />
-        <service android:name=".VoiceKeyboard" android:exported="true"
-            android:label="@string/voice_name" android:permission="android.permission.BIND_INPUT_METHOD">
-            <intent-filter>
-                <action android:name="android.view.InputMethod" />
-            </intent-filter>
-            <meta-data android:name="android.view.im" android:resource="@xml/voice_keyboard" />
-        </service>
-        <service android:name=".KeyboardShortcut" android:exported="true"
-            android:enabled="@bool/shortcut_available" android:label="@string/shortcut_name"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data android:name="android.accessibilityservice" android:resource="@xml/keyboard_shortcut" />
-        </service>
         <service
             android:name=".ProcessingService"
             android:exported="false"
