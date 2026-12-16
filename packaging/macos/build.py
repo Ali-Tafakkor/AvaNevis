@@ -114,6 +114,32 @@ def sign_for_testing(app):
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
 
 
+def create_disk_image(work, stage, candidate, architecture):
+    if architecture == "arm64":
+        subprocess.run(["hdiutil", "create", "-volname", "AvaNevis Pilot", "-srcfolder", str(stage),
+                        "-format", "UDZO", "-fs", "HFS+", str(candidate)], check=True, timeout=180)
+    else:
+        # Copy to a separately created volume to preserve the signed bundle's metadata on Intel.
+        used = sum(path.stat().st_size for path in stage.rglob("*") if not path.is_symlink() and path.is_file())
+        size_mib = (used + 1024**2 - 1) // 1024**2 + 192
+        writable = work / "writable.dmg"
+        mount = work / "mount"
+        mount.mkdir()
+        subprocess.run(["hdiutil", "create", "-size", f"{size_mib}m", "-fs", "APFS",
+                        "-volname", "AvaNevis Pilot", "-format", "UDRW", str(writable)], check=True, timeout=120)
+        subprocess.run(["hdiutil", "attach", "-nobrowse", "-owners", "on", "-mountpoint", str(mount),
+                        str(writable)], check=True, timeout=120)
+        try:
+            subprocess.run(["/usr/bin/ditto", str(stage), str(mount)], check=True, timeout=120)
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", str(mount / "AvaNevis Pilot.app")],
+                           check=True, timeout=120)
+        finally:
+            subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=120)
+        subprocess.run(["hdiutil", "convert", str(writable), "-format", "UDZO", "-o", str(candidate)],
+                       check=True, timeout=180)
+    subprocess.run(["hdiutil", "verify", str(candidate)], check=True, timeout=120)
+
+
 def build(output):
     architecture = platform.machine()
     if sys.platform != "darwin" or architecture not in PYTHON_BUILDS:
@@ -137,14 +163,8 @@ def build(output):
         sign_for_testing(app)
         (stage / "Applications").symlink_to("/Applications", target_is_directory=True)
         shutil.copyfile(HERE / "README.md", stage / "README-FA.md")
-        # Build the HFS+ filesystem directly. The srcfolder mode stalls in DiskImages on the Intel runner.
-        uncompressed = work / "avanevis-volume.dmg"
-        subprocess.run(["hdiutil", "makehybrid", "-hfs", "-hfs-volume-name", "AvaNevis Pilot",
-                        "-o", str(uncompressed), str(stage)], check=True, timeout=180)
         candidate = work / image.name
-        subprocess.run(["hdiutil", "convert", str(uncompressed), "-format", "UDZO",
-                        "-o", str(candidate)], check=True, timeout=180)
-        subprocess.run(["hdiutil", "verify", str(candidate)], check=True, timeout=120)
+        create_disk_image(work, stage, candidate, architecture)
         shutil.copyfile(candidate, image)
     (output / (image.name + ".sha256")).write_text(f"{digest(image)}  {image.name}\n", encoding="ascii")
     return image
