@@ -126,7 +126,7 @@ def create_disk_image(work, stage, candidate, architecture):
         mount = work / "mount"
         mount.mkdir()
         subprocess.run(["hdiutil", "create", "-size", f"{size_mib}m", "-fs", "APFS",
-                        "-volname", "AvaNevis Pilot", "-format", "UDRW", str(writable)], check=True, timeout=120)
+                        "-volname", "AvaNevis Pilot", str(writable)], check=True, timeout=120)
         subprocess.run(["hdiutil", "attach", "-nobrowse", "-owners", "on", "-mountpoint", str(mount),
                         str(writable)], check=True, timeout=120)
         try:
