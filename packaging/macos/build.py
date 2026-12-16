@@ -58,8 +58,8 @@ def stage_bundle(app, version, report_url=REPORT_URL):
     copy_files(ROOT / "templates", resources / "templates", ("index.html", "models.html"))
     copy_files(ROOT / "packaging", resources, ("product_start.py",))
     shutil.copyfile(ROOT / "packaging" / "linux" / "launcher.py", resources / "launcher.py")
-    shutil.copyfile(HERE / "launcher.sh", launcher)
-    launcher.chmod(0o755)
+    subprocess.run(["clang", f"-mmacosx-version-min={MIN_MACOS}", "-Wall", "-Wextra", "-Werror", "-O2",
+                    "-framework", "CoreFoundation", str(HERE / "launcher.c"), "-o", str(launcher)], check=True)
     with Image.open(ROOT / "static" / "avanevis-icon.png") as icon:
         icon.convert("RGBA").save(resources / "AvaNevis.icns")
     with (contents / "Info.plist").open("wb") as stream:
@@ -131,6 +131,8 @@ def build(output):
         install_python(work, resources, architecture)
         stage_tinyasr(resources)
         # Build the CPU library for the architecture of the packaging host.
+        # Match the app's advertised deployment floor when linking on a newer runner.
+        os.environ.setdefault("MACOSX_DEPLOYMENT_TARGET", MIN_MACOS)
         build_native(work / "tinyasr-source", resources / "tinyasr-runtime" / "libtinyasr.dylib")
         sign_for_testing(app)
         (stage / "Applications").symlink_to("/Applications", target_is_directory=True)

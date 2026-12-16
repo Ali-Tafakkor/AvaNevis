@@ -120,8 +120,10 @@ def main(sample, mac_app=None):
         profile = Path(work) / "avanevis-pilot"
         command = ([str(mac_app / "Contents" / "MacOS" / "AvaNevis"), "--no-browser", "--profile", str(profile)]
                    if mac_app else ["avanevis-pilot", "--no-browser"])
+        start = (["/usr/bin/open", "-n", "-W", "-g", "-a", str(mac_app), "--args", *command[1:]]
+                 if mac_app else command)
         endpoint = profile / "endpoint"
-        with subprocess.Popen(command, env=env) as launcher:
+        with subprocess.Popen(start, env=env) as launcher:
             try:
                 address, token = wait_for(lambda: endpoint.read_text().splitlines() if endpoint.is_file() else None)
                 assert re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", address)
