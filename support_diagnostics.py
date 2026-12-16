@@ -5,6 +5,8 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -204,6 +206,12 @@ def machine_details():
         finally:
             for pointer, _ in adapters:
                 release(pointer)
+    elif sys.platform == "darwin":
+        try:
+            info["cpu_name"] = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=2).strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
     return sanitize(info, "machine")
 
 
@@ -219,4 +227,8 @@ def peak_working_set_mib():
         counters = Counters(ctypes.sizeof(Counters))
         if get_memory(ctypes.c_void_p(-1), ctypes.byref(counters), counters.size):
             return counters.peak // (1024 * 1024)
+    elif sys.platform == "darwin":
+        import resource
+
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // (1024 * 1024)
     return None

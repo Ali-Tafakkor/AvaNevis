@@ -42,13 +42,13 @@ def watch_parent() -> None:
     parent = os.environ.get("AVANEVIS_PARENT_PID")
     if not parent:
         return
-    if sys.platform == "linux":
-        def watch_linux() -> None:
+    if sys.platform in {"linux", "darwin"}:
+        def watch_unix() -> None:
             while os.getppid() == int(parent):
                 time.sleep(0.5)
             os._exit(1)
 
-        threading.Thread(target=watch_linux, daemon=True).start()
+        threading.Thread(target=watch_unix, daemon=True).start()
         return
     if os.name != "nt":
         return

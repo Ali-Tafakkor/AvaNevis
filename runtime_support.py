@@ -18,6 +18,7 @@ import time
 import traceback
 import uuid
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -87,6 +88,11 @@ def read_json(path: Path) -> dict:
         return {}
 
 
+@lru_cache(maxsize=1)
+def macos_memory_size() -> int:
+    return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], timeout=2))
+
+
 def resources(root: Path) -> dict:
     values = {"logical_cpus": getattr(os, "process_cpu_count", os.cpu_count)() or 1}
     if os.name == "nt":
@@ -111,6 +117,18 @@ def resources(root: Path) -> dict:
                           re.findall(r"^(MemTotal|MemAvailable):\s+(\d+)\s+kB", source.read(), re.MULTILINE)}
             values.update(ram_mib=memory["MemTotal"], available_mib=memory["MemAvailable"])
         except (OSError, KeyError, ValueError):
+            pass
+    elif sys.platform == "darwin":
+        try:
+            total = macos_memory_size()
+            values["ram_mib"] = total // MIB
+            stats = subprocess.check_output(["/usr/bin/vm_stat"], text=True, timeout=2)
+            page_size = re.search(r"page size of (\d+) bytes", stats)
+            pages = re.findall(r"^Pages (?:free|inactive):\s+(\d+)\.", stats, re.MULTILINE)
+            if page_size and len(pages) == 2:
+                # Inactive pages can be reclaimed, so free pages alone understate available RAM.
+                values["available_mib"] = min(total, int(page_size[1]) * sum(map(int, pages))) // MIB
+        except (OSError, ValueError, subprocess.SubprocessError):
             pass
     try:
         values["disk_free_mib"] = shutil.disk_usage(root).free // MIB

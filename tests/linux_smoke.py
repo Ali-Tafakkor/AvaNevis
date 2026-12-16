@@ -142,15 +142,20 @@ def main(sample, mac_app=None):
                     assert endpoint.read_text().splitlines() == [address, token]
                     prepare(client, GOOYA, "online")
                     prepare(client, SHIVA, "github")
+                    check_file(client, sample)
                     if mac_app:
                         prepare(client, "shenava-rizeh-v1.6", "online")
                         result = request(client, "POST", "/api/reports/manual").json()
                         assert result["report"]["schema"] == 3 and result["online"], result
+                        assert result["report"]["ram_mib"] > 0 and result["report"]["available_mib"] >= 0
+                        assert result["report"]["details"]["machine"]["cpu_name"]
+                        conversion = result["report"]["details"]["conversions"][0]
+                        assert conversion["model"] == GOOYA and conversion["device"] == "cpu"
+                        assert conversion["attempts"][0]["peak_working_set_mib"] > 0
                         saved = request(client, "GET", f"/api/reports/{result['id']}/download",
                                         params={"revision": result["revision"]})
                         assert saved.json() == result["report"] and "attachment" in saved.headers["content-disposition"]
                         assert client.get("/api/update/download").status_code == 409
-                    check_file(client, sample)
                     check_microphone(address, token, sample, client, mac_app=bool(mac_app))
                     request(client, "POST", "/api/exit")
                 assert launcher.wait(timeout=15) == 0
