@@ -138,7 +138,7 @@ def build(output):
         (stage / "Applications").symlink_to("/Applications", target_is_directory=True)
         shutil.copyfile(HERE / "README.md", stage / "README-FA.md")
         # Build the HFS+ filesystem directly. The srcfolder mode stalls in DiskImages on the Intel runner.
-        uncompressed = work / "avanevis-volume.iso"
+        uncompressed = work / "avanevis-volume.dmg"
         subprocess.run(["hdiutil", "makehybrid", "-hfs", "-hfs-volume-name", "AvaNevis Pilot",
                         "-o", str(uncompressed), str(stage)], check=True, timeout=180)
         candidate = work / image.name
