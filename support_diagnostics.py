@@ -208,8 +208,10 @@ def machine_details():
                 release(pointer)
     elif sys.platform == "darwin":
         try:
-            info["cpu_name"] = subprocess.check_output(
-                ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=2).strip()
+            brand = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=2)
+            # Intel's brand string includes an @ before the clock speed. Keep the report's shared allowlist.
+            info["cpu_name"] = " ".join(re.sub(r"[^A-Za-z0-9 .&+()_\-]", " ", brand).split())[:96]
         except (OSError, subprocess.SubprocessError):
             pass
     return sanitize(info, "machine")
