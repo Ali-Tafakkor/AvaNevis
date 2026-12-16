@@ -60,7 +60,7 @@
           {{ model_sources(package_key, package, primary_ready, model.recommended) }}
           {% if model.package is defined and not primary_ready %}
             <details class="sidebar-details">
-              <summary>بستهٔ جیوا v3</summary>
+              <summary>{{ 'بستهٔ جیوا v3' if model.key == 'givia-persian-turbo' else 'بستهٔ پیشین شنوا' }}</summary>
               <span class="model-installed" data-installed="{{ model.key }}" {% if not model.available %}hidden{% endif %}>نصب شده</span>
               {{ model_sources(model.key, catalog[model.key], model.available) }}
             </details>
@@ -106,8 +106,8 @@
 
   <a class="model-source" href="{{ github_model_release }}" target="_blank" rel="noopener noreferrer">صفحهٔ عمومی بسته‌های مدل در گیت‌هاب</a>
 
-  {% if windows_update %}
-  <details class="sidebar-details" id="update-settings">
+  {% if product_updater %}
+  <details class="sidebar-details" id="update-settings" data-platform="{{ 'macos' if macos_product else 'windows' }}">
     <summary>به‌روزرسانی برنامه</summary>
     <p id="update-current" class="field-hint"></p>
     <p id="update-status" role="status"></p>
@@ -131,7 +131,7 @@
     <div class="setup-actions">
       <button id="open-manual-report" class="secondary-button glass" type="button">ارسال گزارش فنی</button>
       <button id="open-feedback" class="secondary-button glass" type="button">ارسال نظرات و پیشنهادات</button>
-      <button id="open-fault-report" class="text-button" type="button" hidden>مشاهدهٔ گزارش در انتظار</button>
+      <button id="open-fault-report" class="text-button" type="button" aria-controls="report-inbox" aria-haspopup="dialog">گزارش‌های در انتظار</button>
     </div>
     <p id="support-feedback" role="status"></p>
   </details>
@@ -174,7 +174,7 @@
     <p id="cpu-thread-status" class="field-hint" role="status"></p>
     <dl>
       <dt>سیستم‌عامل</dt>
-      <dd>{% if linux_product %}اوبونتو ۲۴٫۰۴ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.{% else %}ویندوز ۱۰ یا ۱۱ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.{% endif %}</dd>
+      <dd>{% if macos_product %}macOS 14 (Sonoma) یا جدیدتر، با Apple Silicon یا Intel مطابق بستهٔ نصب.{% elif linux_product %}اوبونتو ۲۴٫۰۴ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.{% else %}ویندوز ۱۰ یا ۱۱ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.{% endif %}</dd>
       <dt>حداقل پیشنهادی</dt>
       <dd>۸ گیگابایت رم و پردازندهٔ ۴ هسته‌ای در حد <bdi>Core i5-8250U</bdi> یا <bdi>Ryzen 5 2500U</bdi>.</dd>
       <dt>برای فایل‌های طولانی</dt>

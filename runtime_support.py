@@ -10,6 +10,7 @@ import os
 import queue
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -27,6 +28,7 @@ LIVE_CHUNK_BYTES = 4 * 16000 * 2
 LIVE_MAX_BYTES = 2 * 60 * 60 * 16000 * 2
 FEEDBACK_MAX_LENGTH = 500
 SHENAVA_MODEL_KEY = "shenava-koochik"
+SHENAVA_RIZEH_PACKAGE = "shenava-rizeh-v1.6"
 TINYASR_MODEL_KEY = "tinyasr-en-fa"
 TINYASR_ARABIC_PACKAGE = "tinyasr-ar"
 GIVIA_MODEL_KEY = "givia-persian-turbo"
@@ -35,9 +37,11 @@ TARANEH_MODEL_KEY = "taraneh"
 NEMOTRON_MODEL_KEY = "nemotron"
 LOMBALO_MODEL_KEY = "lombalo"
 LIVE_MODELS = (SHENAVA_MODEL_KEY, NEMOTRON_MODEL_KEY, TINYASR_MODEL_KEY)
-TINYASR_MODELS = {TINYASR_MODEL_KEY, LOMBALO_MODEL_KEY}
+TINYASR_LIVE_PACKAGES = {TINYASR_MODEL_KEY, SHENAVA_RIZEH_PACKAGE}
+TINYASR_MODELS = TINYASR_LIVE_PACKAGES | {LOMBALO_MODEL_KEY}
+UNPACKED_TINYASR_PACKAGES = {LOMBALO_MODEL_KEY, SHENAVA_RIZEH_PACKAGE}
 TINYASR_RUNTIME = Path(__file__).resolve().parent / "tinyasr-runtime"
-NATIVE_TINYASR_LIBRARY = "libtinyasr.so" if sys.platform == "linux" else "tinyasr.dll"
+NATIVE_TINYASR_LIBRARY = {"linux": "libtinyasr.so", "darwin": "libtinyasr.dylib"}.get(sys.platform, "tinyasr.dll")
 COMPUTE_MODES = ("auto", "gpu", "cpu")
 WAVE_MODES = ("auto", "off")
 # Keep schema-1 reports compatible with the deployed intake's model allowlist.
@@ -211,9 +215,12 @@ class Reports:
         self.root = root
         self.folder = root / "diagnostics"
         self.pending = self.folder / "pending"
+        self.recovery = self.folder / "journal-recovery"
         self.version = re.sub(r"[^0-9.]", "", version)[:24] or "0"
         self.endpoint = report_endpoint(base)
         self.lock = threading.RLock()
+        self.journal = diagnostics.ReportJournal(self.folder / "reports.sqlite3")
+        self.connectivity = (0.0, False)
 
     def remember(self, group, data):
         types = {"conversions": "conversion", "activity": "activity"}
@@ -234,8 +241,11 @@ class Reports:
         except OSError:
             pass
 
-    def event(self, area, event, phase, **fields):
+    def event(self, area, event, phase, *, archive=True, **fields):
         self.remember("activity", dict(area=area, event=event, phase=phase, **fields))
+        if archive and event in {"failed", "interrupted"}:
+            error = fields.get("error") or ("interrupted" if event == "interrupted" else "unexpected_error")
+            self.record(error, phase, {**fields, "area": area}, prompt=area != "update")
 
     def report_details(self, *, hardware=False, include_active=True):
         details = read_json(self.folder / "activity.json")
@@ -247,7 +257,8 @@ class Reports:
             details["machine"] = diagnostics.machine_details()
         return diagnostics.sanitize(details, "details")
 
-    def record(self, code: str, phase: str, context: dict | None = None, exit_code: int | None = None) -> dict | None:
+    def record(self, code: str, phase: str, context: dict | None = None, exit_code: int | None = None,
+               *, prompt=True, report_id=None, at=None) -> dict | None:
         try:
             context = context or {}
             values = resources(self.root)
@@ -258,19 +269,11 @@ class Reports:
                         **interrupted_run, "at": diagnostics.timestamp(),
                         "status": "interrupted", "error": code, "last_phase": phase,
                     })
-                files = sorted(self.pending.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
                 model = context.get("model")
-                if not isinstance(model, str) or model not in REPORT_MODELS:
-                    model = None
                 device = context.get("device")
-                if code != "manual_report" and files and time.time() - files[0].stat().st_mtime < 45:
-                    last = read_json(files[0])
-                    if (last.get("code"), last.get("phase"), last.get("model"), last.get("device")) == (code, phase, model, device):
-                        return
-                report_id = uuid.uuid4().hex
                 report = {
-                    "schema": 1, "id": report_id, "version": self.version,
-                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "schema": 1, "id": report_id or uuid.uuid4().hex, "version": self.version,
+                    "at": at or diagnostics.timestamp(),
                     "code": code if code in FAULTS else "unexpected_error",
                     "phase": phase if phase in PHASES else "request",
                     **values,
@@ -280,7 +283,7 @@ class Reports:
                     details["activity"] = [activity, *details.get("activity", [])][:18]
                 if details:
                     report.update(schema=2, details=details)
-                if model:
+                if isinstance(model, str) and model in REPORT_MODELS:
                     report["model"] = model
                 if device in {"cpu", "cuda"}:
                     report["device"] = device
@@ -292,41 +295,113 @@ class Reports:
                         report[key] = value
                 if exit_code is not None:
                     report["exit_code"] = f"{exit_code & 0xffffffff:08X}"
-                write_json(self.pending / f"{report_id}.json", report)
-                for expired in files[14:]:
-                    expired.unlink(missing_ok=True)
+                fault = None if code == "manual_report" else self.fault_fact(
+                    report, {**context, "code": code, "phase": phase})
+                try:
+                    self.journal.add(report, fault, prompt=prompt)
+                except (OSError, sqlite3.Error):
+                    write_json(self.recovery / f"{report['id']}.json",
+                               {"report": report, "fault": fault, "prompt": prompt})
                 return report
-        except OSError:
+        except (OSError, sqlite3.Error):
             # Reporting must never turn an I/O failure into an engine failure.
             pass
 
-    def get(self, report_id: str) -> dict:
+    @staticmethod
+    def fault_fact(report, context=None):
+        source = {**report, **(context or {})}
+        source.update(id=report["id"], at=report["at"], version=report["version"])
+        if source.get("code") not in diagnostics.SCHEMA["enums"]["failure"]:
+            source["code"] = "unexpected_error"
+        if source.get("phase") not in diagnostics.SCHEMA["enums"]["phase"]:
+            source["phase"] = "request"
+        for seconds, millis in (("duration_seconds", "audio_ms"), ("processed_seconds", "processed_ms")):
+            if millis not in source and type(source.get(seconds)) is int:
+                source[millis] = source[seconds] * 1000
+        return diagnostics.sanitize(source, "fault")
+
+    def prepare(self, report_id: str, revision=None):
         if not re.fullmatch(r"[0-9a-f]{32}", report_id):
-            return {}
-        return read_json(self.pending / f"{report_id}.json")
+            return {}, None
+        self.import_faults()
+        return self.journal.prepare(report_id, revision)
 
-    def oldest(self) -> dict:
-        self.import_native_faults()
-        try:
-            for path in sorted(self.pending.glob("*.json"), key=lambda item: item.stat().st_mtime):
-                if report := self.get(path.stem):
-                    return report
-        except OSError:
-            pass
-        return {}
-
-    def discard(self, report_id: str) -> None:
-        (self.pending / f"{report_id}.json").unlink(missing_ok=True)
+    def import_faults(self):
+        with self.lock:
+            for path in self.recovery.glob("*.json"):
+                try:
+                    entry = read_json(path)
+                    report = entry.get("report", {})
+                    if not isinstance(report, dict) or report.get("id") != path.stem:
+                        continue
+                    self.journal.add(report, entry.get("fault"), prompt=entry.get("prompt") is True)
+                    path.unlink(missing_ok=True)
+                except (OSError, sqlite3.Error):
+                    continue
+            for path in self.pending.glob("*.json"):
+                try:
+                    report = read_json(path)
+                    if report.get("id") != path.stem or report.get("code") not in FAULTS:
+                        continue
+                    if any(diagnostics.sanitize(report.get(key), rule) is None for key, rule in (
+                        ("id", "report_id"), ("at", "timestamp"), ("version", "version"),
+                    )):
+                        continue
+                    fault = None if report["code"] == "manual_report" else self.fault_fact(report)
+                    safe = {key: report[key] for key in ("id", "version", "at", "code", "phase") if key in report}
+                    safe["phase"] = safe.get("phase") if safe.get("phase") in PHASES else "request"
+                    for key in ("logical_cpus", "ram_mib", "available_mib", "commit_available_mib",
+                                "disk_free_mib", "windows_build", "threads", "duration_seconds",
+                                "processed_seconds", "min_available_mib", "line"):
+                        if type(report.get(key)) is int and 0 <= report[key] <= 100_000_000:
+                            safe[key] = report[key]
+                    for key, values in (("model", REPORT_MODELS), ("device", {"cpu", "cuda"}), ("source", REPORT_SOURCES)):
+                        if isinstance(report.get(key), str) and report[key] in values:
+                            safe[key] = report[key]
+                    if diagnostics.sanitize(report.get("exit_code"), "hex_code"):
+                        safe["exit_code"] = report["exit_code"]
+                    if details := diagnostics.sanitize(report.get("details"), "details"):
+                        safe["details"] = details
+                    self.journal.add(safe, fault)
+                    path.unlink(missing_ok=True)
+                except (OSError, sqlite3.Error):
+                    continue
+            self.import_native_faults()
 
     def import_native_faults(self) -> None:
         try:
             for path in self.folder.glob("native-*.txt"):
                 code = path.read_text(encoding="utf-8-sig")[:48].strip()
-                if code in {"desktop_error", "webview_error"}:
-                    self.record(code, "desktop")
-                path.unlink(missing_ok=True)
+                report_id = path.stem.removeprefix("native-")
+                if code in {"desktop_error", "webview_error"} and re.fullmatch(r"[0-9a-f]{32}", report_id):
+                    at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
+                    if self.record(code, "desktop", report_id=report_id, at=at):
+                        path.unlink(missing_ok=True)
         except OSError:
             pass
+
+    @staticmethod
+    def eligible_size(report):
+        return len(json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= diagnostics.REPORT_LIMIT
+
+    def online(self, *, refresh=False):
+        if not self.endpoint:
+            return False
+        until, available = self.connectivity
+        if not refresh and time.monotonic() < until:
+            return available
+        import httpx
+
+        available = False
+        try:
+            endpoint = urlsplit(self.endpoint)
+            response = httpx.get(f"{endpoint.scheme}://{endpoint.netloc}/v1/capabilities",
+                                 timeout=3.0, follow_redirects=False)
+            available = response.status_code == 200 and 3 in response.json().get("report_schemas", ())
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+            pass
+        self.connectivity = (time.monotonic() + (30 if available else 12), available)
+        return available
 
     def deliver(self, report: dict) -> bool:
         if not self.endpoint:
@@ -335,10 +410,12 @@ class Reports:
 
         try:
             response = httpx.post(self.endpoint, json=report, timeout=8.0, follow_redirects=False)
-            if report.get("schema") == 2 and response.status_code in {400, 413}:
+            if report.get("schema") in {2, 3} and response.status_code in {400, 413}:
                 raise ReportRejected()
             return response.status_code in (200, 201, 202) and response.json().get("id") == report["id"]
         except (httpx.HTTPError, ValueError, AttributeError):
+            if report.get("schema") == 3:
+                self.connectivity = (time.monotonic() + 12, False)
             return False
 
     def send_feedback(self, report_id: str, message: str) -> bool:
@@ -348,13 +425,6 @@ class Reports:
             "code": "feedback", "phase": "request", "message": message,
         })
 
-    def send(self, report_id: str) -> bool:
-        with self.lock:
-            report = self.get(report_id)
-            if not report or not self.deliver(report):
-                return False
-            self.discard(report_id)
-            return True
 
 
 def configured_threads(root: Path, system: dict) -> int:

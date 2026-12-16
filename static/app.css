@@ -96,6 +96,24 @@ body:has(.background-wave:is([data-quality="light"], [data-motion="off"], [data-
 .exit-confirmation button { min-inline-size: 52px; min-block-size: 32px; padding: 5px 9px; font-size: .76rem; }
 
 .desk-content { min-width: 0; max-width: 880px; margin-inline: auto; }
+.work-mode { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 6px; margin-block: 0 16px; border-radius: 20px; }
+.work-mode button { color: inherit; background: transparent; border: 1px solid transparent; border-radius: 14px; padding: 10px 12px; font: inherit; cursor: pointer; }
+.work-mode button[aria-pressed="true"] { border-color: var(--line); background: var(--soft); font-weight: 700; }
+.typing-controls { display: grid; gap: 10px; }
+.typing-controls .field { margin-bottom: 4px; }
+.switch-row, .shortcut-row { display: flex; position: relative; align-items: center; justify-content: space-between; gap: 14px; padding: 10px 12px; background: var(--tint); border: 1px solid var(--line); border-radius: 14px; }
+.switch-row { cursor: pointer; }
+.switch-row input { position: absolute; inset-inline-end: 10px; opacity: 0; }
+.switch-track { display: inline-flex; flex: 0 0 44px; align-items: center; direction: ltr; height: 24px; padding: 3px; border: 1px solid var(--line); border-radius: 99px; background: var(--soft); }
+.switch-track::before { content: ""; height: 16px; width: 16px; border-radius: 50%; background: currentColor; }
+.switch-row input:checked + .switch-track { justify-content: flex-end; color: #0c3028; background: #98dac5; border-color: #98dac5; }
+.switch-row input:focus-visible + .switch-track { outline: 2px solid currentColor; outline-offset: 3px; }
+#direct-key, #direct-shortcut-preview { font-family: system-ui, sans-serif; font-weight: 600; }
+#direct-shortcut-capture { display: grid; place-items: center; min-height: 65px; padding: 12px; margin-block: 12px; border: 1px dashed var(--line); border-radius: 14px; background: var(--tint); }
+#direct-shortcut-capture:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.direct-history-output { padding: 10px; margin-block: 8px; border-radius: 12px; background: var(--tint); }
+.direct-history-output p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.direct-history-output audio { width: min(100%, 400px); display: block; }
 .workspace-heading { margin-bottom: 26px; }
 .workspace-heading h2 { margin: 0 0 8px; font-size: clamp(1.85rem, 3.1vw, 2.85rem); font-weight: 550; line-height: 1.35; }
 .workspace-heading p { margin: 0; color: var(--muted); line-height: 1.85; font-size: .92rem; }

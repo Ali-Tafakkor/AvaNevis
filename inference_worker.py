@@ -14,8 +14,9 @@ from pathlib import Path
 
 from support_diagnostics import peak_working_set_mib
 from runtime_support import (
-    GIVIA_V5_PACKAGE, LIVE_CHUNK_BYTES, LIVE_MODELS, LOMBALO_MODEL_KEY, NEMOTRON_MODEL_KEY,
-    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_MODEL_KEY, TINYASR_MODELS, fault_code, fault_location,
+    GIVIA_V5_PACKAGE, LIVE_CHUNK_BYTES, LIVE_MODELS, NEMOTRON_MODEL_KEY,
+    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_LIVE_PACKAGES, TINYASR_MODELS,
+    UNPACKED_TINYASR_PACKAGES, fault_code, fault_location,
 )
 
 
@@ -78,12 +79,12 @@ def load_model(payload: dict):
             from tinyasr_native import NativeTinyASR
 
             return NativeTinyASR(directory, payload["threads"], payload.get("beam", 1),
-                                 payload.get("language", "fa"), unpacked=key == LOMBALO_MODEL_KEY,
+                                 payload.get("language", "fa"), unpacked=key in UNPACKED_TINYASR_PACKAGES,
                                  backend=backend, automatic=payload.get("automatic", False))
         from tinyasr_engine import TinyASR
 
         return TinyASR(directory, threads=payload["threads"], beam=payload.get("beam", 1),
-                       language=payload.get("language", "fa"), unpacked=key == LOMBALO_MODEL_KEY)
+                       language=payload.get("language", "fa"), unpacked=key in UNPACKED_TINYASR_PACKAGES)
     if key == SHENAVA_MODEL_KEY:
         from sherpa_onnx import OfflineRecognizer
 
@@ -343,7 +344,7 @@ def convert_live(payload: dict, model, set_phase) -> None:
     samples = 0
     key = payload["model"]
     streaming = NemotronStream(model) if key == NEMOTRON_MODEL_KEY else None
-    goya_session = model.live_session() if key == TINYASR_MODEL_KEY else nullcontext()
+    goya_session = model.live_session() if key in TINYASR_LIVE_PACKAGES else nullcontext()
     device = "cpu"
     with goya_session as goya, wave.open(payload["media"], "wb") as recording:
         recording.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
@@ -405,7 +406,7 @@ def main() -> None:
             emit("loaded")
             convert(payload, model, set_phase)
         elif action == "live":
-            if payload["model"] not in LIVE_MODELS:
+            if payload["model"] not in LIVE_MODELS and payload["model"] not in TINYASR_LIVE_PACKAGES:
                 raise ValueError("Unsupported model for microphone capture")
             convert_live(payload, model, set_phase)
         else:

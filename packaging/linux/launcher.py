@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -s
-"""Start the Ubuntu Pilot using its own authenticated local browser session."""
+"""Start the Unix desktop Pilot using its own authenticated local browser session."""
 
 import argparse
 import fcntl
@@ -23,6 +23,8 @@ LOCAL_ADDRESS = re.compile(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}")
 
 
 def profile_dir():
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "AvaNevis Pilot"
     base = Path(os.environ.get("XDG_DATA_HOME", ""))
     if not base.is_absolute():
         base = Path.home() / ".local" / "share"
@@ -50,12 +52,12 @@ def wait_for_endpoint(endpoint, *, process=None, expected=None):
 
 def open_interface(address, no_browser):
     if not no_browser and not webbrowser.open(address):
-        raise RuntimeError("مرورگر پیش‌فرض باز نشد. مرورگر پیش‌فرض اوبونتو را بررسی کنید.")
+        raise RuntimeError("مرورگر پیش‌فرض باز نشد. تنظیمات مرورگر سیستم را بررسی کنید.")
 
 
-def launch(no_browser):
+def launch(no_browser, profile=None):
     os.umask(0o077)
-    profile = profile_dir()
+    profile = profile.resolve() if profile else profile_dir()
     profile.mkdir(parents=True, exist_ok=True)
     endpoint = profile / "endpoint"
     with (profile / "launcher.lock").open("a") as lock:
@@ -85,11 +87,12 @@ def launch(no_browser):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="AvaNevis for Ubuntu")
+    parser = argparse.ArgumentParser(description="AvaNevis Pilot")
     parser.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--profile", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
-        return launch(args.no_browser)
+        return launch(args.no_browser, args.profile)
     except (OSError, RuntimeError) as error:
         print(error, file=sys.stderr)
         return 1

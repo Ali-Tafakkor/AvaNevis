@@ -33,6 +33,10 @@
   };
   let capture = null;
   let selecting = false;
+  const native = window.chrome?.webview;
+  const directButton = get("open-direct-typing");
+  const directPreview = get("direct-live-preview");
+  let directPreparing = false;
 
   const bars = Array.from({ length: 40 }, () => meter.appendChild(document.createElement("i")));
 
@@ -253,6 +257,7 @@
         : "ضبط پایان یافت.");
     }
     window.dispatchEvent(new Event("history-changed"));
+    if (session.direct) native.postMessage({ action: "direct-complete", run: session.direct });
   }
 
   async function poll(session) {
@@ -260,10 +265,16 @@
       const data = await request(`/${session.id}?from=${session.parts}`);
       if (capture !== session) return;
       if (data.text.length && !session.discard) {
-        confirmed.append(document.createTextNode((session.parts ? " " : "") + data.text.join(" ")));
+        const addition = (session.parts ? " " : "") + data.text.join(" ");
+        confirmed.append(document.createTextNode(addition));
+        if (session.direct) native.postMessage({ action: "direct-text", run: session.direct, text: addition });
       }
       session.parts += data.text.length;
       preview.textContent = !session.discard && data.preview ? (session.parts ? " " : "") + data.preview : "";
+      if (session.direct && directPreview) {
+        directPreview.textContent = confirmed.textContent + preview.textContent;
+        directPreview.hidden = !directPreview.textContent;
+      }
       text.hidden = !confirmed.textContent && !preview.textContent;
       const time = Math.floor(data.recorded_seconds);
       get("live-time").textContent = `${digits.format(Math.floor(time / 60))}:${seconds.format(time % 60)}`;
@@ -353,16 +364,14 @@
       if (!["queued", "loading_model"].includes(state.status)) break;
       await new Promise(resolve => setTimeout(resolve, 250));
     }
-    throw new Error("مدل گویا برای ضبط آماده نشد. دوباره تلاش کنید.");
+    throw new Error("مدل برای ضبط آماده نشد. دوباره تلاش کنید.");
   }
 
-  start.onclick = async () => {
-    if (capture || chooseDevice.hidden || !device.value || open.disabled) return;
-    const option = liveModel.selectedOptions[0];
-    if (!option || option.disabled) return;
+  async function startCapture(direct = null) {
+    if (capture || selecting || start.disabled || (!direct && (chooseDevice.hidden || !device.value))) return false;
+    const option = direct ? [...liveModel.options].find(item => item.value === direct.model) : liveModel.selectedOptions[0];
+    if (!option || option.disabled || (direct && modelLanguageUnavailable(option))) return false;
     const model = option.value;
-    const packetSeconds = Number(option.dataset.packetSeconds);
-    const streaming = packetSeconds < 4;
     const label = option.textContent.trim();
     start.disabled = close.disabled = true;
     const previousModelControl = chooseModel.hidden;
@@ -372,8 +381,20 @@
     let stream;
     let id;
     try {
+      const prepared = await request("", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model, language: model === goya && !direct ? liveLanguage.value : "fa",
+          ...(direct ? { direct_application: direct.application } : {}) }),
+      });
+      id = prepared.id;
+      const packetSeconds = Number(prepared.packet_seconds ?? option.dataset.packetSeconds);
+      const streaming = packetSeconds < 4;
+      if (streaming || direct) await waitForModel(id);
       context = new AudioContext({ sampleRate: 16000 });
-      await context.resume();
+      const resumed = context.resume();
+      await (direct ? Promise.race([resumed, new Promise((_, reject) => {
+        setTimeout(() => reject(new Error("ضبط از این پنجره آغاز نشد.")), 8000);
+      })]) : resumed);
       if (context.sampleRate !== 16000 || !context.audioWorklet) throw new Error("این پنجره از ضبط ۱۶ کیلوهرتزی پشتیبانی نمی‌کند.");
       await context.audioWorklet.addModule("/static/live-processor.js");
       const node = new AudioWorkletNode(context, "avanevis-microphone", {
@@ -381,13 +402,9 @@
       });
       const analyser = context.createAnalyser();
       analyser.fftSize = 256;
-      ({ id } = await request("", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model, language: model === goya ? liveLanguage.value : "fa" }),
-      }));
-      if (model === goya) await waitForModel(id);
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: device.value }, channelCount: 1 } });
-      const session = { id, context, stream, node, analyser, model, streaming, label, mode: "recording", next: 0, queued: 0, parts: 0,
+      stream = await navigator.mediaDevices.getUserMedia({ audio: direct ? { channelCount: 1 } :
+        { deviceId: { exact: device.value }, channelCount: 1 } });
+      const session = { id, context, stream, node, analyser, model, streaming, label, direct: direct?.run, mode: "recording", next: 0, queued: 0, parts: 0,
         failures: 0, sending: Promise.resolve() };
       capture = session;
       node.port.onmessage = ({ data }) => {
@@ -402,6 +419,7 @@
       context.createMediaStreamSource(stream).connect(analyser).connect(node).connect(context.destination);
       recordDiagnostic("ready", "capture");
       confirmed.textContent = preview.textContent = "";
+      if (direct && directPreview) { directPreview.textContent = ""; directPreview.hidden = true; }
       text.hidden = true;
       get("live-time").textContent = "۰:۰۰";
       engine.hidden = true;
@@ -413,6 +431,7 @@
       animateCapture(session, true);
       showMeter(session);
       poll(session);
+      return true;
     } catch (error) {
       recordDiagnostic("failed", "capture", error.status ? "http_status" : microphoneReason(error), error.status);
       if (capture) stopCapture(capture, true);
@@ -424,8 +443,215 @@
         start.disabled = close.disabled = false;
       }
       status.textContent = microphoneError(error);
+      if (direct) get("direct-status").textContent = status.textContent;
+      return false;
     }
-  };
+  }
+  function modelLanguageUnavailable(option) {
+    if (option.value !== goya) return false;
+    const installed = fileModel.querySelector(`option[value="${goya}"]`);
+    return !JSON.parse(installed?.dataset.goyaLanguages || "{}").fa;
+  }
+  start.onclick = () => startCapture();
+
+  if (native && directButton) {
+    const panel = get("direct-typing");
+    const conversion = get("conversion-content");
+    const conversionButton = get("open-conversion");
+    const enabled = get("direct-enabled");
+    const tray = get("direct-tray");
+    const hotkey = get("direct-hotkey");
+    const keyField = get("direct-key");
+    const directStatus = get("direct-status");
+    const model = get("direct-model");
+    const dialog = get("direct-shortcut-dialog");
+    const captureBox = get("direct-shortcut-capture");
+    const keyPreview = get("direct-shortcut-preview");
+    const keyStatus = get("direct-shortcut-status");
+    const keySave = get("direct-shortcut-save");
+    const mouseKeys = [1, 4, 2, 5, 6];
+    const namedKeys = {
+      1: "Mouse Left", 2: "Mouse Right", 4: "Mouse Middle", 5: "Mouse Back", 6: "Mouse Forward",
+      8: "Backspace", 9: "Tab", 13: "Enter", 16: "Shift", 17: "Ctrl", 18: "Alt", 19: "Pause",
+      20: "Caps Lock", 27: "Esc", 32: "Space", 33: "Page Up", 34: "Page Down", 35: "End",
+      36: "Home", 37: "←", 38: "↑", 39: "→", 40: "↓", 44: "Print Screen", 45: "Insert",
+      46: "Delete", 91: "Win", 93: "Menu", 106: "Num *", 107: "Num +", 109: "Num −",
+      110: "Num .", 111: "Num /", 144: "Num Lock", 145: "Scroll Lock",
+      186: ";", 187: "=", 188: ",", 189: "−", 190: ".", 191: "/", 192: "`",
+      219: "[", 220: "\\", 221: "]", 222: "'", 226: "Intl \\",
+    };
+    const keyCodes = {
+      Backspace: 8, Tab: 9, Enter: 13, NumpadEnter: 13, Pause: 19, CapsLock: 20, Escape: 27,
+      Space: 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38,
+      ArrowRight: 39, ArrowDown: 40, PrintScreen: 44, Insert: 45, Delete: 46, ContextMenu: 93,
+      NumpadMultiply: 106, NumpadAdd: 107, NumpadSubtract: 109, NumpadDecimal: 110,
+      NumpadDivide: 111, NumLock: 144, ScrollLock: 145, Semicolon: 186, Equal: 187, Comma: 188,
+      Minus: 189, Period: 190, Slash: 191, Backquote: 192, BracketLeft: 219, Backslash: 220,
+      BracketRight: 221, Quote: 222, IntlBackslash: 226,
+    };
+    let settings = { enabled: false, tray: true, hotkey: true, model: "shenava-koochik", keys: [17, 16, 120] };
+    let candidate = [];
+    let peak = new Set();
+    const held = new Set();
+    let check = 0;
+    let approved = false;
+    let captured = false;
+    let stopPending = false;
+
+    function keyName(key) {
+      if (namedKeys[key]) return namedKeys[key];
+      if (key >= 112 && key <= 135) return `F${key - 111}`;
+      if (key >= 96 && key <= 105) return `Num ${key - 96}`;
+      return String.fromCharCode(key);
+    }
+
+    function formatKeys(keys) { return keys.map(keyName).join(" + "); }
+
+    function virtualKey(event) {
+      const { code } = event;
+      if (code.startsWith("Control")) return 17;
+      if (code.startsWith("Shift")) return 16;
+      if (code.startsWith("Alt")) return 18;
+      if (code.startsWith("Meta")) return 91;
+      if (/^Key[A-Z]$/.test(code)) return code.charCodeAt(3);
+      if (/^Digit[0-9]$/.test(code)) return code.charCodeAt(5);
+      if (/^Numpad[0-9]$/.test(code)) return 96 + Number(code.slice(-1));
+      if (/^F(?:[1-9]|1\d|2[0-4])$/.test(code)) return 111 + Number(code.slice(1));
+      return keyCodes[code] || 0;
+    }
+
+    function captureKey(key, down) {
+      if (!key) return;
+      if (down) {
+        if (!held.size) {
+          peak = new Set();
+          approved = false;
+          captured = false;
+          keySave.disabled = true;
+          keyStatus.textContent = "";
+          check += 1;
+        }
+        held.add(key);
+        if (!captured && held.size >= peak.size) peak = new Set(held);
+        keyPreview.textContent = formatKeys([...peak].slice(0, 4));
+      } else {
+        held.delete(key);
+        if (held.size || !peak.size || captured) return;
+        captured = true;
+        candidate = [...peak];
+        if (candidate.length > 4) {
+          keyStatus.textContent = "حداکثر چهار کلید را با هم فشار دهید.";
+          return;
+        }
+        keyStatus.textContent = "در حال بررسی شورت‌کات…";
+        native.postMessage({ action: "direct-check", keys: candidate, check });
+      }
+    }
+
+    function syncDirectModels() {
+      syncButton();
+      for (const option of model.options) {
+        const source = [...liveModel.options].find(item => item.value === option.value);
+        option.disabled = !source || source.disabled || modelLanguageUnavailable(source);
+      }
+    }
+
+    function showSection(direct) {
+      panel.hidden = !direct;
+      conversion.hidden = direct;
+      directButton.setAttribute("aria-pressed", String(direct));
+      conversionButton.setAttribute("aria-pressed", String(!direct));
+      if (direct) native.postMessage({ action: "direct-settings" });
+      else window.dispatchEvent(new Event("typing-view-hidden"));
+    }
+
+    function saveSettings(keys = settings.keys) {
+      native.postMessage({ action: "direct-save", enabled: enabled.checked, tray: tray.checked,
+        hotkey: hotkey.checked, model: model.value || settings.model, keys });
+    }
+
+    get("work-modes").hidden = false;
+    directButton.onclick = () => showSection(true);
+    conversionButton.onclick = () => showSection(false);
+    for (const control of [enabled, tray, hotkey, model]) control.onchange = () => saveSettings();
+    syncDirectModels();
+    window.addEventListener("models-changed", syncDirectModels);
+    get("direct-change-key").onclick = () => {
+      held.clear();
+      peak = new Set();
+      candidate = [];
+      approved = captured = false;
+      keyPreview.textContent = "—";
+      keyStatus.textContent = "";
+      keySave.disabled = true;
+      native.postMessage({ action: "direct-capture", active: true });
+      dialog.showModal();
+      captureBox.focus();
+    };
+    get("direct-shortcut-cancel").onclick = () => dialog.close();
+    keySave.onclick = () => {
+      if (!approved || held.size) return;
+      dialog.close();
+      saveSettings(candidate);
+    };
+    dialog.addEventListener("close", () => native.postMessage({ action: "direct-capture", active: false }));
+    dialog.addEventListener("keydown", event => {
+      if (event.target !== captureBox) return;
+      if (event.key === "Escape" && !held.size) { dialog.close(); return; }
+      event.preventDefault();
+      if (!event.repeat) captureKey(virtualKey(event), true);
+    });
+    dialog.addEventListener("keyup", event => {
+      if (event.target !== captureBox) return;
+      event.preventDefault();
+      captureKey(virtualKey(event), false);
+    });
+    captureBox.onpointerdown = event => { event.preventDefault(); captureKey(mouseKeys[event.button], true); };
+    window.addEventListener("pointerup", event => {
+      if (dialog.open && held.has(mouseKeys[event.button])) captureKey(mouseKeys[event.button], false);
+    });
+    captureBox.oncontextmenu = event => event.preventDefault();
+
+    native.addEventListener("message", async ({ data }) => {
+      if (data?.action === "direct-settings") {
+        settings = data;
+        enabled.checked = data.enabled;
+        tray.checked = data.tray;
+        hotkey.checked = data.hotkey;
+        model.value = data.model;
+        keyField.textContent = formatKeys(data.keys);
+        syncDirectModels();
+      } else if (data?.action === "direct-checked" && data.check === check && dialog.open) {
+        approved = ["available", "custom"].includes(data.result);
+        keySave.disabled = !approved;
+        keyStatus.textContent = {
+          available: "این شورت‌کات در ویندوز آزاد است.",
+          occupied: "این شورت‌کات قبلاً ثبت شده یا برای ویندوز رزرو است. ترکیب دیگری وارد کنید.",
+          custom: "ترکیب دریافت شد. ویندوز برای این نوع ترکیب امکان بررسی تداخل سراسری را ندارد.",
+          invalid: "یک کلید اصلی وارد کنید. کلیک چپ یا راست را همراه کلید دیگری بزنید.",
+        }[data.result] || "";
+      } else if (data?.action === "direct-status") {
+        directStatus.textContent = data.message;
+      } else if (data?.action === "direct-start") {
+        directPreparing = true;
+        stopPending = false;
+        const started = await startCapture(data);
+        directPreparing = false;
+        if (!started) {
+          native.postMessage({ action: "direct-complete", run: data.run, failed: true });
+        } else if (stopPending) {
+          stopCapture(capture);
+        } else {
+          native.postMessage({ action: "direct-recording", run: data.run });
+        }
+      } else if (data?.action === "direct-stop") {
+        if (capture?.direct === data.run) stopCapture(capture);
+        else if (directPreparing) stopPending = true;
+      } else if (data?.action === "direct-exit") {
+        get("exit-product")?.click();
+      }
+    });
+  }
 
   pause.onclick = async () => {
     const session = capture;

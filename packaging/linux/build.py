@@ -36,7 +36,10 @@ def copy_files(source, destination, names):
 
 def build_native(directory, output):
     subprocess.run(["git", "init", "-q", str(directory)], check=True)
-    subprocess.run(["git", "-C", str(directory), "fetch", "--depth=1", "https://github.com/dkaraush/tinyasr.git",
+    subprocess.run(["git", "-C", str(directory), "remote", "add", "origin", "https://github.com/dkaraush/tinyasr.git"],
+                   check=True)
+    subprocess.run(["git", "-C", str(directory), "sparse-checkout", "set", "src"], check=True)
+    subprocess.run(["git", "-C", str(directory), "fetch", "--depth=1", "--filter=blob:none", "origin",
                     TINYASR_RUNTIME_REVISION], check=True)
     subprocess.run(["git", "-C", str(directory), "checkout", "--detach", "FETCH_HEAD"], check=True)
     revision = subprocess.check_output(["git", "-C", str(directory), "rev-parse", "HEAD"], text=True).strip()

@@ -1,5 +1,6 @@
-"""Verify the installed Ubuntu package in an isolated profile."""
+"""Verify an installed Unix desktop Pilot in an isolated profile."""
 
+import argparse
 import os
 import re
 import socket
@@ -69,7 +70,7 @@ def check_file(client, sample):
     print("Native Gooya file conversion, history and PDF/Markdown/Word exports passed.", flush=True)
 
 
-def check_microphone(address, token, sample, client):
+def check_microphone(address, token, sample, client, *, mac_app=False):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(args=[
             "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
@@ -80,7 +81,8 @@ def check_microphone(address, token, sample, client):
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(f"{address}/open?key={token}")
-            assert page.locator("#update-settings").count() == 0
+            assert page.locator("#update-settings").count() == int(mac_app)
+            assert page.locator("#work-modes").count() == 0
             page.locator("#new-job").click()
             page.locator("#open-live").click()
             assert page.locator("#live-model").input_value() == ""
@@ -110,14 +112,16 @@ def check_microphone(address, token, sample, client):
     print("Browser model picker, live Gooya and Shiva, pause/resume and recorded WAV passed.", flush=True)
 
 
-def main(sample):
-    with tempfile.TemporaryDirectory(prefix="avanevis-ubuntu-smoke-") as work, socket.socket() as busy:
+def main(sample, mac_app=None):
+    with tempfile.TemporaryDirectory(prefix="avanevis-desktop-smoke-") as work, socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
         busy.listen()
         env = dict(os.environ, XDG_DATA_HOME=work, AVANEVIS_RESTART_PORT=str(busy.getsockname()[1]))
         profile = Path(work) / "avanevis-pilot"
+        command = ([str(mac_app / "Contents" / "MacOS" / "AvaNevis"), "--no-browser", "--profile", str(profile)]
+                   if mac_app else ["avanevis-pilot", "--no-browser"])
         endpoint = profile / "endpoint"
-        with subprocess.Popen(["avanevis-pilot", "--no-browser"], env=env) as launcher:
+        with subprocess.Popen(command, env=env) as launcher:
             try:
                 address, token = wait_for(lambda: endpoint.read_text().splitlines() if endpoint.is_file() else None)
                 assert re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", address)
@@ -131,13 +135,21 @@ def main(sample):
                     request(client, "GET", "/open", params={"key": token})
                     assert client.get("/api/system", headers={"Host": "invalid.local"}).status_code == 403
                     assert client.post("/api/live", headers={"Origin": "https://invalid.local"}).status_code == 403
-                    assert client.get("/api/update").status_code == 404
-                    subprocess.run(["avanevis-pilot", "--no-browser"], env=env, check=True, timeout=10)
+                    assert client.get("/api/update").status_code == (200 if mac_app else 404)
+                    subprocess.run(command, env=env, check=True, timeout=10)
                     assert endpoint.read_text().splitlines() == [address, token]
                     prepare(client, GOOYA, "online")
                     prepare(client, SHIVA, "github")
+                    if mac_app:
+                        prepare(client, "shenava-rizeh-v1.6", "online")
+                        result = request(client, "POST", "/api/reports/manual").json()
+                        assert result["report"]["schema"] == 3 and result["online"], result
+                        saved = request(client, "GET", f"/api/reports/{result['id']}/download",
+                                        params={"revision": result["revision"]})
+                        assert saved.json() == result["report"] and "attachment" in saved.headers["content-disposition"]
+                        assert client.get("/api/update/download").status_code == 409
                     check_file(client, sample)
-                    check_microphone(address, token, sample, client)
+                    check_microphone(address, token, sample, client, mac_app=bool(mac_app))
                     request(client, "POST", "/api/exit")
                 assert launcher.wait(timeout=15) == 0
                 assert not endpoint.exists()
@@ -157,4 +169,8 @@ def main(sample):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("sample", type=Path)
+    parser.add_argument("--mac-app", type=Path)
+    options = parser.parse_args()
+    main(options.sample.resolve(), options.mac_app.resolve() if options.mac_app else None)

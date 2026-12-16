@@ -55,19 +55,25 @@ def installed_changes(install: Path, version: str) -> list[str]:
     return []
 
 
-def candidate(release: dict, current: str, pilot: bool) -> dict | None:
+def candidate(release: dict, current: str, pilot: bool, *, mac_arch: str | None = None) -> dict | None:
     if not isinstance(release, dict) or release.get("draft") or (release.get("prerelease") and not pilot):
         return None
     tag = release.get("tag_name")
-    if not isinstance(tag, str) or not tag.startswith("v"):
+    prefix = "macos-v" if mac_arch else "v"
+    if not isinstance(tag, str) or not tag.startswith(prefix):
         return None
     try:
-        version = tag[1:]
+        version = tag[len(prefix):]
         if version_tuple(version) <= version_tuple(current):
             return None
     except ValueError:
         return None
-    name = f"AvaNevis-{version}-Windows-x64-{'Pilot-' if pilot else ''}Setup.exe"
+    if mac_arch:
+        if mac_arch not in {"arm64", "x86_64"}:
+            return None
+        name = f"AvaNevis-{version}-macOS-{mac_arch}{'-Pilot' if pilot else ''}.dmg"
+    else:
+        name = f"AvaNevis-{version}-Windows-x64-{'Pilot-' if pilot else ''}Setup.exe"
     url = f"{DOWNLOAD}{tag}/{name}"
     for asset in release.get("assets", []):
         if asset.get("name") != name or asset.get("browser_download_url") != url:
@@ -77,7 +83,7 @@ def candidate(release: dict, current: str, pilot: bool) -> dict | None:
             return None
         digest = re.fullmatch(r"sha256:([0-9a-f]{64})", str(asset.get("digest", "")).lower())
         if digest:
-            return {"version": version, "url": url, "size": size, "sha256": digest[1],
+            return {"version": version, "name": name, "url": url, "size": size, "sha256": digest[1],
                     "notes": release_notes(str(release.get("body") or ""))}
     return None
 
@@ -121,7 +127,10 @@ def download_update(client: httpx.Client, item: dict, destination: Path, cancell
         partial.unlink(missing_ok=True)
 
 
-class WindowsUpdate:
+class ReleaseUpdate:
+    installer_name = "setup.exe"
+    mac_arch = None
+
     def __init__(self, root: Path, install: Path, version: str, pilot: bool, diagnostic=None):
         self.root = root
         self.install = install
@@ -129,7 +138,7 @@ class WindowsUpdate:
         self.pilot = pilot
         self.diagnostic = diagnostic
         self.folder = root / "updates"
-        self.setup = self.folder / "setup.exe"
+        self.setup = self.folder / self.installer_name
         self.changes = installed_changes(install, version)
         self.lock = threading.RLock()
         self.cancelled = threading.Event()
@@ -200,7 +209,8 @@ class WindowsUpdate:
                 else:
                     response.raise_for_status()
                     releases = response.json() if self.pilot else [response.json()]
-                items = [item for release in releases if (item := candidate(release, self.version, self.pilot))]
+                items = [item for release in releases
+                         if (item := candidate(release, self.version, self.pilot, mac_arch=self.mac_arch))]
             with self.lock:
                 self.item = max(items, key=lambda item: version_tuple(item["version"])) if items else None
                 self.state = "available" if self.item else "current"
@@ -244,6 +254,8 @@ class WindowsUpdate:
         with self.lock:
             self.received = received
 
+
+class WindowsUpdate(ReleaseUpdate):
     def begin_install(self) -> None:
         with self.lock:
             if self.state != "ready" or not self.item:

@@ -73,6 +73,8 @@ def supervise(root: Path) -> int:
         model = context.get("model")
         if context.get("phase") in ("load", "decode", "transcribe") and isinstance(model, str) and model in MODELS:
             reports.record("interrupted", context["phase"], context)
+        else:
+            reports.record("interrupted", "startup", prompt=False)
     try:
         marker.unlink(missing_ok=True)
         active.unlink(missing_ok=True)

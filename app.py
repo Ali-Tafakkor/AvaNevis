@@ -39,7 +39,10 @@ PRODUCT_HOME = os.environ.get("WHISPER_PRODUCT_HOME")
 ISOLATE_INFERENCE = bool(PRODUCT_HOME)
 USER_ROOT = Path(PRODUCT_HOME) if PRODUCT_HOME else BASE_DIR
 LINUX_PRODUCT = bool(PRODUCT_HOME) and sys.platform == "linux"
-MODELS_DIR = (USER_ROOT if LINUX_PRODUCT else BASE_DIR) / "models"
+WINDOWS_PRODUCT = bool(PRODUCT_HOME) and sys.platform == "win32"
+MACOS_PRODUCT = bool(PRODUCT_HOME) and sys.platform == "darwin"
+RIZEH_PRODUCT = WINDOWS_PRODUCT or MACOS_PRODUCT
+MODELS_DIR = (USER_ROOT if LINUX_PRODUCT or MACOS_PRODUCT else BASE_DIR) / "models"
 DATA_DIR = USER_ROOT / "data"
 JOBS_DIR = DATA_DIR / "jobs"
 VIEW_FILE = DATA_DIR / "workspace.json"
@@ -52,6 +55,7 @@ NAVA_MODEL_KEY = "nava-ct2"
 GIVIA_MODEL_KEY = runtime.GIVIA_MODEL_KEY
 GIVIA_V5_PACKAGE = runtime.GIVIA_V5_PACKAGE
 SHENAVA_MODEL_KEY = runtime.SHENAVA_MODEL_KEY
+SHENAVA_RIZEH_PACKAGE = runtime.SHENAVA_RIZEH_PACKAGE
 TINYASR_MODEL_KEY = runtime.TINYASR_MODEL_KEY
 TINYASR_ARABIC_PACKAGE = runtime.TINYASR_ARABIC_PACKAGE
 GOYA_LANGUAGES = ("fa", "en", "ar")
@@ -84,9 +88,10 @@ if ISOLATE_INFERENCE:
         "forced_language": "fa",
     }
     MODEL_SPECS[SHENAVA_MODEL_KEY] = {
-        "label": "شیوا",
-        "short_label": "شیوا",
-        "description": "بیشترین سرعت",
+        "label": "شنوا" if RIZEH_PRODUCT else "شیوا",
+        "short_label": "شنوا" if RIZEH_PRODUCT else "شیوا",
+        "description": ("شنوا ریزهٔ ۱٫۶ برای فارسی و ضبط زنده. نسخهٔ پیشین تا آماده‌سازی مدل تازه قابل استفاده است."
+                        if RIZEH_PRODUCT else "بیشترین سرعت"),
         "path": MODELS_DIR / SHENAVA_MODEL_KEY,
         "forced_language": "fa",
     }
@@ -163,7 +168,11 @@ def record_activity(area, event, phase, **fields):
 
 
 updater = (WindowsUpdate(USER_ROOT, BASE_DIR, APP_VERSION, os.environ.get("AVANEVIS_PILOT") == "1",
-                         diagnostic=record_activity) if ISOLATE_INFERENCE and not LINUX_PRODUCT else None)
+                         diagnostic=record_activity) if WINDOWS_PRODUCT else None)
+if MACOS_PRODUCT:
+    from macos_update import MacOSUpdate
+
+    updater = MacOSUpdate(USER_ROOT, BASE_DIR, APP_VERSION, diagnostic=record_activity)
 setup_worker_stop = threading.Event()
 model_state: dict[str, Any] = {
     "state": "idle",
@@ -208,10 +217,12 @@ model_paths = {key: item["path"] for key, item in MODEL_SPECS.items()}
 if ISOLATE_INFERENCE:
     model_paths[TINYASR_ARABIC_PACKAGE] = MODELS_DIR / TINYASR_ARABIC_PACKAGE
     model_paths[GIVIA_V5_PACKAGE] = MODELS_DIR / GIVIA_V5_PACKAGE
+if RIZEH_PRODUCT:
+    model_paths[SHENAVA_RIZEH_PACKAGE] = MODELS_DIR / SHENAVA_RIZEH_PACKAGE
 model_setup = ModelSetup(
     model_paths,
     verify_model_load,
-    legacy_root=USER_ROOT / "models" if PRODUCT_HOME and not LINUX_PRODUCT else None,
+    legacy_root=USER_ROOT / "models" if WINDOWS_PRODUCT else None,
     diagnostic=record_activity,
 )
 
@@ -406,12 +417,19 @@ def givia_v5_ready() -> bool:
     return path is not None and catalog_files_ready(path, GIVIA_V5_PACKAGE)
 
 
+def shenava_rizeh_ready() -> bool:
+    path = model_paths.get(SHENAVA_RIZEH_PACKAGE)
+    return path is not None and catalog_files_ready(path, SHENAVA_RIZEH_PACKAGE)
+
+
 def model_is_available(model_key: str, language: str | None = None) -> bool:
     if model_key == TINYASR_MODEL_KEY:
         readiness = goya_languages_ready()
         return any(readiness.values()) if language is None else readiness.get(language, readiness["fa"])
     model_path = Path(MODEL_SPECS[model_key]["path"])
     if model_key == GIVIA_MODEL_KEY and givia_v5_ready():
+        return True
+    if model_key == SHENAVA_MODEL_KEY and shenava_rizeh_ready():
         return True
     if model_key not in {NAVA_MODEL_KEY, GIVIA_MODEL_KEY}:
         return catalog_files_ready(model_path, model_key)
@@ -441,6 +459,8 @@ def public_model_specs() -> list[dict[str, Any]]:
             **({"languages": goya_languages_ready()} if key == TINYASR_MODEL_KEY else {}),
             **({"package": GIVIA_V5_PACKAGE, "package_ready": v5_ready}
                if key == GIVIA_MODEL_KEY and GIVIA_V5_PACKAGE in model_paths else {}),
+            **({"package": SHENAVA_RIZEH_PACKAGE, "package_ready": shenava_rizeh_ready()}
+               if key == SHENAVA_MODEL_KEY and RIZEH_PRODUCT else {}),
         }
         for key, spec in MODEL_SPECS.items()
     ]
@@ -869,7 +889,9 @@ def report_guidance(report: dict) -> str:
         return "آوانویس را دوباره باز کنید. در صورت تکرار، Microsoft Edge WebView2 Runtime را بررسی کنید."
     if code == "low_memory" or report.get("min_available_mib", 1024) < 500:
         return "حافظهٔ در دسترس پایین بوده است. برنامه‌های سنگین را ببندید و دوباره تلاش کنید."
-    return "اگر کندی تکرار شد، همان فایل را بعد از بستن برنامه‌های سنگین دوباره امتحان کنید."
+    if code == "slow_operation":
+        return "اگر کندی تکرار شد، همان فایل را بعد از بستن برنامه‌های سنگین دوباره امتحان کنید."
+    return ""
 
 
 def run_isolated_transcription(job_id: str) -> None:
@@ -886,11 +908,16 @@ def run_isolated_transcription(job_id: str) -> None:
     goya = runtime.goya_profile(USER_ROOT, hardware) if model == TINYASR_MODEL_KEY else None
     language = requested_language if goya and requested_language in GOYA_LANGUAGES else "fa"
     threads = goya["threads"]["effective"] if goya else runtime.effective_threads(USER_ROOT, hardware)
-    if model == runtime.LOMBALO_MODEL_KEY:
+    package = model
+    if model == GIVIA_MODEL_KEY and givia_v5_ready():
+        package = GIVIA_V5_PACKAGE
+    if model == SHENAVA_MODEL_KEY and shenava_rizeh_ready():
+        package = SHENAVA_RIZEH_PACKAGE
+    if package in runtime.UNPACKED_TINYASR_PACKAGES:
         limits = runtime.goya_runtime_limits(hardware)
         threads = min(threads, 4, limits["threads"])
-    tinyasr = model in runtime.TINYASR_MODELS
-    mode = runtime.compute_mode(USER_ROOT) if tinyasr else "cpu"
+    tinyasr = package in runtime.TINYASR_MODELS
+    mode = runtime.compute_mode(USER_ROOT) if tinyasr and package != SHENAVA_RIZEH_PACKAGE else "cpu"
     trace = runtime.diagnostics.ConversionTrace(
         model=model, language=language, threads=threads, mode=mode, input="live" if live else "file",
     )
@@ -941,10 +968,10 @@ def run_isolated_transcription(job_id: str) -> None:
             pass
         if not memory_reported and (available < 128 or sample.get("commit_available_mib", 1024) < 256):
             memory_reported = True
-            reports.record("low_memory", current_phase, context)
+            reports.record("low_memory", current_phase, context, prompt=False)
         if not slow_reported and waited >= 120 and not (live and current_phase == "decode"):
             slow_reported = True
-            reports.record("slow_operation", current_phase, context)
+            reports.record("slow_operation", current_phase, context, prompt=False)
 
     def progress() -> None:
         nonlocal last_progress
@@ -965,7 +992,6 @@ def run_isolated_transcription(job_id: str) -> None:
                    stage=f"بارگذاری {job_model_label(job)}", progress=7, started_at=utc_now())
         observe(phase)
         with checkpoint_file(job_id).open("w", encoding="utf-8", buffering=1) as checkpoint:
-            package = GIVIA_V5_PACKAGE if model == GIVIA_MODEL_KEY and givia_v5_ready() else model
             payload = {"action": "live" if live else "convert", "model": package,
                        "model_path": str(model_paths[package]), "media": str(media),
                        "threads": threads, "device": "cpu"}
@@ -974,7 +1000,7 @@ def run_isolated_transcription(job_id: str) -> None:
                 payload["language"] = language
                 if language == "ar":
                     payload["model_path"] = str(model_setup.paths[TINYASR_ARABIC_PACKAGE])
-            elif model == runtime.LOMBALO_MODEL_KEY:
+            elif package in runtime.UNPACKED_TINYASR_PACKAGES:
                 payload["beam"] = min(4, limits["beam"])
             trace.settings.update(package=TINYASR_ARABIC_PACKAGE if language == "ar" else package,
                                   beam=payload.get("beam"))
@@ -995,6 +1021,9 @@ def run_isolated_transcription(job_id: str) -> None:
                     trace.change_phase(event.get("phase", phase))
                     trace.finish_attempt("fallback", failure=event["code"], location=event.get("location"),
                                          exit_code=event.get("exit_code"))
+                    reports.record(event["code"], event.get("phase", phase),
+                                   {**context, "backend": backend, **(event.get("location") or {})},
+                                   event.get("exit_code"), prompt=False)
                     fallback_from_gpu |= backend in {"cuda", "direct3d"}
                     with jobs_lock:
                         if collected and (not previous_parts or collected[-1]["end"] > previous_parts[-1]["end"]):
@@ -1028,7 +1057,7 @@ def run_isolated_transcription(job_id: str) -> None:
                     device = event["device"]
                     if device in {"cuda", "direct3d", "cpu_fallback"}:
                         trace.metrics(device=device)
-                        context["device"] = "cuda" if device == "cuda" else "cpu"
+                        context["device"] = device
                         stage = ("ادامهٔ تشخیص گفتار با پردازنده" if device == "cpu_fallback"
                                  else "تشخیص گفتار با کمک گرافیک")
                         update_job(job_id, processing=True, stage=stage, inference_device=device)
@@ -1090,7 +1119,9 @@ def run_isolated_transcription(job_id: str) -> None:
             trace.finish_attempt("failed", failure=code,
                                  location=error.location if isinstance(error, runtime.WorkerFailure) else None,
                                  exit_code=exit_code)
-            reports.record(code, phase, context, exit_code)
+            reports.record(code, phase, {**context, "backend": backend,
+                                       "audio_ms": round(duration * 1000), "processed_ms": round(processed * 1000)},
+                           exit_code)
             if live and live.preview:
                 collected.append(live.preview)
             if code == "media_error" and not collected:
@@ -1118,7 +1149,7 @@ def run_isolated_transcription(job_id: str) -> None:
             if snapshot := trace_snapshot(status):
                 reports.remember("conversions", snapshot)
             if live:
-                reports.event("live", status, "finish", model=model, error=failure,
+                reports.event("live", status, "finish", model=model, error=failure, archive=False,
                               recorded_ms=live.received // 32)
             remove_upload(active_file)
             remove_upload(checkpoint_file(job_id))
@@ -1280,7 +1311,9 @@ def index():
         default_model=selected_default_model(),
         product=bool(PRODUCT_HOME),
         linux_product=LINUX_PRODUCT,
-        windows_update=updater is not None,
+        macos_product=MACOS_PRODUCT,
+        windows_product=WINDOWS_PRODUCT,
+        product_updater=updater is not None,
         feedback_max_length=runtime.FEEDBACK_MAX_LENGTH,
         version=APP_VERSION,
         cpu_thread_limit=runtime.thread_limit(hardware) if hardware else 0,
@@ -1427,7 +1460,7 @@ def product_update():
             updater.start_download()
         elif action == "cancel":
             updater.cancelled.set()
-        elif action == "install" and payload.get("confirmed") is True:
+        elif action == "install" and not MACOS_PRODUCT and payload.get("confirmed") is True:
             with jobs_lock:
                 if stopping or uploads_active or model_setup.status()["state"] == "working" or any(
                     job["status"] in ACTIVE_JOB_STATUSES for job in jobs.values()
@@ -1446,24 +1479,59 @@ def product_update():
     return jsonify(updater.public()), 202
 
 
-def describe_report(report):
-    if not report:
-        return jsonify(report=None)
+@app.get("/api/update/download")
+def download_macos_update():
+    if not MACOS_PRODUCT or not updater:
+        abort(404)
+    try:
+        image, filename = updater.open_verified_image()
+    except UpdateError as error:
+        return jsonify(error=str(error)), 409
+    try:
+        response = send_file(image, mimetype="application/x-apple-diskimage", as_attachment=True, download_name=filename)
+        response.content_length = os.fstat(image.fileno()).st_size
+        response.cache_control.no_store = True
+        return response
+    except Exception:
+        image.close()
+        raise
+
+
+def describe_report(report_id, report, revision):
     manual = report["code"] == "manual_report"
     message = "گزارش فنی به درخواست شما آماده شد." if manual else fault_message(report["code"])
     if report["code"] == "interrupted" and report.get("phase") == "startup":
         message = "پایان اجرای قبلی ثبت نشده است. دلیل وقفه مشخص نیست."
-    return jsonify(report=report,
+    fits = reports.eligible_size(report)
+    online = fits and reports.online()
+    unavailable = "" if online else (
+        "در حال حاضر صندوق آنلاین در دسترس نیست. گزارش در آوانویس باقی می‌ماند و می‌توانید فایلش را ذخیره کنید."
+        if fits else "حجم گزارش از ظرفیت ارسال آنلاین بیشتر است. می‌توانید فایل کامل را ذخیره کنید."
+    )
+    return jsonify(id=report_id, report=report, revision=revision,
                    message=message,
                    guidance="" if manual else report_guidance(report),
-                   online=bool(reports.endpoint), destination=runtime.urlsplit(reports.endpoint).hostname if reports.endpoint else None)
+                   online=online, oversized=not fits, unavailable=unavailable,
+                   destination=runtime.urlsplit(reports.endpoint).hostname if online else None)
 
 
 @app.get("/api/reports/pending")
 def pending_report():
     if not reports:
         abort(404)
-    return describe_report(reports.oldest())
+    before = request.args.get("before", type=int)
+    reports.import_faults()
+    items, next_before, candidate, count = reports.journal.summary(before=before)
+    alert = candidate if candidate and request.args.get("alert") == "1" and reports.online() else None
+    return jsonify(items=items, next_before=next_before, alert=alert, count=count)
+
+
+@app.get("/api/reports/<report_id>")
+def review_report(report_id):
+    report, revision = reports.prepare(report_id) if reports else ({}, None)
+    if not report:
+        abort(404)
+    return describe_report(report_id, report, revision)
 
 
 @app.post("/api/reports/manual")
@@ -1480,16 +1548,33 @@ def manual_report():
     report = reports.record("manual_report", "request", context)
     if not report:
         return jsonify(error="آماده‌سازی گزارش انجام نشد. فضای خالی دیسک را بررسی کنید و دوباره تلاش کنید."), 507
-    return describe_report(report), 201
+    return review_report(report["id"]), 201
 
 
 @app.get("/api/reports/<report_id>/download")
 def download_report(report_id):
-    report = reports.get(report_id) if reports else {}
+    cursor = request.args.get("revision", type=int)
+    if cursor is None or not 1 <= cursor <= 2**53 - 1:
+        abort(400)
+    report, _ = reports.prepare(report_id, cursor) if reports else ({}, None)
     if not report:
         abort(404)
     return send_file(BytesIO(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")),
-                     mimetype="application/json", as_attachment=True, download_name=f"AvaNevis-report-{report_id}.json")
+                     mimetype="application/json", as_attachment=True,
+                     download_name=f'AvaNevis-report-{report["id"]}.json')
+
+
+@app.post("/api/reports/client-fault")
+def client_fault():
+    if not reports:
+        abort(404)
+    request.max_content_length = 256
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or payload.get("type") not in ("script", "promise", "resource"):
+        abort(400)
+    if reports.record("webview_error", "desktop", {"area": "app", "client_fault": payload["type"]}) is None:
+        return "", 507
+    return "", 204
 
 
 @app.post("/api/reports/feedback")
@@ -1516,32 +1601,45 @@ def send_feedback():
 
 @app.post("/api/reports/<report_id>")
 def decide_report(report_id):
-    if not reports or not reports.get(report_id):
+    if not reports or not re.fullmatch(r"[a-f0-9]{32}", report_id):
         abort(404)
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         abort(400)
-    if payload.get("action") == "discard":
-        reports.discard(report_id)
+    action = payload.get("action")
+    revision = payload.get("revision")
+    if type(revision) is not int or not 1 <= revision <= 2**53 - 1:
+        abort(400)
+    if action == "offered":
+        reports.journal.mark_offered(report_id, revision)
         return "", 204
-    if payload.get("action") == "send" and payload.get("confirmed") is True:
-        if not reports.endpoint:
-            return jsonify(error="نشانی دریافت گزارش تنظیم نشده است. می‌توانید فایل گزارش را ذخیره کنید."), 503
+    if action not in ("send", "saved") or payload.get("confirmed") is not True:
+        abort(400)
+    report, _ = reports.prepare(report_id, revision)
+    if not report:
+        abort(404)
+    if action == "send":
+        if not reports.eligible_size(report):
+            return jsonify(error="حجم گزارش از ظرفیت ارسال آنلاین بیشتر است. فایل کامل را ذخیره کنید."), 413
+        if not reports.online():
+            return jsonify(error="صندوق آنلاین در دسترس نیست. گزارش برای تلاش دوباره باقی ماند."), 503
         try:
-            if reports.send(report_id):
-                return "", 204
+            delivered = reports.deliver(report)
         except runtime.ReportRejected:
             return jsonify(error="صندوق پشتیبانی قالب گزارش کامل را نپذیرفت. گزارش روی دستگاه باقی ماند و می‌توانید فایلش را ذخیره کنید."), 502
-        return jsonify(error="ارسال انجام نشد. گزارش روی همین دستگاه برای تلاش دوباره باقی ماند."), 502
-    abort(400)
+        if not delivered:
+            return jsonify(error="ارسال انجام نشد. گزارش روی همین دستگاه برای تلاش دوباره باقی ماند."), 502
+    reports.journal.resolve(report_id, revision)
+    return "", 204
 
 
 @app.errorhandler(500)
 def unexpected_request_error(_error):
-    if reports:
-        cause = getattr(_error, "original_exception", None)
-        reports.record("unexpected_error", "request", runtime.fault_location(cause) if cause else None)
-    return jsonify(error=fault_message("unexpected_error")), 500
+    cause = getattr(_error, "original_exception", None)
+    code = runtime.fault_code(cause, "request") if cause else "unexpected_error"
+    if reports and not request.path.startswith("/api/reports/"):
+        reports.record(code, "request", {"area": "app", **(runtime.fault_location(cause) if cause else {})})
+    return jsonify(error=fault_message(code)), 500
 
 
 @app.get("/setup")
@@ -1665,7 +1763,7 @@ def exit_product():
 
 def history_metadata(job):
     fields = ("id", "original_name", "created_at", "history_saved_at", "model_label", "status",
-              "requested_model", "transcription_seconds")
+              "requested_model", "transcription_seconds", "duration_seconds", "direct_application")
     return {**{field: job.get(field) for field in fields},
             "title": job.get("history_title") or job["original_name"]}
 
@@ -1682,10 +1780,11 @@ def pending_result_title():
 def saved_results():
     if not PRODUCT_HOME:
         abort(404)
+    direct = request.args.get("mode") == "direct"
     with jobs_lock:
         results = [
             history_metadata(job)
-            for job in jobs.values() if job.get("history_saved_at")
+            for job in jobs.values() if job.get("history_saved_at") and bool(job.get("direct_application")) == direct
         ]
     return jsonify(sorted(results, key=lambda job: job["history_saved_at"], reverse=True))
 
@@ -1832,11 +1931,18 @@ def start_live_capture():
         return jsonify(error="درخواست انتخاب مدل معتبر نیست."), 400
     requested = (options or {}).get("model")
     language = (options or {}).get("language", "fa")
+    destination = (options or {}).get("direct_application")
     live_models = live_model_keys()
     if requested is not None and requested not in live_models:
         return jsonify(error="این مدل از تبدیل در لحظه پشتیبانی نمی‌کند."), 400
     if language not in GOYA_LANGUAGES or (language != "fa" and requested != TINYASR_MODEL_KEY):
         return jsonify(error="زبان انتخاب‌شده برای این مدل در ضبط زنده در دسترس نیست."), 400
+    if destination is not None:
+        if (not WINDOWS_PRODUCT or requested not in {SHENAVA_MODEL_KEY, TINYASR_MODEL_KEY}
+                or not isinstance(destination, str) or not 1 <= len(destination.strip()) <= 100
+                or any(not character.isprintable() for character in destination)):
+            return jsonify(error="برنامهٔ مقصد تایپ مستقیم معتبر نیست."), 400
+        destination = destination.strip()
     with jobs_lock:
         candidates = (requested,) if requested else live_models
         model = next((key for key in candidates if (model_is_available(key, language)
@@ -1857,12 +1963,18 @@ def start_live_capture():
         media.parent.mkdir()
         name = datetime.now().strftime("ضبط زنده %Y-%m-%d %H-%M-%S.wav")
         job = queued_job(name, media, language, model, 0)
+        if destination:
+            job["direct_application"] = destination
+            job["history_title"] = destination
         job["live_input"] = runtime.LiveAudio()
         persist_job(job)
         jobs[job_id] = job
         record_activity("live", "started", "capture", model=model)
         executor.submit(run_jobs, [job_id])
-    return jsonify(id=job_id, model=model), 201
+    packet_seconds = (0.32 if model == TINYASR_MODEL_KEY or
+                      (model == SHENAVA_MODEL_KEY and shenava_rizeh_ready()) else
+                      0.56 if model == runtime.NEMOTRON_MODEL_KEY else 4)
+    return jsonify(id=job_id, model=model, packet_seconds=packet_seconds), 201
 
 
 @app.post("/api/live/diagnostics")
@@ -2214,7 +2326,10 @@ def download_job(job_id: str, format_name: str):
             abort(404)
     except Exception as error:
         if format_name in {"md", "pdf", "docx"}:
-            record_activity("export", "failed", "request", format=format_name, error=runtime.fault_code(error, "request"))
+            code = runtime.fault_code(error, "request")
+            record_activity("export", "failed", "request", format=format_name, error=code)
+            logger.exception("Transcript export failed")
+            return jsonify(error=fault_message(code)), 500
         raise
     return send_file(BytesIO(content), mimetype=mimetype, as_attachment=True,
                      download_name=transcript_filename(snapshot, format_name))
@@ -2248,6 +2363,14 @@ if __name__ == "__main__":
     from waitress import create_server
 
     options = dict(threads=4, max_request_body_size=MAX_UPLOAD_BYTES)
+    if reports:
+        def remember_thread_error(args):
+            if not isinstance(args.exc_value, SystemExit):
+                reports.record(runtime.fault_code(args.exc_value, "request"), "request",
+                               {"area": "app", **runtime.fault_location(args.exc_value)})
+            threading.__excepthook__(args)
+
+        threading.excepthook = remember_thread_error
     if PRODUCT_HOME:
         if os.name == "nt":
             import ctypes

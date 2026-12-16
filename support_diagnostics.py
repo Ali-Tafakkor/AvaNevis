@@ -4,7 +4,10 @@ import ctypes
 import json
 import os
 import re
+import sqlite3
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,7 +17,90 @@ PATTERNS = {
     "hardware_name": r"[A-Za-z0-9][A-Za-z0-9 .&+()_\-]{0,95}",
     "timestamp": r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00",
     "hex_code": r"[A-F0-9]{8}",
+    "report_id": r"[a-f0-9]{32}",
+    "version": r"[0-9.]{1,24}",
 }
+
+REPORT_LIMIT = 512 * 1024
+
+
+class ReportJournal:
+    """Keep immutable error facts and review state in the same local transaction."""
+
+    def __init__(self, path):
+        self.path = path
+
+    @contextmanager
+    def connect(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        database = sqlite3.connect(self.path, timeout=4)
+        try:
+            with database:
+                database.execute(
+                    """CREATE TABLE IF NOT EXISTS reports (
+                       seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                       body TEXT NOT NULL, fault TEXT, prompt INTEGER NOT NULL,
+                       offered INTEGER NOT NULL DEFAULT 0, pending INTEGER NOT NULL DEFAULT 1
+                    )"""
+                )
+                database.execute("CREATE INDEX IF NOT EXISTS reports_pending ON reports(pending, seq)")
+                yield database
+        finally:
+            database.close()
+
+    def add(self, report, fault, *, prompt=True):
+        with self.connect() as database:
+            database.execute(
+                "INSERT INTO reports(id, body, fault, prompt) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                (report["id"], json.dumps(report), json.dumps(fault) if fault is not None else None, bool(fault and prompt)),
+            )
+
+    def summary(self, limit=30, before=None):
+        with self.connect() as database:
+            rows = database.execute(
+                "SELECT seq, body FROM reports WHERE pending=1 AND (? IS NULL OR seq < ?) ORDER BY seq DESC LIMIT ?",
+                (before, before, limit + 1),
+            ).fetchall()
+            candidate = database.execute(
+                "SELECT id FROM reports WHERE pending=1 AND prompt=1 AND offered=0 ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            count = database.execute("SELECT COUNT(*) FROM reports WHERE pending=1").fetchone()[0]
+        fields = ("id", "at", "code", "phase", "version")
+        items = [{field: report[field] for field in fields} for _, body in rows[:limit]
+                 for report in [json.loads(body)]]
+        return items, rows[limit - 1][0] if len(rows) > limit else None, candidate[0] if candidate else None, count
+
+    def prepare(self, report_id, revision=None):
+        with self.connect() as database:
+            database.execute("BEGIN")
+            row = database.execute("SELECT seq, body FROM reports WHERE id=? AND pending=1", (report_id,)).fetchone()
+            if not row:
+                return {}, None
+            maximum = database.execute("SELECT MAX(seq) FROM reports").fetchone()[0]
+            cursor = maximum if revision is None else revision
+            if not row[0] <= cursor <= maximum:
+                return {}, None
+            faults = [json.loads(fault) for (fault,) in database.execute(
+                "SELECT fault FROM reports WHERE fault IS NOT NULL AND seq<=? ORDER BY seq DESC", (cursor,)
+            )]
+        report = json.loads(row[1])
+        submission_id = uuid.uuid5(uuid.UUID(hex=report_id), str(cursor)).hex
+        report.update(schema=3, id=submission_id, errors=faults, details=report.get("details", {}))
+        return report, cursor
+
+    def mark_offered(self, report_id, revision):
+        with self.connect() as database:
+            database.execute(
+                "UPDATE reports SET offered=1 WHERE seq<=? AND fault IS NOT NULL "
+                "AND EXISTS (SELECT 1 FROM reports WHERE id=? AND seq<=?)",
+                (revision, report_id, revision),
+            )
+
+    def resolve(self, report_id, revision):
+        with self.connect() as database:
+            database.execute(
+                "UPDATE reports SET pending=0 WHERE id=? OR (fault IS NOT NULL AND seq<=?)", (report_id, revision)
+            )
 
 
 def timestamp():

@@ -16,7 +16,7 @@ import httpx
 
 from runtime_support import (
     GIVIA_MODEL_KEY, GIVIA_V5_PACKAGE, LOMBALO_MODEL_KEY, NEMOTRON_MODEL_KEY,
-    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_ARABIC_PACKAGE, TINYASR_MODEL_KEY,
+    SHENAVA_MODEL_KEY, SHENAVA_RIZEH_PACKAGE, TARANEH_MODEL_KEY, TINYASR_ARABIC_PACKAGE, TINYASR_MODEL_KEY,
     fault_code,
 )
 
@@ -133,6 +133,18 @@ CATALOG = {
             "model.onnx": (458819249, "6a564b5541920ce1c37bbc91d22e4b3a6838648b9b327eb88997e8db1f90950d"),
             "tokens.txt": (12236, "8e192963f6e666dfa5721e5cbd4710bc1ef592460a45f08cefc94b2db16a6954"),
             "LICENSE": (11358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
+        },
+    },
+    SHENAVA_RIZEH_PACKAGE: {
+        "archive": "Shenava-Rizeh-v1.6-TinyASR.zip",
+        "url": "https://huggingface.co/Reza2kn/Shenava-Rizeh-v1.6/resolve/ba40e475ebb59484ef5ffbfdd7cb030848525e34/",
+        "source": "https://huggingface.co/Reza2kn/Shenava-Rizeh-v1.6/tree/ba40e475ebb59484ef5ffbfdd7cb030848525e34",
+        "github": False,
+        "license": "GPL-3.0",
+        "upstream_paths": {"en-fa.tzf": "shenava-rizeh-v1.6.tzf"},
+        "files": {
+            "en-fa.tzf": (34619127, "df181fd7664592c013d0b8346f41331be16c50ddc7ddea8c38bbc3abe9965fc1"),
+            "silero_vad.onnx": (2204103, "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
         },
     },
     TINYASR_MODEL_KEY: {

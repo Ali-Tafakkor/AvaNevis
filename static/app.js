@@ -829,6 +829,90 @@ window.addEventListener("models-changed", refreshSystem);
 refreshSystem();
 
 const historyCard = $("#history-card");
+const typingHistory = $("#direct-history-card");
+if (typingHistory) {
+  const list = $("#direct-history-list");
+  const status = $("#direct-history-status");
+  const dates = new Intl.DateTimeFormat("fa-IR", { dateStyle: "medium", timeStyle: "short" });
+  let reading;
+  async function loadTypingHistory() {
+    reading?.abort();
+    const request = new AbortController();
+    reading = request;
+    status.textContent = "در حال دریافت تاریخچه…";
+    try {
+      const response = await fetch("/api/history?mode=direct", { signal: request.signal });
+      if (!response.ok) throw new Error();
+      const results = await response.json();
+      if (request.signal.aborted) return;
+      const entries = results.map(result => {
+        const row = document.createElement("li");
+        const item = document.createElement("details");
+        item.className = "direct-history-output";
+        const title = document.createElement("summary");
+        title.textContent = [result.direct_application, result.model_label,
+          dates.format(new Date(result.history_saved_at)), formatDuration(result.duration_seconds)].join(" · ");
+        const output = document.createElement("p");
+        output.dir = "auto";
+        const audio = document.createElement("audio");
+        audio.controls = true;
+        audio.preload = "none";
+        audio.hidden = true;
+        const download = document.createElement("a");
+        download.className = "text-button";
+        download.textContent = "دریافت صوت";
+        download.hidden = true;
+        const copy = document.createElement("button");
+        copy.className = "text-button";
+        copy.textContent = "کپی متن";
+        copy.hidden = true;
+        copy.onclick = async () => {
+          try { await navigator.clipboard.writeText(output.textContent); copy.textContent = "کپی شد"; }
+          catch { copy.textContent = "کپی انجام نشد"; }
+        };
+        const remove = document.createElement("button");
+        remove.className = "text-button danger";
+        remove.textContent = "حذف ضبط";
+        remove.onclick = async () => {
+          if (!await window.confirmAction("صوت و متن این ضبط حذف شوند؟", "حذف ضبط")) return;
+          const deletion = await fetch(`/api/jobs/${result.id}`, { method: "DELETE" }).catch(() => null);
+          if (deletion?.ok) loadTypingHistory();
+          else status.textContent = "حذف ضبط انجام نشد.";
+        };
+        let opened = false;
+        item.ontoggle = async () => {
+          if (!item.open) { audio.pause(); return; }
+          if (opened) return;
+          output.textContent = "در حال دریافت متن…";
+          try {
+            const detail = await fetch(`/api/jobs/${result.id}`, { signal: request.signal });
+            if (!detail.ok) throw new Error();
+            const saved = await detail.json();
+            output.textContent = saved.transcript || "متنی ثبت نشده است.";
+            copy.hidden = !saved.transcript;
+            if (saved.media_available) {
+              audio.src = `/api/jobs/${result.id}/media`;
+              download.href = audio.src + "?download=1";
+              audio.hidden = download.hidden = false;
+            }
+            opened = true;
+          } catch { output.textContent = "متن دریافت نشد. دوباره این ضبط را باز کنید."; }
+        };
+        item.append(title, output, audio, download, copy, remove);
+        row.append(item);
+        return row;
+      });
+      for (const audio of list.querySelectorAll("audio")) audio.pause();
+      list.replaceChildren(...entries);
+      status.textContent = entries.length ? "" : "هنوز ضبطی ذخیره نشده است.";
+    } catch { if (!request.signal.aborted) status.textContent = "تاریخچه دریافت نشد."; }
+  }
+  typingHistory.ontoggle = () => { if (typingHistory.open) loadTypingHistory(); };
+  window.addEventListener("history-changed", () => { if (typingHistory.open) loadTypingHistory(); });
+  window.addEventListener("typing-view-hidden", () => {
+    for (const audio of list.querySelectorAll("audio")) audio.pause();
+  });
+}
 if (historyCard) {
   const historyStatus = $("#history-status");
   const historyList = $("#history-list");

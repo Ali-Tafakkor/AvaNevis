@@ -51,12 +51,49 @@
       </header>
 
       <div class="desk-content">
+      {% if windows_product %}
+      <nav class="work-mode glass" aria-label="بخش‌های آوانویس" id="work-modes" hidden>
+        <button id="open-direct-typing" type="button" aria-controls="direct-typing" aria-pressed="false">تایپ مستقیم در برنامه‌های ویندوز</button>
+        <button id="open-conversion" type="button" aria-controls="conversion-content" aria-pressed="true">تبدیل صدا به متن</button>
+      </nav>
+      <div id="direct-typing" hidden>
+        <section class="workspace-card" aria-labelledby="direct-typing-title">
+          <header class="workspace-heading">
+            <h2 id="direct-typing-title">تایپ مستقیم در برنامه‌های ویندوز</h2>
+            <p>در کادر متنی مقصد کلیک کنید و ضبط را از کنار ساعت یا با شورت‌کات شروع کنید.</p>
+          </header>
+          <div class="typing-controls">
+            <label class="field" for="direct-model"><span>مدل تبدیل در لحظه</span>
+              <select id="direct-model">
+                {% for model in live_models if model.key in ('tinyasr-en-fa', 'shenava-koochik') %}
+                <option value="{{ model.key }}">{{ model.label }}</option>
+                {% endfor %}
+              </select>
+            </label>
+            <label class="switch-row"><span>تایپ مستقیم</span><input id="direct-enabled" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+            <label class="switch-row"><span>آیکون شروع و توقف کنار ساعت</span><input id="direct-tray" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+            <label class="switch-row"><span>شورت‌کات سراسری ویندوز</span><input id="direct-hotkey" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+            <div class="shortcut-row">
+              <bdi id="direct-key" dir="ltr"></bdi>
+              <button class="secondary-button glass" id="direct-change-key" type="button" aria-haspopup="dialog">تغییر شورت‌کات</button>
+            </div>
+            <p id="direct-status" class="field-hint" role="status"></p>
+          </div>
+          <p id="direct-live-preview" class="live-transcript" dir="auto" hidden></p>
+        </section>
+        <details id="direct-history-card" class="workspace-card setup-card history-card">
+          <summary>تاریخچهٔ تایپ مستقیم</summary>
+          <p id="direct-history-status" class="queue-message" role="status"></p>
+          <ul class="queue-list" id="direct-history-list"></ul>
+        </details>
+      </div>
+      {% endif %}
+      <div id="conversion-content">
 
       <section class="workspace-card" id="workspace">
         <header class="workspace-heading">
           <h2>تبدیل صدا به متن</h2>
           <p>فایل‌های صوتی و ویدیویی فارسی را روی همین رایانه به متن تبدیل کنید.</p>
-          {% if product %}<button id="report-notice" class="text-button" type="button" aria-haspopup="dialog" hidden>بررسی گزارش در انتظار</button>{% endif %}
         </header>
         <a class="last-batch" id="last-batch" hidden>باز کردن آخرین صف</a>
         <form id="upload-form">
@@ -141,7 +178,7 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6"/></svg>
           تبدیل در لحظه
         </button>
-        <small class="field-hint" id="live-model-hint" {% if ready_live %}hidden{% endif %}>برای تبدیل در لحظه، {% if goya_live %}گویا یا شیوا را{% else %}شیوا را{% endif %} از تنظیمات نصب کنید.</small>
+        <small class="field-hint" id="live-model-hint" {% if ready_live %}hidden{% endif %}>برای تبدیل در لحظه، یک مدل سازگار را از تنظیمات نصب کنید.</small>
         {% endif %}
       </section>
 
@@ -271,6 +308,7 @@
       </details>
       {% endif %}
       </div>
+      </div>
 
       {% if not product %}
       <footer>
@@ -279,6 +317,20 @@
       {% endif %}
     </main>
     {% if product %}{% include "models.html" %}{% endif %}
+    {% if windows_product %}
+    <dialog id="direct-shortcut-dialog" class="glass popup" aria-labelledby="direct-shortcut-title">
+      <h2 id="direct-shortcut-title">شورت‌کات مدنظرتان را وارد کنید</h2>
+      <p>حداکثر چهار کلید کیبورد یا دکمهٔ ماوس را با هم فشار دهید. ترکیبی را انتخاب کنید که در برنامه‌های دیگر استفاده نمی‌کنید.</p>
+      <div id="direct-shortcut-capture" tabindex="0" aria-label="ناحیهٔ دریافت شورت‌کات">
+        <bdi dir="ltr" id="direct-shortcut-preview">—</bdi>
+      </div>
+      <p id="direct-shortcut-status" role="status"></p>
+      <div class="popup-actions">
+        <button type="button" id="direct-shortcut-cancel" class="secondary-button glass">لغو</button>
+        <button type="button" id="direct-shortcut-save" class="primary-button" disabled>ذخیره</button>
+      </div>
+    </dialog>
+    {% endif %}
     {% if product %}
     <dialog id="result-name-dialog" class="glass popup" aria-labelledby="result-name-title">
       <form id="result-name-form">
@@ -306,7 +358,7 @@
       </form>
     </dialog>
     {% endif %}
-    {% if windows_update %}
+    {% if product_updater %}
     <aside id="update-toast" class="glass update-toast" aria-label="اعلان به‌روزرسانی" hidden>
       <button id="update-toast-open" class="text-button" type="button"></button>
       <button id="update-toast-close" class="icon-button glass" type="button" aria-label="بستن اعلان به‌روزرسانی">×</button>
@@ -320,21 +372,30 @@
         </form>
       </div>
     {% endmacro %}
+    <dialog id="report-inbox" class="glass popup" aria-labelledby="report-inbox-title">
+      <form method="dialog" class="popup-heading">
+        <h2 id="report-inbox-title">گزارش‌های در انتظار</h2>
+        <button class="icon-button glass" aria-label="بستن" autofocus>×</button>
+      </form>
+      <p id="report-inbox-status" role="status"></p>
+      <ul class="queue-list" id="report-inbox-list"></ul>
+      <button id="report-inbox-more" class="text-button" type="button" hidden>گزارش‌های بیشتر</button>
+    </dialog>
     <dialog id="fault-report" class="glass popup" aria-labelledby="fault-title">
       <div class="support-content">
         <h2 id="fault-title">گزارش خطای آوانویس</h2>
         <p id="fault-message"></p>
-          <p id="fault-time" class="field-hint" hidden></p>
+        <p id="fault-time" class="field-hint" hidden></p>
         <p id="fault-guidance"></p>
         <p id="fault-consent"></p>
         <details>
-          <summary>دیدن اطلاعات گزارش</summary>
+          <summary id="fault-summary">دیدن اطلاعات گزارش</summary>
           <pre id="fault-preview" dir="ltr"></pre>
         </details>
         <p id="fault-feedback" role="status"></p>
         <div class="popup-actions">
           <button class="secondary-button glass" id="fault-later" type="button" autofocus>بعداً</button>
-          <button class="secondary-button glass" id="fault-discard" type="button">حذف گزارش</button>
+          <button class="secondary-button glass" id="fault-saved" type="button" hidden>تأیید ذخیرهٔ فایل</button>
           <a class="text-button" id="fault-file" download>ذخیرهٔ فایل گزارش</a>
           <button class="primary-button" id="fault-send" type="button">موافقم، ارسال شود</button>
         </div>
@@ -371,7 +432,7 @@
           <li><strong>تبدیل در لحظه.</strong> پس از نصب شیوا، دکمهٔ «تبدیل در لحظه» را بزنید، اجازهٔ میکروفون را بدهید و ورودی صدا را انتخاب کنید. متن هم‌زمان با ضبط نمایش داده می‌شود. «اتمام» صدا و متن را در تاریخچه ذخیره می‌کند.</li>
           <li><strong>به‌روزرسانی.</strong> برنامه هنگام بازشدن نسخهٔ جدید را بررسی می‌کند. از اعلان گوشهٔ پنجره یا بخش به‌روزرسانی تنظیمات می‌توانید تغییرات را ببینید و نسخهٔ تازه را دریافت کنید. بعد از دانلود، زمان شروع نصب را تأیید کنید.</li>
             <li><strong>تنظیمات سخت‌افزار.</strong> {% if gpu_compute %}گویا و رسا در حالت خودکار مسیر سریع‌تر را انتخاب می‌کنند. برای فایل بعدی می‌توانید گرافیک یا پردازنده را دستی انتخاب کنید.{% else %}تعداد رشته‌های پردازنده را روی «خودکار» بگذارید یا برای اجرای بعدی مدل، دستی انتخاب کنید.{% endif %}</li>
-            <li><strong>پشتیبانی.</strong> از «تنظیمات ← پشتیبانی» گزارش فنی بسازید یا پیشنهادتان را بفرستید. اگر گزارشی در انتظار باشد، با دکمهٔ «بررسی گزارش در انتظار» آن را ببینید. پیش از ارسال می‌توانید محتوا را بررسی یا فایل گزارش را ذخیره کنید.</li>
+            <li><strong>پشتیبانی.</strong> از «تنظیمات ← پشتیبانی» گزارش فنی بسازید یا پیشنهادتان را بفرستید. در «گزارش‌های در انتظار» می‌توانید محتوای گزارش‌ها را مرور کنید، برای ارسال تأیید بدهید یا فایلشان را ذخیره کنید.</li>
           <li><strong>بستن پنجره.</strong> با بستن پنجره از نوار عنوان، پردازش در پس‌زمینه ادامه دارد و با آیکون AvaNevis برمی‌گردید. «خروج» برنامه و پردازشگر را می‌بندد.</li>
           {% endif %}
         </ol>
@@ -388,11 +449,11 @@
         </div>
       </form>
     </dialog>
+    {% if product %}<script src="{{ url_for('static', filename='support.js') }}" defer></script>{% endif %}
     <script src="{{ url_for('static', filename='interface.js') }}" defer></script>
     <script src="{{ url_for('static', filename='background-wave.js') }}" defer></script>
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
-    {% if product %}<script src="{{ url_for('static', filename='support.js') }}" defer></script>{% endif %}
-    {% if windows_update %}<script src="{{ url_for('static', filename='update.js') }}" defer></script>{% endif %}
+    {% if product_updater %}<script src="{{ url_for('static', filename='update.js') }}" defer></script>{% endif %}
     {% if product %}<script src="{{ url_for('static', filename='live.js') }}" defer></script>{% endif %}
     {% if product %}<script src="{{ url_for('static', filename='setup.js') }}" type="module"></script>{% endif %}
   </body>

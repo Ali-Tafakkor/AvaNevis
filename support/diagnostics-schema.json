@@ -1,6 +1,6 @@
 {
   "enums": {
-    "model": ["tinyasr-en-fa", "tinyasr-ar", "lombalo", "nava-ct2", "givia-persian-turbo", "givia-v5", "shenava-koochik"],
+    "model": ["tinyasr-en-fa", "tinyasr-ar", "lombalo", "nava-ct2", "givia-persian-turbo", "givia-v5", "shenava-koochik", "shenava-rizeh-v1.6"],
     "phase": ["startup", "load", "decode", "transcribe", "setup", "request", "desktop", "benchmark", "transfer", "verify", "install", "permission", "capture", "stream", "finish", "update"],
     "status": ["running", "completed", "failed", "interrupted", "cancelled", "fallback"],
     "failure": ["worker_exit", "engine_exit", "interrupted", "desktop_error", "webview_error", "low_memory", "disk_full", "media_error", "model_error", "gpu_error", "slow_operation", "unexpected_error", "no_gpu", "gpu_driver", "gpu_kernel", "gpu_memory", "gpu_device_lost", "network", "http_status", "invalid_package", "io_error", "unavailable", "rejected", "permission_denied", "device_missing", "device_busy", "capture_error", "busy", "limit", "unsupported"],
@@ -12,9 +12,11 @@
     "language": ["fa", "en", "ar"],
     "input": ["file", "live"],
     "area": ["model_setup", "microphone", "live", "app", "update", "export"],
+    "client_fault": ["script", "promise", "resource"],
     "event": ["started", "ready", "failed", "paused", "resumed", "cancelled", "completed", "rejected", "interrupted"],
     "source": ["github", "online", "nearby", "upload", "legacy"],
-    "format": ["pdf", "md", "docx"]
+    "format": ["pdf", "md", "docx"],
+    "file_component": ["app.py", "runtime_support.py", "inference_worker.py", "model_setup.py", "product_start.py", "transcribe.py", "audio.py", "vad.py", "feature_extractor.py"]
   },
   "objects": {
     "adapter": {"name": "hardware_name", "vendor": "number", "vram_mib": "number", "shared_mib": "number"},
@@ -39,6 +41,15 @@
       "source": "source", "format": "format", "error": "failure", "http_status": "number",
       "elapsed_ms": "number", "received_mib": "number", "total_mib": "number", "recorded_ms": "number"
     },
+    "fault": {
+      "id": "report_id", "at": "timestamp", "version": "version", "code": "failure", "phase": "phase",
+      "area": "area", "model": "model", "device": "device", "backend": "backend", "exit_code": "hex_code",
+      "source": "file_component", "line": "number", "threads": "number", "audio_ms": "number",
+      "processed_ms": "number", "min_available_mib": "number", "min_commit_mib": "number",
+      "available_mib": "number", "commit_available_mib": "number", "disk_free_mib": "number",
+      "http_status": "number", "format": "format", "driver_code": "hex_code", "gpu_reason": "failure",
+      "client_fault": "client_fault"
+    },
     "details": {
       "machine": "machine", "conversions": {"items": "conversion", "max": 3},
       "active_conversion": "conversion", "activity": {"items": "activity", "max": 18}
@@ -46,6 +57,6 @@
   },
   "required": {
     "adapter": ["name"], "attempt": ["backend"], "conversion": ["at", "input", "model", "status"],
-    "activity": ["at", "area", "event", "phase"]
+    "activity": ["at", "area", "event", "phase"], "fault": ["id", "at", "version", "code", "phase"]
   }
 }
