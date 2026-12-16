@@ -39,6 +39,7 @@ NEMOTRON_REVISION = "773e3d8f6ce043100a5dff6083271aa7811299bd"
 CATALOG = {
     "nava-ct2": {
         "archive": "Nava-CT2-Windows.zip",
+        "pinned_github": (806976734, 1621668069, "1c16f82859ecdf40a10b941adf1d1aa2d1629f6d5c050eb5be2b6ee11889d630"),
         "url": "https://huggingface.co/Nimruz/Nava-ct2/resolve/f13b8604be2e0776b5015a4b8ccb3b6ea1dfa99c/",
         "source": "https://huggingface.co/Nimruz/Nava-ct2",
         "license": "MIT",
@@ -52,6 +53,7 @@ CATALOG = {
     },
     GIVIA_MODEL_KEY: {
         "archive": "Givia-Persian-Turbo-CT2-Windows.zip",
+        "pinned_github": (806946332, 825371812, "8133518ed3e6331da25d80a4d179e6b9836100c7fb5e742b58b8517848371337"),
         "url": "https://huggingface.co/givia/whisper-large-v3-turbo-persian/resolve/main/",
         "probe_ct2": True,
         "source": "https://huggingface.co/givia/whisper-large-v3-turbo-persian",
@@ -126,6 +128,7 @@ CATALOG = {
     },
     SHENAVA_MODEL_KEY: {
         "archive": "Shenava-Koochik-v1.0-ONNX-Windows.zip",
+        "pinned_github": (803094682, 426300005, "2c645343540cc352350ffb0e39ddf58c416cc449dbb84c192fe1ecda40c2efa0"),
         "url": "https://huggingface.co/Reza2kn/Shenava-Koochik-v1.0-sherpa-onnx/resolve/8ec923790853cc3e516cbca048dfb8a5b10592d5/",
         "source": "https://huggingface.co/Reza2kn/Shenava-Koochik-v1.0-sherpa-onnx",
         "license": "Apache 2.0",
@@ -489,15 +492,19 @@ class ModelSetup:
         headers = {"X-GitHub-Api-Version": "2022-11-28", "Accept": "application/vnd.github+json"}
         release = client.get(f"https://api.github.com/repos/{GITHUB_DOWNLOAD_REPO}/releases/tags/models", headers=headers)
         self.check_transfer()
-        check_github_response(release)
-        assets = {item["name"]: item for item in release.json().get("assets", [])
-                  if item.get("state") == "uploaded"}
-        asset = assets.get(info["archive"])
-        if asset is None:
-            if "github_split" in info:
-                return self.download_github_split(client, info, staging, assets)
-            raise SourceUnavailable("فعلاً این امکان موجود نیست.")
-        asset_id, size = asset["id"], asset["size"]
+        pinned_digest = None
+        if github_rate_limited(release) and (pinned := info.get("pinned_github")):
+            asset_id, size, pinned_digest = pinned
+        else:
+            check_github_response(release)
+            assets = {item["name"]: item for item in release.json().get("assets", [])
+                      if item.get("state") == "uploaded"}
+            asset = assets.get(info["archive"])
+            if asset is None:
+                if "github_split" in info:
+                    return self.download_github_split(client, info, staging, assets)
+                raise SourceUnavailable("فعلاً این امکان موجود نیست.")
+            asset_id, size = asset["id"], asset["size"]
         if type(asset_id) is not int or type(size) is not int or not 0 < size < 2 * 1024**3:
             raise SetupError("بستهٔ مدل در گیت‌هاب معتبر نیست.")
         archive = staging / f".github-{asset_id}.zip.part"
@@ -523,6 +530,9 @@ class ModelSetup:
             download(client, url, archive, size, report, self.check_transfer, check_response=check_github_response)
         if not archive.is_file() or archive.stat().st_size != size:
             raise SetupError("بستهٔ گیت‌هاب کامل دریافت نشد. دوباره تلاش کنید.")
+        if pinned_digest and not verify_file(archive, size, pinned_digest):
+            archive.unlink(missing_ok=True)
+            raise SetupError("چک‌سام بستهٔ کامل مدل مطابقت ندارد.")
         return archive
 
     def download_github_split(self, client, info, staging, assets):
@@ -577,12 +587,16 @@ class ModelSetup:
         return archive
 
 
+def github_rate_limited(response):
+    return response.status_code == 429 or (
+        response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0"
+    )
+
+
 def check_github_response(response):
     if response.status_code == 404:
         raise SourceUnavailable("فعلاً این امکان موجود نیست.")
-    if response.status_code == 429 or (
-        response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0"
-    ):
+    if github_rate_limited(response):
         raise SetupError("گیت‌هاب موقتاً تعداد درخواست‌ها را محدود کرده است. کمی بعد دوباره تلاش کنید.")
     if response.status_code in {401, 403}:
         raise SourceUnavailable("گیت‌هاب اجازهٔ دریافت این بسته را نداد. عمومی بودن انتشار را بررسی کنید.")
