@@ -131,7 +131,7 @@
   <a class="model-source" href="{{ github_model_release }}" target="_blank" rel="noopener noreferrer">صفحهٔ عمومی بسته‌های مدل در گیت‌هاب</a>
 
   {% if product_updater %}
-  <details class="sidebar-details" id="update-settings" data-platform="{{ 'macos' if macos_product else 'windows' }}">
+  <details class="sidebar-details" id="update-settings" data-platform="{{ 'macos' if macos_product else 'linux' if linux_product else 'windows' }}">
     <summary>به‌روزرسانی برنامه</summary>
     <p id="update-current" class="field-hint"></p>
     <p id="update-status" role="status"></p>
@@ -142,11 +142,6 @@
       <button class="primary-button" id="update-install" type="button" hidden>دریافت نسخهٔ جدید</button>
       <button class="secondary-button glass" id="update-cancel" type="button" hidden>لغو دریافت</button>
     </div>
-  </details>
-  {% elif linux_product %}
-  <details class="sidebar-details">
-    <summary>به‌روزرسانی برنامه</summary>
-    <a class="model-source" href="https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/linux-v1.9.4" target="_blank" rel="noopener noreferrer">صفحهٔ دریافت نسخهٔ لینوکس</a>
   </details>
   {% endif %}
 

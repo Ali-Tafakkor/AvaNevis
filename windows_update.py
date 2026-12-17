@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -48,18 +49,19 @@ def release_notes(value: str) -> str:
 
 def installed_changes(install: Path, version: str) -> list[str]:
     data = read_json(install / "release_notes.json")
-    changes = data.get("changes")
+    changes = data.get("unix_changes", data.get("changes")) if sys.platform in {"linux", "darwin"} else data.get("changes")
     if data.get("version") == version and isinstance(changes, list) and 1 <= len(changes) <= 12:
         if all(isinstance(item, str) and item.strip() and len(item) <= 500 for item in changes):
             return changes
     return []
 
 
-def candidate(release: dict, current: str, pilot: bool, *, mac_arch: str | None = None) -> dict | None:
+def candidate(release: dict, current: str, pilot: bool, *, mac_arch: str | None = None,
+              linux_arch: str | None = None) -> dict | None:
     if not isinstance(release, dict) or release.get("draft") or (release.get("prerelease") and not pilot):
         return None
     tag = release.get("tag_name")
-    prefix = "macos-v" if mac_arch else "v"
+    prefix = "macos-v" if mac_arch else "linux-v" if linux_arch else "v"
     if not isinstance(tag, str) or not tag.startswith(prefix):
         return None
     try:
@@ -72,6 +74,10 @@ def candidate(release: dict, current: str, pilot: bool, *, mac_arch: str | None 
         if mac_arch not in {"arm64", "x86_64"}:
             return None
         name = f"AvaNevis-{version}-macOS-{mac_arch}{'-Pilot' if pilot else ''}.dmg"
+    elif linux_arch:
+        if linux_arch != "x86_64" or not pilot:
+            return None
+        name = f"avanevis-pilot_{version}_amd64.deb"
     else:
         name = f"AvaNevis-{version}-Windows-x64-{'Pilot-' if pilot else ''}Setup.exe"
     url = f"{DOWNLOAD}{tag}/{name}"
@@ -130,6 +136,7 @@ def download_update(client: httpx.Client, item: dict, destination: Path, cancell
 class ReleaseUpdate:
     installer_name = "setup.exe"
     mac_arch = None
+    linux_arch = None
 
     def __init__(self, root: Path, install: Path, version: str, pilot: bool, diagnostic=None):
         self.root = root
@@ -210,7 +217,8 @@ class ReleaseUpdate:
                     response.raise_for_status()
                     releases = response.json() if self.pilot else [response.json()]
                 items = [item for release in releases
-                         if (item := candidate(release, self.version, self.pilot, mac_arch=self.mac_arch))]
+                         if (item := candidate(release, self.version, self.pilot, mac_arch=self.mac_arch,
+                                               linux_arch=self.linux_arch))]
             with self.lock:
                 self.item = max(items, key=lambda item: version_tuple(item["version"])) if items else None
                 self.state = "available" if self.item else "current"
@@ -253,6 +261,47 @@ class ReleaseUpdate:
     def _progress(self, received: int) -> None:
         with self.lock:
             self.received = received
+
+
+class PackageUpdate(ReleaseUpdate):
+    version_marker_name: str
+
+    def __init__(self, root, install, version, diagnostic=None):
+        super().__init__(root, install, version, pilot=True, diagnostic=diagnostic)
+        self.version_marker = self.folder / self.version_marker_name
+        previous = read_json(self.version_marker).get("version")
+        if previous != version:
+            try:
+                write_json(self.version_marker, {"version": version, "upgraded": bool(previous)})
+            except OSError:
+                self.report("failed", "install", "io_error")
+
+    def whats_new(self):
+        with self.lock:
+            marker = read_json(self.version_marker)
+            seen = read_json(self.folder / "release-notes-seen.json").get("version")
+            return self.changes if marker.get("upgraded") and marker.get("version") == self.version and seen != self.version else []
+
+    def open_verified_package(self):
+        """Return a verified open file and its published filename for browser download."""
+        with self.lock:
+            if self.state != "ready" or not self.item:
+                raise UpdateError("ابتدا بستهٔ نصب نسخهٔ تازه را دریافت کنید.")
+            package = None
+            try:
+                package = self.setup.open("rb")
+                if (os.fstat(package.fileno()).st_size != self.item["size"]
+                        or hashlib.file_digest(package, "sha256").hexdigest() != self.item["sha256"]):
+                    raise UpdateError("بستهٔ نصب سالم نیست. دوباره دریافتش کنید.")
+                package.seek(0)
+                return package, self.item["name"]
+            except (OSError, UpdateError) as error:
+                if package is not None:
+                    package.close()
+                self.state = "error"
+                self.message = "بستهٔ نصب در دسترس نیست یا سالم نیست. دوباره دریافتش کنید."
+                self.report("failed", "verify", "invalid_package")
+                raise UpdateError(self.message) from error
 
 
 class WindowsUpdate(ReleaseUpdate):

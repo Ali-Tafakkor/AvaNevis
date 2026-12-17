@@ -20,7 +20,8 @@ async function verify() {
   page.on("pageerror", (error) => errors.push(error.message));
   await page.addInitScript(() => {
     window.chrome ??= {};
-    window.chrome.webview = { postMessage() {} };
+    window.chrome.webview = new EventTarget();
+    window.chrome.webview.postMessage = () => {};
   });
   const updateActions = [];
   let updateState = "idle";

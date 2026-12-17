@@ -47,11 +47,11 @@ class UpdateTests(unittest.TestCase):
     def test_install_requires_consent_and_blocks_during_work(self):
         updater = Mock()
         client = app.app.test_client()
-        with patch.multiple(app, updater=updater, stopping=False, jobs={}, uploads_active=1):
+        with patch.multiple(app, WINDOWS_PRODUCT=True, updater=updater, stopping=False, jobs={}, uploads_active=1):
             self.assertEqual(client.post("/api/update", json={"action": "install"}).status_code, 400)
             response = client.post("/api/update", json={"action": "install", "confirmed": True})
             self.assertEqual(response.status_code, 409)
-        with patch.multiple(app, updater=updater, stopping=False,
+        with patch.multiple(app, WINDOWS_PRODUCT=True, updater=updater, stopping=False,
                             jobs={"test": {"status": "transcribing"}}, uploads_active=0):
             response = client.post("/api/update", json={"action": "install", "confirmed": True})
             self.assertEqual(response.status_code, 409)

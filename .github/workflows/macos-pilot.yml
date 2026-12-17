@@ -1,0 +1,62 @@
+name: macOS Pilot
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - pilot/macos
+      - release/unix-2.0.1
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            architecture: arm64
+          - runner: macos-15-intel
+            architecture: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Prepare build tools
+        run: |
+          python -m pip install packaging Pillow httpx playwright
+          rustup default stable
+          brew install espeak-ng
+      - name: Build and verify disk image
+        run: |
+          python packaging/macos/build.py --output dist/macos-pilot
+          cd dist/macos-pilot
+          shasum -a 256 -c ./*.sha256
+      - name: Test mounted app with an isolated profile
+        run: |
+          python -m playwright install chromium
+          sample="$RUNNER_TEMP/avanevis-voice.wav"
+          raw_sample="$RUNNER_TEMP/avanevis-voice-raw.wav"
+          espeak-ng -v fa -s 125 -w "$raw_sample" 'سلام. امروز می‌خواهیم صدای فارسی را به متن تبدیل کنیم. آوانویس گفتار را از میکروفون می‌شنود و متن را در برنامه نشان می‌دهد.'
+          afconvert -f WAVE -d LEI16@16000 -c 1 "$raw_sample" "$sample"
+          mountpoint="$(mktemp -d "$RUNNER_TEMP/avanevis-mounted.XXXXXXXX")"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" dist/macos-pilot/*.dmg
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          /usr/bin/ditto "$mountpoint/AvaNevis Pilot.app" "$RUNNER_TEMP/AvaNevis Pilot.app"
+          codesign --verify --deep --strict "$RUNNER_TEMP/AvaNevis Pilot.app"
+          python -B tests/linux_smoke.py "$sample" --mac-app "$RUNNER_TEMP/AvaNevis Pilot.app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avanevis-macos-pilot-${{ matrix.architecture }}
+          path: |
+            dist/macos-pilot/*.dmg
+            dist/macos-pilot/*.sha256
+          compression-level: 0
+          if-no-files-found: error

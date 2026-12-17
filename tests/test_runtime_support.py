@@ -2,7 +2,9 @@ import json
 import os
 import runpy
 import sqlite3
+import sys
 import tempfile
+import threading
 import unittest
 from io import BytesIO
 from pathlib import Path
@@ -246,6 +248,7 @@ class RuntimeSupportTests(unittest.TestCase):
             patch.dict(app.MODEL_SPECS, {key: spec}),
             patch.dict(app.model_paths, {key: self.root}),
             patch.object(app, "WINDOWS_PRODUCT", True),
+            patch.object(app, "DIARIZATION_PRODUCT", True),
         ):
             (self.root / "tinyasr.dll").touch()
             app.run_transcription(job)
@@ -469,6 +472,46 @@ class RuntimeSupportTests(unittest.TestCase):
             app.update_job(job_id, status="transcribing")
             self.assertEqual(self.client.put(url, data=b"ab", content_type="application/octet-stream").status_code, 204)
             self.assertEqual(app.jobs[job_id]["live_input"].received, 2)
+
+    def test_direct_typing_buffers_audio_before_goya_is_ready_and_finishes_in_order(self):
+        key = runtime.TINYASR_MODEL_KEY
+        with (
+            patch.object(app, "WINDOWS_PRODUCT", True),
+            patch.dict(app.MODEL_SPECS, {key: {"label": "گویا", "path": self.root}}),
+            patch.object(app, "model_is_available", return_value=True),
+            patch.object(app.executor, "submit"),
+        ):
+            created = self.client.post("/api/live", json={"model": key, "direct_application": "Sample editor"})
+        self.assertEqual(created.status_code, 201)
+        job = app.jobs[created.json["id"]]
+        url = f"/api/live/{job['id']}"
+        packets = [bytes((index, index)) for index in range(12)]
+        for index, packet in enumerate(packets):
+            self.assertEqual(self.client.put(f"{url}/chunks/{index}", data=packet,
+                                            content_type="application/octet-stream").status_code, 204)
+        self.assertEqual(job["status"], "queued")
+        self.assertEqual(self.client.post(f"{url}/finish").status_code, 204)
+        live = job["live_input"]
+        self.assertTrue(live.finished.is_set())
+        self.assertEqual([live.packets.get_nowait() for _ in packets], packets)
+
+    def test_audio_waits_in_the_queue_when_the_worker_fails_before_load(self):
+        live = runtime.LiveAudio()
+        live.packets.put_nowait(b"early audio")
+        live.finished.set()
+        stop = threading.Event()
+        worker = [sys.executable, "-c", "import json, sys, time; sys.stdin.readline(); time.sleep(.2); "
+                  "print(json.dumps({'kind': 'error', 'code': 'gpu_error'}))"]
+        with patch.object(runtime, "child_command", return_value=worker):
+            with self.assertRaises(runtime.WorkerFailure):
+                list(runtime.worker_events({}, stop, live=live))
+        fallback = [sys.executable, "-c", "import json, sys; sys.stdin.readline(); "
+                    "print(json.dumps({'kind': 'loaded'}), flush=True); "
+                    "print(json.dumps({'kind': 'done', 'audio': sys.stdin.read().strip()}))"]
+        with patch.object(runtime, "child_command", return_value=fallback):
+            events = list(runtime.worker_events({}, stop, live=live, timeout=5))
+        self.assertEqual(events[-1]["audio"], "ZWFybHkgYXVkaW8=")
+        self.assertTrue(live.packets.empty())
 
 
 if __name__ == "__main__":

@@ -223,7 +223,7 @@ internal sealed class DesktopWindow : Form
     {
         if (IsAppOrigin(navigation.Uri))
         {
-            if (directTyping != null) directTyping.Reset();
+            if (directTyping != null) directTyping.Reset(pageChanging: true);
             return;
         }
         navigation.Cancel = true;

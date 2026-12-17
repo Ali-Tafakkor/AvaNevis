@@ -780,9 +780,24 @@ elements.cancel.addEventListener("click", async () => {
   }
 });
 
-function writeTranscriptClipboard(text) {
+async function writeTranscriptClipboard(transcript) {
   const webview = window.chrome?.webview;
-  if (!webview?.addEventListener) return navigator.clipboard.writeText(text);
+  if (!webview?.addEventListener) {
+    if (window.ClipboardItem && navigator.clipboard?.write) {
+      // Start the write within the click gesture even if pending edits take time to save.
+      const body = transcript.then(text => {
+        if (!text) throw new Error("Transcript unavailable");
+        return new Blob([text], { type: "text/plain" });
+      });
+      body.catch(() => {});
+      return navigator.clipboard.write([new ClipboardItem({ "text/plain": body })]);
+    }
+    const text = await transcript;
+    if (text) await navigator.clipboard.writeText(text);
+    return;
+  }
+  const text = await transcript;
+  if (!text) return;
   return new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
     function finish(success) {
@@ -810,26 +825,30 @@ elements.copy.addEventListener("click", async () => {
   const conversation = speakerReview?.inConversation();
   elements.copyFallback.hidden = true;
   setMessage(elements.copyFeedback, "");
-  try {
+  const transcript = (async () => {
     if (conversation) await speakerReview.save(result.id);
     else await saveTranscript(result.id);
+    if (displayedResult !== result) return "";
+    return conversation ? speakerReview.text(result.id) : elements.transcript.value;
+  })();
+  const copied = writeTranscriptClipboard(transcript).then(() => true, () => false);
+  let text;
+  try {
+    text = await transcript;
   } catch (error) {
     if (displayedResult === result) setMessage(elements.copyFeedback, error.message);
     return;
   }
-  if (displayedResult !== result) return;
-  const text = conversation ? speakerReview.text(result.id) : elements.transcript.value;
-  if (!text) return;
+  if (displayedResult !== result || !text) return;
   let message = "متن کپی شد.";
-  try {
-    await writeTranscriptClipboard(text);
-  } catch {
+  if (!await copied) {
     if (displayedResult !== result) return;
     elements.copyFallback.value = text;
     elements.copyFallback.hidden = false;
     elements.copyFallback.focus();
     elements.copyFallback.select();
-    message = "متن انتخاب شد. برای کپی Ctrl+C بزنید.";
+    const shortcut = navigator.platform.startsWith("Mac") ? "⌘+C" : "Ctrl+C";
+    message = `متن انتخاب شد. برای کپی ${shortcut} بزنید.`;
   }
   if (displayedResult === result) setMessage(elements.copyFeedback, message);
 });

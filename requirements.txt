@@ -12,3 +12,5 @@ sherpa-onnx==2.0.3
 wasmtime==51.0.0
 numpy==2.5.3; platform_system == "Windows"
 onnxruntime==1.30.0; platform_system == "Windows"
+onnxruntime==1.30.0; (platform_system == "Linux" and platform_machine == "x86_64") or (platform_system == "Darwin" and platform_machine == "arm64")
+onnxruntime==1.23.2; platform_system == "Darwin" and platform_machine == "x86_64"

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AvaNevis Pilot
+Name[fa]=آوانویس آزمایشی
+Comment=Transcribe audio and video locally
+Comment[fa]=تبدیل محلی صدا و ویدیو به متن
+Exec=avanevis-pilot
+Icon=avanevis-pilot
+Terminal=false
+Categories=AudioVideo;Utility;
+StartupNotify=false

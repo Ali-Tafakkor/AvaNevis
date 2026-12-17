@@ -18,11 +18,14 @@ internal sealed class DirectTyping : IDisposable
     private readonly string settingsPath;
     private readonly Timer timer = new Timer { Interval = 90 };
     private readonly NotifyIcon tray;
-    private readonly ToolStripMenuItem startCommand, stopCommand;
+    private readonly ToolStripMenuItem startCommand, stopCommand, disableCommand;
     private readonly ContextMenuStrip menu;
     private readonly Timer hoverTimer = new Timer { Interval = 600 };
     private readonly GlobalShortcut shortcut;
     private readonly Icon idleIcon, recordingIcon;
+    private readonly RecordingNotice notice = new RecordingNotice();
+    private readonly MouseHook outsideClick;
+    private IntPtr menuHook;
     private Point hoverPosition;
     private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 100000 };
     private readonly Queue<string> pending = new Queue<string>();
@@ -31,11 +34,15 @@ internal sealed class DirectTyping : IDisposable
     private bool shortcutCapture;
     private bool blocked;
     private bool closing;
+    private bool ready;
+    private bool startSent;
+    private bool stopping;
+    private bool failed;
     private string run;
     private IntPtr previous;
     private IntPtr target;
     private IntPtr control;
-    private AutomationElement field;
+    private int[] field;
 
     public sealed class Settings
     {
@@ -78,18 +85,28 @@ internal sealed class DirectTyping : IDisposable
             menu.Close();
             owner.BeginInvoke(new Action(delegate { if (run == null) Toggle(true); }));
         };
-        stopCommand = new ToolStripMenuItem("خاموش");
-        stopCommand.Image = MenuMark("■", Color.IndianRed);
-        stopCommand.Click += delegate { if (run != null) Toggle(true); };
-        var exitCommand = new ToolStripMenuItem("خروج");
-        exitCommand.Image = MenuMark("×", Color.LightSlateGray);
-        exitCommand.Click += delegate
+        stopCommand = new ToolStripMenuItem("توقف");
+        stopCommand.Image = MenuMark("■", Color.Goldenrod);
+        stopCommand.Click += delegate { Stop(); };
+        disableCommand = new ToolStripMenuItem("خاموش");
+        disableCommand.Image = MenuMark("×", Color.IndianRed);
+        disableCommand.Click += delegate
         {
-            if (owner.WindowState == FormWindowState.Minimized) owner.WindowState = FormWindowState.Normal;
-            owner.Activate();
-            send(new { action = "direct-exit" });
+            if (!settings.enabled) return;
+            Save(new Settings { enabled = false, tray = settings.tray, hotkey = settings.hotkey,
+                keys = KeysFor(settings), model = settings.model }, disablingFromTray: true);
+            if (settings.enabled) return;
+            if (run != null) Stop();
+            else Feedback("تایپ مستقیم خاموش شد", Color.IndianRed, 2200);
         };
-        menu.Items.AddRange(new ToolStripItem[] { startCommand, stopCommand, new ToolStripSeparator(), exitCommand });
+        menu.Items.AddRange(new ToolStripItem[] { startCommand, stopCommand, new ToolStripSeparator(), disableCommand });
+        outsideClick = CloseMenuOnOutsideClick;
+        menu.Opened += delegate
+        {
+            hoverTimer.Stop();
+            menuHook = SetWindowsHookEx(14, outsideClick, GetModuleHandle(null), 0);
+        };
+        menu.Closed += delegate { ReleaseMenuHook(); };
         tray = new NotifyIcon { Icon = idleIcon, Text = "تایپ مستقیم آوانویس", ContextMenuStrip = menu };
         tray.MouseUp += (sender, e) => { if (e.Button == MouseButtons.Left) ShowMenu(); };
         tray.MouseMove += delegate
@@ -114,6 +131,24 @@ internal sealed class DirectTyping : IDisposable
     private void ShowMenu()
     {
         if (tray.Visible && !menu.Visible) menu.Show(Cursor.Position);
+    }
+
+    private IntPtr CloseMenuOnOutsideClick(int code, IntPtr message, IntPtr data)
+    {
+        int kind = message.ToInt32();
+        if (code >= 0 && menu.Visible && (kind == 0x201 || kind == 0x204 || kind == 0x207 || kind == 0x20B))
+        {
+            var point = new Point(Marshal.ReadInt32(data), Marshal.ReadInt32(data, 4));
+            if (!menu.Bounds.Contains(point)) owner.BeginInvoke(new Action(() => menu.Close()));
+        }
+        return CallNextHookEx(menuHook, code, message, data);
+    }
+
+    private void ReleaseMenuHook()
+    {
+        if (menuHook == IntPtr.Zero) return;
+        UnhookWindowsHookEx(menuHook);
+        menuHook = IntPtr.Zero;
     }
 
     private static Icon StatusIcon(Icon icon, Color color)
@@ -161,13 +196,23 @@ internal sealed class DirectTyping : IDisposable
         tray.Visible = settings.tray;
         tray.Icon = recording ? recordingIcon : idleIcon;
         startCommand.Enabled = run == null;
-        stopCommand.Enabled = run != null && !closing;
-        tray.Text = run == null ? "تایپ مستقیم آوانویس" : "آوانویس در حال ضبط یا آماده‌سازی";
+        stopCommand.Enabled = run != null && !stopping && !closing;
+        disableCommand.Enabled = settings.enabled;
+        tray.Text = run == null ? (settings.enabled ? "تایپ مستقیم آوانویس" : "تایپ مستقیم خاموش است") :
+            stopping || closing ? "آوانویس در حال پایان ضبط" :
+            recording ? "آوانویس در حال ضبط" : "آوانویس در حال آماده‌سازی";
     }
 
     private void Status(string message)
     {
         send(new { action = "direct-status", message = message });
+    }
+
+    private void Feedback(string message, Color color, int duration = 0)
+    {
+        IntPtr screenWindow = target != IntPtr.Zero ? target : GetForegroundWindow();
+        Screen screen = screenWindow == IntPtr.Zero ? Screen.FromPoint(Cursor.Position) : Screen.FromHandle(screenWindow);
+        notice.ShowStatus(screen.WorkingArea, message, color, duration);
     }
 
     private void ShowSettings()
@@ -177,9 +222,9 @@ internal sealed class DirectTyping : IDisposable
             Status("این ترکیب در ویندوز ثبت نشد. یک ترکیب دیگر انتخاب کنید.");
     }
 
-    private void Save(Settings desired)
+    private void Save(Settings desired, bool disablingFromTray = false)
     {
-        if (run != null)
+        if (run != null && !disablingFromTray)
         {
             ShowSettings();
             Status("برای تغییر این تنظیم، ابتدا ضبط را تمام کنید.");
@@ -222,7 +267,8 @@ internal sealed class DirectTyping : IDisposable
             var data = json.Deserialize<Dictionary<string, object>>(message);
             object action;
             if (data == null || !data.TryGetValue("action", out action)) return;
-            if ((action as string) == "direct-settings") ShowSettings();
+            if ((action as string) == "direct-ready") { ready = true; }
+            else if ((action as string) == "direct-settings") ShowSettings();
             else if ((action as string) == "direct-save") Save(json.Deserialize<Settings>(message));
             else if ((action as string) == "direct-capture")
             {
@@ -252,19 +298,24 @@ internal sealed class DirectTyping : IDisposable
                         else pending.Enqueue(text);
                     }
                 }
-                else if ((action as string) == "direct-recording")
+                else if ((action as string) == "direct-recording" && !stopping && !closing)
                 {
                     recording = true;
                     RefreshTray();
-                    Status("ضبط فعال است. برای پایان، دوباره میانبر یا گزینهٔ کنار ساعت را بزنید.");
+                    Feedback("تایپ مستقیم در حال ضبط است", Color.MediumSeaGreen);
+                    Status("ضبط فعال است. برای پایان، دوباره میانبر یا «توقف» را بزنید.");
+                }
+                else if ((action as string) == "direct-finishing" && !closing)
+                {
+                    ShowFinishing();
                 }
                 else if ((action as string) == "direct-complete")
                 {
                     closing = true;
                     recording = false;
+                    object failure;
+                    failed = data.TryGetValue("failed", out failure) && failure is bool && (bool)failure;
                     RefreshTray();
-                    if (data.ContainsKey("failed"))
-                        Status("ضبط شروع نشد. آماده‌بودن مدل فارسی، مجوز میکروفون و وضعیت صف را بررسی کنید.");
                 }
             }
         }
@@ -283,7 +334,12 @@ internal sealed class DirectTyping : IDisposable
         }
         if (run != null)
         {
-            if (!closing) send(new { action = "direct-stop", run = run });
+            Stop();
+            return;
+        }
+        if (!ready)
+        {
+            Feedback("آوانویس در حال آماده‌شدن است", Color.Goldenrod, 2200);
             return;
         }
         IntPtr foreground = GetForegroundWindow();
@@ -292,17 +348,79 @@ internal sealed class DirectTyping : IDisposable
             SetForegroundWindow(previous);
             foreground = GetForegroundWindow();
         }
-        if (!IsDestination(foreground) || !TryField(foreground, out control, out field))
+        if (!IsDestination(foreground))
         {
-            Status("ابتدا نشانگر را در یک کادر متنی قابل ویرایش در برنامهٔ مقصد بگذارید.");
-            if (tray.Visible) tray.ShowBalloonTip(2500, "تایپ مستقیم", "ابتدا در کادر متنی برنامهٔ مقصد کلیک کنید.", ToolTipIcon.Info);
+            MissingDestination();
             return;
         }
         target = foreground;
-        blocked = closing = false;
-        run = Guid.NewGuid().ToString("N");
+        string currentRun = run = Guid.NewGuid().ToString("N");
         RefreshTray();
-        send(new { action = "direct-start", run = run, model = settings.model, application = ApplicationName(target) });
+        Feedback("در حال آماده‌سازی تایپ مستقیم…", Color.Goldenrod);
+        System.Threading.ThreadPool.QueueUserWorkItem(delegate { StartInDestination(foreground, currentRun); });
+    }
+
+    private void StartInDestination(IntPtr foreground, string currentRun)
+    {
+        IntPtr focused;
+        int[] element;
+        bool editable = TryField(foreground, out focused, out element);
+        string application = editable ? ApplicationName(foreground) : null;
+        try
+        {
+            owner.BeginInvoke(new Action(delegate
+            {
+                if (run != currentRun || stopping) return;
+                if (!editable || FocusedControl(foreground) != focused)
+                {
+                    Reset();
+                    MissingDestination();
+                    return;
+                }
+                control = focused;
+                field = element;
+                startSent = true;
+                send(new { action = "direct-start", run = run, model = settings.model, application = application });
+            }));
+        }
+        catch (InvalidOperationException) { }
+    }
+
+    private void MissingDestination()
+    {
+        Status("ابتدا نشانگر را در یک کادر متنی قابل ویرایش در برنامهٔ مقصد بگذارید.");
+        Feedback("ابتدا در یک کادر متنی کلیک کنید", Color.IndianRed, 3000);
+    }
+
+    private void ShowFinishing()
+    {
+        stopping = true;
+        recording = false;
+        RefreshTray();
+        Feedback("ضبط متوقف شد · در حال ذخیره…", Color.Goldenrod);
+    }
+
+    private void Stop()
+    {
+        if (run == null || stopping || closing) return;
+        if (!startSent)
+        {
+            EndRun();
+            return;
+        }
+        stopping = true;
+        RefreshTray();
+        Feedback("در حال توقف ضبط…", Color.Goldenrod);
+        send(new { action = "direct-stop", run = run });
+    }
+
+    private void EndRun()
+    {
+        string message = !settings.enabled ? "تایپ مستقیم خاموش شد" :
+            failed ? "ضبط تایپ مستقیم با خطا پایان یافت" : "ضبط تایپ مستقیم متوقف شد";
+        if (failed) Status("ضبط ناموفق بود. مدل فارسی، مجوز میکروفون و وضعیت صف را بررسی کنید.");
+        Feedback(message, !settings.enabled || failed ? Color.IndianRed : Color.LightSteelBlue, failed ? 3300 : 2100);
+        Reset();
     }
 
     private static string ApplicationName(IntPtr window)
@@ -346,20 +464,28 @@ internal sealed class DirectTyping : IDisposable
         var name = new System.Text.StringBuilder(100);
         GetClassName(window, name, name.Capacity);
         return name.ToString() == "Shell_TrayWnd" || name.ToString() == "Shell_SecondaryTrayWnd" ||
+            name.ToString() == "NotifyIconOverflowWindow" || name.ToString() == "TopLevelWindowForOverflowXamlIsland" ||
             name.ToString() == "Progman" || name.ToString() == "WorkerW" || name.ToString() == "#32768";
     }
 
-    private static bool TryField(IntPtr window, out IntPtr focus, out AutomationElement element)
+    private static IntPtr FocusedControl(IntPtr window)
     {
-        focus = IntPtr.Zero;
-        element = null;
         var info = new GuiThreadInfo { size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
         uint process;
         uint thread = GetWindowThreadProcessId(window, out process);
-        if (GetForegroundWindow() != window || !GetGUIThreadInfo(thread, ref info) || info.focus == IntPtr.Zero) return false;
+        return GetForegroundWindow() == window && thread != 0 && GetGUIThreadInfo(thread, ref info) ? info.focus : IntPtr.Zero;
+    }
+
+    private static bool TryField(IntPtr window, out IntPtr focus, out int[] runtimeId)
+    {
+        focus = FocusedControl(window);
+        runtimeId = null;
+        if (focus == IntPtr.Zero) return false;
+        uint process;
+        GetWindowThreadProcessId(window, out process);
         try
         {
-            element = AutomationElement.FocusedElement;
+            var element = AutomationElement.FocusedElement;
             if (element == null || element.Current.IsPassword || !element.Current.IsEnabled ||
                 element.Current.ProcessId != (int)process) return false;
             object pattern;
@@ -370,9 +496,9 @@ internal sealed class DirectTyping : IDisposable
                 object readOnly = ((TextPattern)pattern).DocumentRange.GetAttributeValue(TextPattern.IsReadOnlyAttribute);
                 editable = readOnly is bool && !(bool)readOnly;
             }
-            if (!editable || GetForegroundWindow() != window) return false;
-            focus = info.focus;
-            return true;
+            if (!editable) return false;
+            runtimeId = element.GetRuntimeId();
+            return runtimeId != null && FocusedControl(window) == focus;
         }
         catch (ElementNotAvailableException) { return false; }
         catch (InvalidOperationException) { return false; }
@@ -384,24 +510,25 @@ internal sealed class DirectTyping : IDisposable
         blocked = true;
         pending.Clear();
         Status("درج متوقف شد. نتیجهٔ ضبط را در تاریخچهٔ آوانویس می‌توانید بردارید.");
-        if (tray.Visible) tray.ShowBalloonTip(2500, "تایپ مستقیم", "درج متوقف شد. متن از تاریخچه در دسترس است.", ToolTipIcon.Info);
+        if (recording) Feedback("ضبط ادامه دارد · درج متن متوقف شد", Color.Goldenrod);
+        else Feedback("درج متوقف شد · متن در تاریخچه", Color.Goldenrod, 3000);
     }
 
     private void Tick()
     {
         IntPtr foreground = GetForegroundWindow();
-        if (IsDestination(foreground)) previous = foreground;
+        if (!menu.Visible && IsDestination(foreground)) previous = foreground;
         if (run == null) return;
         if (pending.Count != 0 && !ModifierHeld())
         {
             IntPtr focused;
-            AutomationElement active;
-            if (TryField(target, out focused, out active) && focused == control && field.Equals(active) &&
+            int[] active;
+            if (TryField(target, out focused, out active) && focused == control && field.SequenceEqual(active) &&
                 GetForegroundWindow() == target && Insert(pending.Peek()))
                 pending.Dequeue();
             else BlockInsertion();
         }
-        if (closing && pending.Count == 0) Reset();
+        if (closing && pending.Count == 0) EndRun();
     }
 
     private static bool ModifierHeld()
@@ -423,13 +550,20 @@ internal sealed class DirectTyping : IDisposable
         return input.Count == 0 || SendInput((uint)input.Count, input.ToArray(), Marshal.SizeOf(typeof(Input))) == input.Count;
     }
 
-    internal void Reset()
+    internal void Reset(bool pageChanging = false)
     {
         pending.Clear();
         run = null;
         if (shortcutCapture) ApplyRegistration(settings);
         recording = shortcutCapture = false;
+        blocked = closing = stopping = failed = startSent = false;
         field = null;
+        target = control = IntPtr.Zero;
+        if (pageChanging)
+        {
+            ready = false;
+            notice.Hide();
+        }
         RefreshTray();
     }
 
@@ -437,12 +571,84 @@ internal sealed class DirectTyping : IDisposable
     {
         timer.Dispose();
         hoverTimer.Dispose();
+        ReleaseMenuHook();
         shortcut.Dispose();
         tray.Visible = false;
         tray.Dispose();
         menu.Dispose();
+        notice.Dispose();
         idleIcon.Dispose();
         recordingIcon.Dispose();
+    }
+
+    private sealed class RecordingNotice : Form
+    {
+        private readonly Timer lifetime = new Timer();
+        private Color indicator;
+        private const TextFormatFlags Format = TextFormatFlags.RightToLeft | TextFormatFlags.Right |
+            TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+
+        internal RecordingNotice()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            Opacity = 0.99;
+            DoubleBuffered = true;
+            BackColor = Color.FromArgb(10, 32, 42);
+            ForeColor = Color.WhiteSmoke;
+            Font = SystemFonts.MessageBoxFont;
+            lifetime.Tick += delegate { lifetime.Stop(); Hide(); };
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var style = base.CreateParams;
+                const int noActivate = 0x08000000, toolWindow = 0x80, transparent = 0x20;
+                style.ExStyle |= noActivate | toolWindow | transparent;
+                return style;
+            }
+        }
+
+        internal void ShowStatus(Rectangle workingArea, string message, Color color, int duration)
+        {
+            lifetime.Stop();
+            Text = AccessibleName = message;
+            indicator = color;
+            var size = TextRenderer.MeasureText(message, Font);
+            int margin = Math.Max(12, size.Height / 2);
+            Size = new Size(size.Width + margin * 4, size.Height + margin * 2);
+            Location = new Point(workingArea.Right - Width - margin, workingArea.Bottom - Height - margin);
+            if (!Visible) Show();
+            Invalidate();
+            if (duration > 0) { lifetime.Interval = duration; lifetime.Start(); }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            int dot = Math.Max(8, Font.Height / 2);
+            int margin = (Height - Font.Height) / 2;
+            using (var outline = new Pen(Color.FromArgb(76, 115, 124)))
+            using (var brush = new SolidBrush(indicator))
+            {
+                e.Graphics.DrawRectangle(outline, 0, 0, Width - 1, Height - 1);
+                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                e.Graphics.FillEllipse(brush, Width - margin - dot, (Height - dot) / 2, dot, dot);
+            }
+            TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(margin, 0, Width - margin * 3 - dot, Height), ForeColor, Format);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) lifetime.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -467,4 +673,9 @@ internal sealed class DirectTyping : IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int capacity);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, Input[] input, int size);
+    private delegate IntPtr MouseHook(int code, IntPtr message, IntPtr data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SetWindowsHookEx(int type, MouseHook hook, IntPtr module, uint thread);
+    [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string name);
 }

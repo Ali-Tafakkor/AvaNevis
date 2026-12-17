@@ -46,12 +46,13 @@ LINUX_PRODUCT = bool(PRODUCT_HOME) and sys.platform == "linux"
 WINDOWS_PRODUCT = bool(PRODUCT_HOME) and sys.platform == "win32"
 MACOS_PRODUCT = bool(PRODUCT_HOME) and sys.platform == "darwin"
 RIZEH_PRODUCT = WINDOWS_PRODUCT or MACOS_PRODUCT
+DIARIZATION_PRODUCT = WINDOWS_PRODUCT or LINUX_PRODUCT or MACOS_PRODUCT
 MODELS_DIR = (USER_ROOT if LINUX_PRODUCT or MACOS_PRODUCT else BASE_DIR) / "models"
 DATA_DIR = USER_ROOT / "data"
 JOBS_DIR = DATA_DIR / "jobs"
 VIEW_FILE = DATA_DIR / "workspace.json"
 LOG_DIR = USER_ROOT / "logs"
-APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION", "2.0.0")
+APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION", "2.0.1")
 FONT_PROFILE = USER_ROOT if PRODUCT_HOME else Path(os.environ.get("LOCALAPPDATA", BASE_DIR)) / "WhisperLocal"
 LAUNCH_TOKEN = os.environ.get("WHISPER_LAUNCH_TOKEN", "")
 local_address = ""
@@ -183,6 +184,10 @@ if MACOS_PRODUCT:
     from macos_update import MacOSUpdate
 
     updater = MacOSUpdate(USER_ROOT, BASE_DIR, APP_VERSION, diagnostic=record_activity)
+elif LINUX_PRODUCT:
+    from linux_update import LinuxUpdate
+
+    updater = LinuxUpdate(USER_ROOT, BASE_DIR, APP_VERSION, diagnostic=record_activity)
 setup_worker_stop = threading.Event()
 model_state: dict[str, Any] = {
     "state": "idle",
@@ -229,7 +234,7 @@ if ISOLATE_INFERENCE:
     model_paths[GIVIA_V5_PACKAGE] = MODELS_DIR / GIVIA_V5_PACKAGE
 if RIZEH_PRODUCT:
     model_paths[SHENAVA_RIZEH_PACKAGE] = MODELS_DIR / SHENAVA_RIZEH_PACKAGE
-if WINDOWS_PRODUCT:
+if DIARIZATION_PRODUCT:
     model_paths[DIARIZATION_PACKAGE] = MODELS_DIR / DIARIZATION_PACKAGE
 model_setup = ModelSetup(
     model_paths,
@@ -414,7 +419,7 @@ def goya_package_for(language: str) -> str:
 
 
 def supports_diarization(model, language):
-    return WINDOWS_PRODUCT and model == TINYASR_MODEL_KEY and language == "fa"
+    return DIARIZATION_PRODUCT and model == TINYASR_MODEL_KEY and language == "fa"
 
 
 def diarization_eligible(job):
@@ -1442,8 +1447,8 @@ def index():
         linux_product=LINUX_PRODUCT,
         macos_product=MACOS_PRODUCT,
         windows_product=WINDOWS_PRODUCT,
-        diarization_package=DIARIZATION_PACKAGE if WINDOWS_PRODUCT else None,
-        diarization_ready=diarization_ready() if WINDOWS_PRODUCT else False,
+        diarization_package=DIARIZATION_PACKAGE if DIARIZATION_PRODUCT else None,
+        diarization_ready=diarization_ready() if DIARIZATION_PRODUCT else False,
         product_updater=updater is not None,
         feedback_max_length=runtime.FEEDBACK_MAX_LENGTH,
         version=APP_VERSION,
@@ -1592,7 +1597,7 @@ def product_update():
             updater.start_download()
         elif action == "cancel":
             updater.cancelled.set()
-        elif action == "install" and not MACOS_PRODUCT and payload.get("confirmed") is True:
+        elif action == "install" and WINDOWS_PRODUCT and payload.get("confirmed") is True:
             with jobs_lock:
                 if stopping or uploads_active or model_setup.status()["state"] == "working" or any(
                     job_is_active(job) for job in jobs.values()
@@ -1612,20 +1617,21 @@ def product_update():
 
 
 @app.get("/api/update/download")
-def download_macos_update():
-    if not MACOS_PRODUCT or not updater:
+def download_desktop_update():
+    if not (LINUX_PRODUCT or MACOS_PRODUCT) or not updater:
         abort(404)
     try:
-        image, filename = updater.open_verified_image()
+        package, filename = updater.open_verified_package()
     except UpdateError as error:
         return jsonify(error=str(error)), 409
     try:
-        response = send_file(image, mimetype="application/x-apple-diskimage", as_attachment=True, download_name=filename)
-        response.content_length = os.fstat(image.fileno()).st_size
+        mime_type = "application/x-apple-diskimage" if MACOS_PRODUCT else "application/vnd.debian.binary-package"
+        response = send_file(package, mimetype=mime_type, as_attachment=True, download_name=filename)
+        response.content_length = os.fstat(package.fileno()).st_size
         response.cache_control.no_store = True
         return response
     except Exception:
-        image.close()
+        package.close()
         raise
 
 
@@ -2104,7 +2110,8 @@ def start_live_capture():
         if destination:
             job["direct_application"] = destination
             job["history_title"] = destination
-        job["live_input"] = runtime.LiveAudio()
+        buffered_start = bool(destination) or LINUX_PRODUCT or MACOS_PRODUCT
+        job["live_input"] = runtime.LiveAudio(buffer_before_load=buffered_start)
         persist_job(job)
         jobs[job_id] = job
         record_activity("live", "started", "capture", model=model)
@@ -2112,7 +2119,7 @@ def start_live_capture():
     packet_seconds = (0.32 if model == TINYASR_MODEL_KEY or
                       (model == SHENAVA_MODEL_KEY and shenava_rizeh_ready()) else
                       0.56 if model == runtime.NEMOTRON_MODEL_KEY else 4)
-    return jsonify(id=job_id, model=model, packet_seconds=packet_seconds), 201
+    return jsonify(id=job_id, model=model, packet_seconds=packet_seconds, buffered_start=buffered_start), 201
 
 
 @app.post("/api/live/diagnostics")
@@ -2162,7 +2169,8 @@ def receive_live_chunk(job_id, index):
             abort(404)
         if index < live.next_index:
             return "", 204
-        if job["requested_model"] == TINYASR_MODEL_KEY and job["status"] in {"queued", "loading_model"}:
+        if (job["requested_model"] == TINYASR_MODEL_KEY and not live.buffer_before_load
+                and job["status"] in {"queued", "loading_model"}):
             return jsonify(error="مدل گویا هنوز آمادهٔ ضبط نیست."), 409
         if job["status"] not in ACTIVE_JOB_STATUSES or live.finished.is_set() or index != live.next_index:
             return jsonify(error="این ضبط دیگر صدا دریافت نمی‌کند."), 409
@@ -2450,7 +2458,7 @@ def conversation_response(job):
 
 @app.route("/api/jobs/<job_id>/diarization", methods=["GET", "POST", "PUT"])
 def job_diarization(job_id):
-    if not WINDOWS_PRODUCT:
+    if not DIARIZATION_PRODUCT:
         abort(404)
     if request.method == "POST":
         return request_diarization(job_id)

@@ -531,8 +531,9 @@ class WorkerFailure(Exception):
 
 
 class LiveAudio:
-    def __init__(self) -> None:
-        self.packets: queue.Queue[bytes] = queue.Queue(maxsize=8)
+    def __init__(self, *, buffer_before_load: bool = False) -> None:
+        self.buffer_before_load = buffer_before_load
+        self.packets: queue.Queue[bytes] = queue.Queue(maxsize=48 if buffer_before_load else 8)
         self.next_index = 0
         self.received = 0
         self.last_seen = time.monotonic()
@@ -545,6 +546,7 @@ def worker_events(payload: dict, stop: threading.Event, on_wait=None, timeout: i
     """Read a bounded event stream, killing a worker that fails or stops responding."""
     events: queue.Queue = queue.Queue(maxsize=128)
     abandon = threading.Event()
+    model_loaded = threading.Event()
     environment = {key: value for key, value in os.environ.items() if key != "WHISPER_LAUNCH_TOKEN"}
     environment.update(AVANEVIS_PARENT_PID=str(os.getpid()), OMP_WAIT_POLICY="PASSIVE")
     with subprocess.Popen(
@@ -572,6 +574,10 @@ def worker_events(payload: dict, stop: threading.Event, on_wait=None, timeout: i
                 process.stdin.write(json.dumps(payload) + "\n")
                 process.stdin.flush()
                 if live is not None:
+                    # Preserve buffered audio if this backend fails before it can read it.
+                    while not model_loaded.wait(0.1):
+                        if abandon.is_set() or stop.is_set():
+                            return
                     heartbeat = time.monotonic()
                     while not abandon.is_set() and not stop.is_set():
                         try:
@@ -623,6 +629,8 @@ def worker_events(payload: dict, stop: threading.Event, on_wait=None, timeout: i
                 if not isinstance(event, dict):
                     continue
                 latest = time.monotonic()
+                if event.get("kind") == "loaded":
+                    model_loaded.set()
                 if event.get("kind") == "phase":
                     phase = event["phase"]
                 if event.get("kind") == "error":
