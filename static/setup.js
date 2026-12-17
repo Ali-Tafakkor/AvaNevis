@@ -1,6 +1,30 @@
 const actions = [...document.querySelectorAll(".setup-actions[data-model]")];
 const cpuThreads = document.querySelector("#cpu-threads");
 const cpuThreadStatus = document.querySelector("#cpu-thread-status");
+const computeMode = document.querySelector("#compute-mode");
+if (computeMode) {
+  const status = document.querySelector("#compute-status");
+  let saved = computeMode.value;
+  computeMode.addEventListener("change", async () => {
+    computeMode.disabled = true;
+    status.textContent = "در حال ذخیره…";
+    try {
+      const response = await fetch("/api/hardware/compute", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ compute: computeMode.value }),
+      });
+      if (!response.ok) throw new Error();
+      saved = computeMode.value;
+      status.textContent = "ذخیره شد. از فایل بعدی اعمال می‌شود.";
+    } catch {
+      computeMode.value = saved;
+      status.textContent = "تنظیم ذخیره نشد. دوباره تلاش کنید.";
+    } finally {
+      computeMode.disabled = false;
+    }
+  });
+}
 const statusPanel = document.querySelector("#setup-status");
 const progress = document.querySelector("#setup-progress");
 const message = document.querySelector("#setup-message");
@@ -62,6 +86,9 @@ if (goyaPerformance) {
       saved.set(control, control.value);
     }
     effective.textContent = `اجرای بعدی با ${numbers.format(profile.threads.effective)} رشته و Beam ${numbers.format(profile.beam.effective)}.`;
+    if (profile.threads.choice > profile.threads.effective || profile.beam.choice > profile.beam.effective) {
+      effective.textContent += " حافظهٔ آزاد کم است و تنظیم انتخابی موقتاً محدود می‌شود.";
+    }
   }
 
   async function refreshGoyaProfile() {

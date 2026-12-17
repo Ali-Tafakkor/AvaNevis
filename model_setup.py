@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+from functools import lru_cache
 import logging
 import os
 import re
 import shutil
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -15,7 +17,8 @@ import httpx
 
 from runtime_support import (
     GIVIA_MODEL_KEY, GIVIA_V5_PACKAGE, LOMBALO_MODEL_KEY, NEMOTRON_MODEL_KEY,
-    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_ARABIC_PACKAGE, TINYASR_MODEL_KEY,
+    SHENAVA_MODEL_KEY, SHENAVA_RIZEH_PACKAGE, TARANEH_MODEL_KEY, TINYASR_ARABIC_PACKAGE, TINYASR_MODEL_KEY,
+    fault_code,
 )
 
 logger = logging.getLogger(__name__)
@@ -34,11 +37,32 @@ LOMBALO_REPO = "https://huggingface.co/lombalo/persian-lombalo"
 LOMBALO_REVISION = "b9fd3776ae7146c530740fb886ce9704d8dd1b34"
 NEMOTRON_REPO = "https://huggingface.co/mentisialog/sherpa-onnx-nemotron-asr-streaming-farsi-1120ms-int8"
 NEMOTRON_REVISION = "773e3d8f6ce043100a5dff6083271aa7811299bd"
+DIARIZATION_PACKAGE = "nemotron-diarization"
+DIARIZATION_RECEIPT = ".avanevis-verified-v1"
 CATALOG = {
+    DIARIZATION_PACKAGE: {
+        "archive": "AvaNevis-Diarization-Windows.zip",
+        "pinned_github": (895826848, 137799683, "478d8469ff31996f6c23cbd08f1b3dc2c233477e2e2c387bbc24017bd2d30adf"),
+        "url": None,
+        "source": "https://huggingface.co/onnx-community/Nemotron-3-Diarization-ONNX/tree/353b6f8ad2cac3580e982d7fbdf0a010786b0406/onnx",
+        "original_name": "Nemotron-3 Diarization (INT8)",
+        "companion_model": (
+            "ERes2Net VoxCeleb",
+            "https://huggingface.co/csukuangfj/speaker-embedding-models/blob/main/3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx",
+        ),
+        "license": "OpenMDW 1.1 / Apache 2.0",
+        "files": {
+            "nemo/onnx/model_quantized.onnx": (364375, "fff7d18c7439c9fdc1c6c4dfec924cb42d3344264ca879780dfaf7ee886e6c1e"),
+            "nemo/onnx/model_quantized.onnx_data": (120479872, "002d7483e1c865c35c82220fdb378f185ff213c6d35922b38ae421c8ec72c338"),
+            "embedding.onnx": (26485264, "c4947caf150b8502fdd75bbe4089b971ab1ec42e90ee3ba547faca2cde44d9ee"),
+        },
+    },
     "nava-ct2": {
         "archive": "Nava-CT2-Windows.zip",
+        "pinned_github": (806976734, 1621668069, "1c16f82859ecdf40a10b941adf1d1aa2d1629f6d5c050eb5be2b6ee11889d630"),
         "url": "https://huggingface.co/Nimruz/Nava-ct2/resolve/f13b8604be2e0776b5015a4b8ccb3b6ea1dfa99c/",
         "source": "https://huggingface.co/Nimruz/Nava-ct2",
+        "original_name": "Nava-ct2 (Nimruz)",
         "license": "MIT",
         "files": {
             "config.json": (2263, "b0253ea6c0d3bea6b1e19e91a02acfd3b53f4467362efcb5a3e6b16c9b3a9b7e"),
@@ -50,9 +74,11 @@ CATALOG = {
     },
     GIVIA_MODEL_KEY: {
         "archive": "Givia-Persian-Turbo-CT2-Windows.zip",
+        "pinned_github": (806946332, 825371812, "8133518ed3e6331da25d80a4d179e6b9836100c7fb5e742b58b8517848371337"),
         "url": "https://huggingface.co/givia/whisper-large-v3-turbo-persian/resolve/main/",
         "probe_ct2": True,
         "source": "https://huggingface.co/givia/whisper-large-v3-turbo-persian",
+        "original_name": "whisper-large-v3-turbo-persian v3",
         "license": "CC BY 4.0",
         "files": {
             "config.json": (2487, "27ec8ecb8ba05f3ac81522a7a035bd5ab19a5b567640bf68ccec90ded4fc1726"),
@@ -67,6 +93,7 @@ CATALOG = {
         "github_split": (825396823, 32 * BLOCK, "dca3cde5adaba71be2865f6c06bf50869d04ace40e2b62768760b7a9a74c9359"),
         "url": None,
         "source": "https://huggingface.co/givia/whisper-large-v3-turbo-persian/tree/3cec3f6a877694a08c3b0b53f3a04bba940c2e0a",
+        "original_name": "whisper-large-v3-turbo-persian v5",
         "license": "CC BY 4.0",
         "files": {
             "config.json": (2487, "27ec8ecb8ba05f3ac81522a7a035bd5ab19a5b567640bf68ccec90ded4fc1726"),
@@ -83,6 +110,7 @@ CATALOG = {
         "archive": "Taraneh-WMedium-CT2-Windows.zip",
         "url": None,
         "source": "https://huggingface.co/areffarhadi/Taraneh-WMedium/tree/09b6de55ecb64bb450360dbd30a7d3d88d08165b",
+        "original_name": "Taraneh-WMedium",
         "license": "MIT",
         "github": False,
         "files": {
@@ -99,6 +127,7 @@ CATALOG = {
         "archive": "Lombalo-Persian-Windows.zip",
         "url": f"{LOMBALO_REPO}/resolve/{LOMBALO_REVISION}/",
         "source": f"{LOMBALO_REPO}/tree/{LOMBALO_REVISION}",
+        "original_name": "persian-lombalo",
         "license": "GPL-3.0-or-later",
         "github": False,
         "files": {
@@ -111,6 +140,7 @@ CATALOG = {
         "archive": "Nemotron-Farsi-INT8-Windows.zip",
         "url": f"{NEMOTRON_REPO}/resolve/{NEMOTRON_REVISION}/",
         "source": f"{NEMOTRON_REPO}/tree/{NEMOTRON_REVISION}",
+        "original_name": "Nemotron ASR Streaming Farsi INT8",
         "license": "OpenMDW 1.1",
         "github": False,
         "files": {
@@ -124,8 +154,10 @@ CATALOG = {
     },
     SHENAVA_MODEL_KEY: {
         "archive": "Shenava-Koochik-v1.0-ONNX-Windows.zip",
+        "pinned_github": (803094682, 426300005, "2c645343540cc352350ffb0e39ddf58c416cc449dbb84c192fe1ecda40c2efa0"),
         "url": "https://huggingface.co/Reza2kn/Shenava-Koochik-v1.0-sherpa-onnx/resolve/8ec923790853cc3e516cbca048dfb8a5b10592d5/",
         "source": "https://huggingface.co/Reza2kn/Shenava-Koochik-v1.0-sherpa-onnx",
+        "original_name": "Shenava Koochik v1.0 (sherpa-onnx)",
         "license": "Apache 2.0",
         "files": {
             "model.onnx": (458819249, "6a564b5541920ce1c37bbc91d22e4b3a6838648b9b327eb88997e8db1f90950d"),
@@ -133,10 +165,25 @@ CATALOG = {
             "LICENSE": (11358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
         },
     },
+    SHENAVA_RIZEH_PACKAGE: {
+        "archive": "Shenava-Rizeh-v1.6-TinyASR.zip",
+        "url": "https://huggingface.co/Reza2kn/Shenava-Rizeh-v1.6/resolve/ba40e475ebb59484ef5ffbfdd7cb030848525e34/",
+        "source": "https://huggingface.co/Reza2kn/Shenava-Rizeh-v1.6/tree/ba40e475ebb59484ef5ffbfdd7cb030848525e34",
+        "original_name": "Shenava Rizeh v1.6",
+        "github": False,
+        "license": "GPL-3.0",
+        "upstream_paths": {"en-fa.tzf": "shenava-rizeh-v1.6.tzf"},
+        "files": {
+            "en-fa.tzf": (34619127, "df181fd7664592c013d0b8346f41331be16c50ddc7ddea8c38bbc3abe9965fc1"),
+            "silero_vad.onnx": (2204103, "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
+        },
+    },
     TINYASR_MODEL_KEY: {
         "archive": "TinyASR-en-fa-Windows.zip",
         "url": f"https://raw.githubusercontent.com/dkaraush/tinyasr/{TINYASR_REVISION}/",
         "source": f"{TINYASR_UPSTREAM}/tree/{TINYASR_REVISION}",
+        "original_name": "TinyASR en-fa",
+        "original_url": "https://huggingface.co/Speech2TextPro/tinyasr-models/blob/main/en-fa.tzf.gz",
         "license": "GPL-3.0-or-later",
         "online_label": "دانلود از گیت‌هاب سازنده",
         "online_unavailable": "فایل‌های مدل فعلاً در گیت‌هاب سازنده در دسترس نیستند.",
@@ -158,6 +205,9 @@ goya_package = CATALOG[TINYASR_MODEL_KEY]
 CATALOG[TINYASR_ARABIC_PACKAGE] = {
     **goya_package,
     "archive": "TinyASR-Ar-Windows.zip",
+    "original_name": "TinyASR ar",
+    "original_url": "https://huggingface.co/Speech2TextPro/tinyasr-models/blob/main/ar.tzf.gz",
+    "source": f"{TINYASR_UPSTREAM}/blob/{TINYASR_REVISION}/models/ar.tzf.gz",
     "upstream_paths": {name: upstream for name, upstream in goya_package["upstream_paths"].items()
                        if name != "en-fa.tzf.gz"} | {"ar.tzf.gz": "models/ar.tzf.gz"},
     "files": {name: value for name, value in goya_package["files"].items() if name != "en-fa.tzf.gz"}
@@ -184,11 +234,29 @@ def verify_file(path: Path, size: int, sha256: str) -> bool:
         return hashlib.file_digest(stream, "sha256").hexdigest() == sha256
 
 
+@lru_cache(maxsize=4)
+def diarization_files_verified(directory, _fingerprint):
+    return all(verify_file(directory / name, size, digest)
+               for name, (size, digest) in CATALOG[DIARIZATION_PACKAGE]["files"].items())
+
+
+def diarization_package_ready(directory):
+    if directory is None or not (directory / DIARIZATION_RECEIPT).is_file():
+        return False
+    try:
+        stats = ((directory / name).stat() for name in CATALOG[DIARIZATION_PACKAGE]["files"])
+        fingerprint = tuple((stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino) for stat in stats)
+        return diarization_files_verified(directory, fingerprint)
+    except OSError:
+        return False
+
+
 class ModelSetup:
-    def __init__(self, paths: dict[str, Path], validate, legacy_root: Path | None = None):
+    def __init__(self, paths: dict[str, Path], validate, legacy_root: Path | None = None, diagnostic=None):
         self.paths = paths
         self.validate = validate
         self.legacy_root = legacy_root
+        self.diagnostic = diagnostic
         self.lock = threading.Lock()
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-setup")
         self.requested_action = None
@@ -198,6 +266,34 @@ class ModelSetup:
     def status(self):
         with self.lock:
             return dict(self.state)
+
+    def diagnostic_fields(self, state=None):
+        state = self.status() if state is None else state
+        return dict(model=state["key"], source=state["source"],
+                    received_mib=state["received"] // BLOCK, total_mib=state["total"] // BLOCK)
+
+    def report(self, event, phase, *, started=None, error=None, state=None):
+        if not self.diagnostic:
+            return
+        fields = self.diagnostic_fields(state)
+        if started is not None:
+            fields["elapsed_ms"] = (time.monotonic_ns() - started) // 1_000_000
+        if isinstance(error, str):
+            fields["error"] = error
+        elif isinstance(error, httpx.HTTPStatusError):
+            fields.update(error="http_status", http_status=error.response.status_code)
+        elif isinstance(error, httpx.HTTPError):
+            fields["error"] = "network"
+        elif isinstance(error, SourceUnavailable):
+            fields["error"] = "unavailable"
+        elif error is not None:
+            code = fault_code(error, "setup")
+            fields["error"] = (
+                code if code in {"disk_full", "low_memory"} else
+                "model_error" if phase == "verify" else
+                "io_error" if isinstance(error, OSError) else "invalid_package"
+            )
+        self.diagnostic("model_setup", event, phase, **fields)
 
     def update(self, **changes):
         with self.lock:
@@ -223,10 +319,13 @@ class ModelSetup:
                 return
             elif action == "cancel" and state in {"paused", "error"}:
                 self.finish_interruption("cancel", self.staging_directory(key))
+                if self.diagnostic:
+                    self.diagnostic("model_setup", self.state["state"] if self.state["state"] == "cancelled" else "failed",
+                                    "transfer", model=key, source=source)
                 return
             else:
                 raise SetupError("این گزینه در وضعیت فعلی دانلود در دسترس نیست.")
-        self.start(key, source)
+        self.start(key, source, resuming=True)
 
     def staging_directory(self, key):
         target = self.paths[key]
@@ -275,6 +374,9 @@ class ModelSetup:
                 "online_label": info.get("online_label", "دانلود از هاگینگ‌فیس"),
                 "github": info.get("github", True),
                 "nearby": self.nearby(key) is not None, "source": info["source"],
+                "original_name": info.get("original_name"),
+                "original_url": info.get("original_url", info["source"]),
+                "companion_model": info.get("companion_model"),
                 "legacy": self.legacy_model(key) is not None,
                 "license": info["license"],
                 "megabytes": round(sum(size for size, _ in info["files"].values()) / 10**6),
@@ -284,7 +386,7 @@ class ModelSetup:
             for key, info in CATALOG.items() if key in self.paths
         }
 
-    def start(self, key, source, upload=None):
+    def start(self, key, source, upload=None, *, resuming=False):
         if key not in self.paths or key not in CATALOG or source not in DOWNLOAD_SOURCES | {"nearby", "upload", "legacy"}:
             raise SetupError("بستهٔ مدل معتبر نیست.")
         archive = self.nearby(key) if source == "nearby" else None
@@ -306,8 +408,11 @@ class ModelSetup:
             self.requested_action = None
             self.state.update(state="working", key=key, source=source, progress=0, action=None,
                               received=0, total=0 if source == "github" else size,
-                              retryable=True, message="در حال آماده‌سازی مدل…")
+                              diagnostic_phase="transfer", retryable=True, message="در حال آماده‌سازی مدل…")
 
+        started = time.monotonic_ns()
+        self.report("resumed" if resuming else "started", "transfer")
+        out_of_space = False
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             staging = self.staging_directory(key)
@@ -315,27 +420,31 @@ class ModelSetup:
             downloaded = sum(min((staging / name).stat().st_size, length)
                              for name, (length, _) in info["files"].items() if (staging / name).is_file())
             if shutil.disk_usage(target.parent).free < size - downloaded + HEADROOM + (size if upload else 0):
+                out_of_space = True
                 raise SetupError("فضای آزاد کافی نیست. فضای دیسک را آزاد کنید و دوباره تلاش کنید.")
             if upload:
                 archive = target.parent / f".{target.name}.upload.zip"
                 upload.save(archive)
-            self.worker.submit(self.install, key, target, staging, archive, legacy, upload is not None, source)
+            self.worker.submit(self.install, key, target, staging, archive, legacy, upload is not None, source, started)
         except Exception as exc:
             if upload and archive is not None:
                 archive.unlink(missing_ok=True)
             message = str(exc) if isinstance(exc, SetupError) else "ذخیرهٔ بسته انجام نشد. فضای آزاد دیسک را بررسی کنید."
             self.update(state="error", message=message)
+            self.report("failed", "transfer", started=started, error="disk_full" if out_of_space else exc)
             if not isinstance(exc, SetupError):
                 logger.exception("Could not stage model package")
             raise SetupError(message) from exc
 
-    def install(self, key, target, staging, archive, legacy, uploaded, source):
+    def install(self, key, target, staging, archive, legacy, uploaded, source, started):
         info = CATALOG[key]
         total = sum(size for size, _ in info["files"].values())
         completed = 0
         copying = archive is not None or legacy is not None
         verifying_runtime = False
         downloaded_archive = None
+        phase = "transfer"
+        diagnostic_error = None
 
         def report(received):
             self.check_transfer()
@@ -360,7 +469,8 @@ class ModelSetup:
                 for name, (size, sha256) in info["files"].items():
                     self.check_transfer()
                     path = staging / name
-                    if not verify_file(path, size, sha256):
+                    if (key == DIARIZATION_PACKAGE and copying) or not verify_file(path, size, sha256):
+                        path.parent.mkdir(parents=True, exist_ok=True)
                         def progress(count):
                             if downloaded_archive is None:
                                 report(completed + count)
@@ -382,21 +492,27 @@ class ModelSetup:
                     if downloaded_archive is None:
                         report(completed)
             verifying_runtime = True
-            self.update(message="در حال بررسی اجرای مدل روی این رایانه…")
+            phase = "verify"
+            self.update(diagnostic_phase=phase, message="در حال بررسی اجرای مدل روی این رایانه…")
             self.validate(staging, key)
+            if key == DIARIZATION_PACKAGE:
+                (staging / DIARIZATION_RECEIPT).touch()
             with self.lock:
                 if self.requested_action is not None:
                     raise TransferInterrupted()
+                phase = "install"
                 for cached_archive in staging.glob(".github-*.zip.part"):
                     cached_archive.unlink()
                 staging.rename(target)
-                self.state.update(state="ready", progress=100, message="مدل آماده است.")
+                self.state.update(state="ready", progress=100, diagnostic_phase=phase, message="مدل آماده است.")
+                outcome = dict(self.state)
         except Exception as exc:
             with self.lock:
                 if self.requested_action is not None:
                     self.finish_interruption(self.requested_action, staging)
                     self.requested_action = None
                 else:
+                    diagnostic_error = exc
                     if not isinstance(exc, (SetupError, httpx.HTTPError)):
                         logger.exception("Model preparation failed from %s", source)
                     if isinstance(exc, SetupError):
@@ -420,23 +536,31 @@ class ModelSetup:
                         except OSError:
                             logger.warning("Could not remove invalid GitHub archive")
                     self.state.update(state="error", action=None, retryable=not unavailable, message=message)
+                outcome = dict(self.state)
         finally:
             if uploaded:
                 archive.unlink(missing_ok=True)
+        status = outcome["state"]
+        event = "completed" if status == "ready" else status if status in {"paused", "cancelled"} else "failed"
+        self.report(event, phase, started=started, error=diagnostic_error, state=outcome)
 
     def download_github(self, client, info, staging):
         headers = {"X-GitHub-Api-Version": "2022-11-28", "Accept": "application/vnd.github+json"}
         release = client.get(f"https://api.github.com/repos/{GITHUB_DOWNLOAD_REPO}/releases/tags/models", headers=headers)
         self.check_transfer()
-        check_github_response(release)
-        assets = {item["name"]: item for item in release.json().get("assets", [])
-                  if item.get("state") == "uploaded"}
-        asset = assets.get(info["archive"])
-        if asset is None:
-            if "github_split" in info:
-                return self.download_github_split(client, info, staging, assets)
-            raise SourceUnavailable("فعلاً این امکان موجود نیست.")
-        asset_id, size = asset["id"], asset["size"]
+        pinned_digest = None
+        if github_rate_limited(release) and (pinned := info.get("pinned_github")):
+            asset_id, size, pinned_digest = pinned
+        else:
+            check_github_response(release)
+            assets = {item["name"]: item for item in release.json().get("assets", [])
+                      if item.get("state") == "uploaded"}
+            asset = assets.get(info["archive"])
+            if asset is None:
+                if "github_split" in info:
+                    return self.download_github_split(client, info, staging, assets)
+                raise SourceUnavailable("فعلاً این امکان موجود نیست.")
+            asset_id, size = asset["id"], asset["size"]
         if type(asset_id) is not int or type(size) is not int or not 0 < size < 2 * 1024**3:
             raise SetupError("بستهٔ مدل در گیت‌هاب معتبر نیست.")
         archive = staging / f".github-{asset_id}.zip.part"
@@ -462,6 +586,9 @@ class ModelSetup:
             download(client, url, archive, size, report, self.check_transfer, check_response=check_github_response)
         if not archive.is_file() or archive.stat().st_size != size:
             raise SetupError("بستهٔ گیت‌هاب کامل دریافت نشد. دوباره تلاش کنید.")
+        if pinned_digest and not verify_file(archive, size, pinned_digest):
+            archive.unlink(missing_ok=True)
+            raise SetupError("چک‌سام بستهٔ کامل مدل مطابقت ندارد.")
         return archive
 
     def download_github_split(self, client, info, staging, assets):
@@ -516,12 +643,16 @@ class ModelSetup:
         return archive
 
 
+def github_rate_limited(response):
+    return response.status_code == 429 or (
+        response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0"
+    )
+
+
 def check_github_response(response):
     if response.status_code == 404:
         raise SourceUnavailable("فعلاً این امکان موجود نیست.")
-    if response.status_code == 429 or (
-        response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0"
-    ):
+    if github_rate_limited(response):
         raise SetupError("گیت‌هاب موقتاً تعداد درخواست‌ها را محدود کرده است. کمی بعد دوباره تلاش کنید.")
     if response.status_code in {401, 403}:
         raise SourceUnavailable("گیت‌هاب اجازهٔ دریافت این بسته را نداد. عمومی بودن انتشار را بررسی کنید.")

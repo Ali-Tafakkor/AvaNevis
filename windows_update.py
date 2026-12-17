@@ -55,19 +55,25 @@ def installed_changes(install: Path, version: str) -> list[str]:
     return []
 
 
-def candidate(release: dict, current: str, pilot: bool) -> dict | None:
+def candidate(release: dict, current: str, pilot: bool, *, mac_arch: str | None = None) -> dict | None:
     if not isinstance(release, dict) or release.get("draft") or (release.get("prerelease") and not pilot):
         return None
     tag = release.get("tag_name")
-    if not isinstance(tag, str) or not tag.startswith("v"):
+    prefix = "macos-v" if mac_arch else "v"
+    if not isinstance(tag, str) or not tag.startswith(prefix):
         return None
     try:
-        version = tag[1:]
+        version = tag[len(prefix):]
         if version_tuple(version) <= version_tuple(current):
             return None
     except ValueError:
         return None
-    name = f"AvaNevis-{version}-Windows-x64-{'Pilot-' if pilot else ''}Setup.exe"
+    if mac_arch:
+        if mac_arch not in {"arm64", "x86_64"}:
+            return None
+        name = f"AvaNevis-{version}-macOS-{mac_arch}{'-Pilot' if pilot else ''}.dmg"
+    else:
+        name = f"AvaNevis-{version}-Windows-x64-{'Pilot-' if pilot else ''}Setup.exe"
     url = f"{DOWNLOAD}{tag}/{name}"
     for asset in release.get("assets", []):
         if asset.get("name") != name or asset.get("browser_download_url") != url:
@@ -77,7 +83,7 @@ def candidate(release: dict, current: str, pilot: bool) -> dict | None:
             return None
         digest = re.fullmatch(r"sha256:([0-9a-f]{64})", str(asset.get("digest", "")).lower())
         if digest:
-            return {"version": version, "url": url, "size": size, "sha256": digest[1],
+            return {"version": version, "name": name, "url": url, "size": size, "sha256": digest[1],
                     "notes": release_notes(str(release.get("body") or ""))}
     return None
 
@@ -121,14 +127,18 @@ def download_update(client: httpx.Client, item: dict, destination: Path, cancell
         partial.unlink(missing_ok=True)
 
 
-class WindowsUpdate:
-    def __init__(self, root: Path, install: Path, version: str, pilot: bool):
+class ReleaseUpdate:
+    installer_name = "setup.exe"
+    mac_arch = None
+
+    def __init__(self, root: Path, install: Path, version: str, pilot: bool, diagnostic=None):
         self.root = root
         self.install = install
         self.version = version
         self.pilot = pilot
+        self.diagnostic = diagnostic
         self.folder = root / "updates"
-        self.setup = self.folder / "setup.exe"
+        self.setup = self.folder / self.installer_name
         self.changes = installed_changes(install, version)
         self.lock = threading.RLock()
         self.cancelled = threading.Event()
@@ -139,10 +149,21 @@ class WindowsUpdate:
         self.result = ""
         try:
             self.setup.with_suffix(".part").unlink(missing_ok=True)
-            self.result = STATUS.get((self.folder / "result.txt").read_text(encoding="ascii").strip(), "")
+            code = (self.folder / "result.txt").read_text(encoding="ascii").strip()
+            self.result = STATUS.get(code, "")
             (self.folder / "result.txt").unlink(missing_ok=True)
+            if code in STATUS:
+                self.report("failed" if code == "failed" else "completed", "install")
         except OSError:
             pass
+
+    def report(self, event, phase, error=None):
+        if self.diagnostic:
+            if isinstance(error, httpx.HTTPStatusError):
+                self.diagnostic("update", event, phase, error="http_status", http_status=error.response.status_code)
+            else:
+                reason = "network" if isinstance(error, httpx.HTTPError) else "io_error" if isinstance(error, OSError) else error
+                self.diagnostic("update", event, phase, error=reason if isinstance(reason, str) else None)
 
     def whats_new(self) -> list[str]:
         if not self.changes:
@@ -188,14 +209,16 @@ class WindowsUpdate:
                 else:
                     response.raise_for_status()
                     releases = response.json() if self.pilot else [response.json()]
-                items = [item for release in releases if (item := candidate(release, self.version, self.pilot))]
+                items = [item for release in releases
+                         if (item := candidate(release, self.version, self.pilot, mac_arch=self.mac_arch))]
             with self.lock:
                 self.item = max(items, key=lambda item: version_tuple(item["version"])) if items else None
                 self.state = "available" if self.item else "current"
                 self.message = "" if self.item else "نسخهٔ جدیدِ قابل نصب برای این نسخه پیدا نشد."
-        except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError) as error:
             with self.lock:
                 self.state, self.message = "error", "بررسی انتشارهای گیت‌هاب ممکن نشد. بعداً دوباره تلاش کنید."
+            self.report("failed", "update", error if isinstance(error, httpx.HTTPError) else "invalid_package")
 
     def start_download(self) -> None:
         with self.lock:
@@ -204,26 +227,35 @@ class WindowsUpdate:
             self.state, self.message, self.received = "downloading", "", 0
             self.cancelled.clear()
             item = self.item.copy()
+        self.report("started", "transfer")
         threading.Thread(target=self._download, args=(item,), name="update-download", daemon=True).start()
 
     def _download(self, item: dict) -> None:
+        lack_space = False
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
             if shutil.disk_usage(self.folder).free < item["size"] + 64 * MIB:
+                lack_space = True
                 raise UpdateError("برای دریافت نصب‌کننده فضای دیسک کافی نیست.")
             with httpx.Client(timeout=httpx.Timeout(45, connect=10), headers={"User-Agent": "AvaNevis-Updater"}) as client:
                 download_update(client, item, self.setup, self.cancelled, self._progress)
             with self.lock:
                 self.state = "ready"
+            self.report("completed", "transfer")
         except (UpdateError, OSError, httpx.HTTPError) as error:
+            cancelled = self.cancelled.is_set()
             with self.lock:
-                self.state = "available" if self.cancelled.is_set() else "error"
+                self.state = "available" if cancelled else "error"
                 self.message = str(error) if isinstance(error, UpdateError) else "دریافت نصب‌کننده کامل نشد. دوباره تلاش کنید."
+            self.report("cancelled" if cancelled else "failed", "transfer",
+                        None if cancelled else "disk_full" if lack_space else error)
 
     def _progress(self, received: int) -> None:
         with self.lock:
             self.received = received
 
+
+class WindowsUpdate(ReleaseUpdate):
     def begin_install(self) -> None:
         with self.lock:
             if self.state != "ready" or not self.item:
@@ -241,5 +273,7 @@ class WindowsUpdate:
                 ], cwd=self.folder, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                    env={key: value for key, value in os.environ.items() if key != "WHISPER_LAUNCH_TOKEN"})
             except (OSError, KeyError, ValueError) as error:
+                self.report("failed", "install", "io_error")
                 raise UpdateError("راه‌اندازی نصب‌کننده از پنجرهٔ آوانویس ممکن نشد.") from error
             self.state = "installing"
+            self.report("started", "install")

@@ -8,6 +8,7 @@
   const notes = get("update-notes");
   const progress = get("update-progress");
   const native = window.chrome?.webview;
+  const macOS = details.dataset.platform === "macos";
   const toast = get("update-toast");
   const showUpdate = get("update-toast-open");
   const digits = new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 0 });
@@ -61,17 +62,20 @@
       get("update-current").textContent = `نسخهٔ نصب‌شده ${data.current}`;
       notes.hidden = !data.notes;
       notes.textContent = data.notes || "";
-      install.hidden = !data.version || busy || !native;
+      install.hidden = !data.version || busy || !(native || macOS);
       install.disabled = false;
-      install.textContent = state === "ready" ? "نصب و بازکردن دوبارهٔ آوانویس" : "دریافت نسخهٔ جدید";
+      install.textContent = state === "ready" ?
+        (macOS ? "ذخیرهٔ فایل DMG" : "نصب و بازکردن دوبارهٔ آوانویس") : "دریافت نسخهٔ جدید";
       feedback.textContent = ({
         checking: "در حال بررسی انتشارهای گیت‌هاب…",
         available: `نسخهٔ ${data.version} موجود است. حجم دریافت ${digits.format(data.size / 1048576)} مگابایت است.`,
         downloading: `در حال دریافت نصب‌کننده · ${digits.format(progress.value)}٪`,
-        ready: "نصب‌کننده دریافت و بررسی شد. هر زمان آماده بودید، نصب را شروع کنید.",
+        ready: macOS
+          ? "فایل DMG بررسی شد. آن را ذخیره کنید و پس از خروج از آوانویس، برنامه را در Applications جایگزین کنید."
+          : "نصب‌کننده دریافت و بررسی شد. هر زمان آماده بودید، نصب را شروع کنید.",
         installing: "آوانویس بسته می‌شود و پس از نصب دوباره باز خواهد شد.",
       })[state] || data.message || data.result || "";
-      if (data.version && !native && !busy) feedback.textContent += " نصب را از پنجرهٔ دسکتاپ آوانویس انجام دهید.";
+      if (data.version && !native && !macOS && !busy) feedback.textContent += " نصب را از پنجرهٔ دسکتاپ آوانویس انجام دهید.";
       if (automatic && !startupChecked && !busy && state !== "ready") {
         startupChecked = true;
         await refresh("check", true);
@@ -114,14 +118,15 @@
   install.onclick = () => {
     toast.hidden = true;
     if (state === "ready") {
-      confirmInstall();
+      if (macOS) window.location.assign("/api/update/download");
+      else confirmInstall();
       return;
     }
     install.disabled = true;
-    promptWhenReady = true;
+    promptWhenReady = !macOS;
     refresh("download");
   };
-  if (native) {
+  if (native || macOS) {
     const whatsNew = get("whats-new");
     if (whatsNew) {
       whatsNew.addEventListener("close", () => {

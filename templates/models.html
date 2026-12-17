@@ -17,6 +17,15 @@
   </div>
 {% endmacro %}
 
+{% macro model_origin(package) %}
+  {% if package.original_name %}
+  <small class="model-origin">
+    بر پایهٔ <a class="model-source" href="{{ package.original_url }}" target="_blank" rel="noopener noreferrer"><bdi>{{ package.original_name }}</bdi></a>
+    {% if package.companion_model %} و <a class="model-source" href="{{ package.companion_model[1] }}" target="_blank" rel="noopener noreferrer"><bdi>{{ package.companion_model[0] }}</bdi></a>{% endif %}
+  </small>
+  {% endif %}
+{% endmacro %}
+
 <dialog id="models" class="model-sidebar glass" aria-labelledby="models-title">
   <header class="sidebar-heading">
     <div>
@@ -45,13 +54,26 @@
   </section>
 
   <div class="model-list">
+    {% if diarization_package %}
+      <details class="model-option" id="diarization-package">
+        <summary>
+          <span class="model-heading"><strong>تفکیک گویندگان</strong>{{ model_origin(catalog[diarization_package]) }}</span>
+          <span class="model-size">۱۴۷٫۳ مگابایت</span>
+          <span class="model-installed" data-installed="{{ diarization_package }}" {% if not diarization_ready %}hidden{% endif %}>نصب شده</span>
+        </summary>
+        <div class="model-content">
+          <p>بستهٔ اختیاری تفکیک گویندگان برای فایل فارسی با گویا. پس از نصب، تفکیک آفلاین انجام می‌شود.</p>
+          {{ model_sources(diarization_package, catalog[diarization_package], diarization_ready) }}
+        </div>
+      </details>
+    {% endif %}
     {% for model in models | reverse %}
       {% set package_key = model.package | default(model.key) %}
       {% set package = catalog[package_key] %}
       {% set primary_ready = model.languages.fa if model.recommended else model.package_ready | default(model.available) %}
       <details class="model-option" {% if model.recommended and not model.available %}open{% endif %}>
         <summary>
-          <strong>{{ model.short_label }}{% if model.recommended %} (پیشنهادی){% endif %}</strong>
+          <span class="model-heading"><strong>{{ model.short_label }}{% if model.recommended %} (پیشنهادی){% endif %}</strong>{{ model_origin(package) }}</span>
           <span class="model-size">{% if package.gigabytes < 0.1 %}{{ package.megabytes }} مگابایت{% else %}{{ package.gigabytes | string | replace('.', '٫') }} گیگابایت{% endif %}</span>
           <span class="model-installed" data-installed="{{ package_key }}" {% if not (model.available if model.recommended else primary_ready) %}hidden{% endif %}>نصب شده</span>
         </summary>
@@ -60,12 +82,14 @@
           {{ model_sources(package_key, package, primary_ready, model.recommended) }}
           {% if model.package is defined and not primary_ready %}
             <details class="sidebar-details">
-              <summary>بستهٔ جیوا v3</summary>
+              <summary>{{ 'بستهٔ جیوا v3' if model.key == 'givia-persian-turbo' else 'بستهٔ پیشین شنوا' }}</summary>
+              {{ model_origin(catalog[model.key]) }}
               <span class="model-installed" data-installed="{{ model.key }}" {% if not model.available %}hidden{% endif %}>نصب شده</span>
               {{ model_sources(model.key, catalog[model.key], model.available) }}
             </details>
           {% endif %}
           {% if model.recommended %}
+          {{ model_origin(catalog['tinyasr-ar']) }}
           <div class="setup-actions" data-model="tinyasr-ar" data-ready="{{ 'true' if model.languages.ar else 'false' }}">
             <button class="secondary-button glass" data-source="online" type="button" {% if model.languages.ar %}disabled{% endif %}>دانلود عربی</button>
             <span class="model-installed" data-installed="tinyasr-ar" {% if not model.languages.ar %}hidden{% endif %}>عربی نصب شده</span>
@@ -92,7 +116,7 @@
               </div>
               {% endfor %}
               <div class="goya-setting-status">
-                <p id="goya-effective" class="field-hint">اجرای بعدی با {{ goya_profile.threads.effective }} رشته و Beam {{ goya_profile.beam.effective }}.</p>
+                <p id="goya-effective" class="field-hint">اجرای بعدی با {{ goya_profile.threads.effective }} رشته و Beam {{ goya_profile.beam.effective }}.{% if goya_profile.threads.choice > goya_profile.threads.effective or goya_profile.beam.choice > goya_profile.beam.effective %} حافظهٔ آزاد کم است و تنظیم انتخابی موقتاً محدود می‌شود.{% endif %}</p>
                 <p id="goya-status" class="field-hint" role="status"></p>
               </div>
             </div>
@@ -106,7 +130,8 @@
 
   <a class="model-source" href="{{ github_model_release }}" target="_blank" rel="noopener noreferrer">صفحهٔ عمومی بسته‌های مدل در گیت‌هاب</a>
 
-  <details class="sidebar-details" id="update-settings">
+  {% if product_updater %}
+  <details class="sidebar-details" id="update-settings" data-platform="{{ 'macos' if macos_product else 'windows' }}">
     <summary>به‌روزرسانی برنامه</summary>
     <p id="update-current" class="field-hint"></p>
     <p id="update-status" role="status"></p>
@@ -118,19 +143,50 @@
       <button class="secondary-button glass" id="update-cancel" type="button" hidden>لغو دریافت</button>
     </div>
   </details>
+  {% elif linux_product %}
+  <details class="sidebar-details">
+    <summary>به‌روزرسانی برنامه</summary>
+    <a class="model-source" href="https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/linux-v1.9.4" target="_blank" rel="noopener noreferrer">صفحهٔ دریافت نسخهٔ لینوکس</a>
+  </details>
+  {% endif %}
 
   <details class="sidebar-details" id="support-settings">
     <summary>پشتیبانی</summary>
     <div class="setup-actions">
       <button id="open-manual-report" class="secondary-button glass" type="button">ارسال گزارش فنی</button>
       <button id="open-feedback" class="secondary-button glass" type="button">ارسال نظرات و پیشنهادات</button>
-      <button id="open-fault-report" class="text-button" type="button" hidden>مشاهدهٔ گزارش در انتظار</button>
+      <button id="open-fault-report" class="text-button" type="button" aria-controls="report-inbox" aria-haspopup="dialog">گزارش‌های در انتظار</button>
     </div>
     <p id="support-feedback" role="status"></p>
   </details>
 
+  <details class="sidebar-details" id="appearance-settings">
+    <summary>ظاهر برنامه</summary>
+    <div class="hardware-compute">
+      <label for="wave-mode">موج پس‌زمینه</label>
+      <select id="wave-mode" aria-describedby="wave-hint wave-status">
+        <option value="auto" {% if wave_mode == 'auto' %}selected{% endif %}>خودکار</option>
+        <option value="off" {% if wave_mode == 'off' %}selected{% endif %}>خاموش</option>
+      </select>
+      <p id="wave-hint" class="field-hint">در حالت خودکار، اگر نمایش موج باعث کندی پیوسته شود، پس‌زمینه ثابت می‌شود.</p>
+      <p id="wave-status" role="status"></p>
+    </div>
+  </details>
+
   <details class="sidebar-details">
     <summary>تنظیمات سخت‌افزار</summary>
+    {% if gpu_compute %}
+    <div class="hardware-compute">
+      <label for="compute-mode">روش پردازش گویا و رسا</label>
+      <select id="compute-mode" aria-describedby="compute-hint compute-status">
+        <option value="auto" {% if compute_mode == 'auto' %}selected{% endif %}>خودکار (انتخاب مسیر سریع‌تر)</option>
+        <option value="gpu" {% if compute_mode == 'gpu' %}selected{% endif %}>اولویت با گرافیک</option>
+        <option value="cpu" {% if compute_mode == 'cpu' %}selected{% endif %}>فقط پردازنده</option>
+      </select>
+      <p id="compute-hint">حالت خودکار سرعت گرافیک و پردازنده را روی قسمت کوتاهی از فایل می‌سنجد. اگر گرافیک قابل استفاده نباشد، تبدیل با پردازنده انجام می‌شود.</p>
+      <p id="compute-status" role="status"></p>
+    </div>
+    {% endif %}
     <label for="cpu-threads">تعداد رشته‌های پردازنده برای مدل</label>
     <select id="cpu-threads" aria-describedby="cpu-thread-hint cpu-thread-status">
       <option value="0" {% if not cpu_thread_choice %}selected{% endif %}>خودکار</option>
@@ -142,7 +198,7 @@
     <p id="cpu-thread-status" class="field-hint" role="status"></p>
     <dl>
       <dt>سیستم‌عامل</dt>
-      <dd>ویندوز ۱۰ یا ۱۱ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.</dd>
+      <dd>{% if macos_product %}macOS 14 (Sonoma) یا جدیدتر، با Apple Silicon یا Intel مطابق بستهٔ نصب.{% elif linux_product %}اوبونتو ۲۴٫۰۴ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.{% else %}ویندوز ۱۰ یا ۱۱ نسخهٔ ۶۴بیتی، با پردازندهٔ Intel یا AMD.{% endif %}</dd>
       <dt>حداقل پیشنهادی</dt>
       <dd>۸ گیگابایت رم و پردازندهٔ ۴ هسته‌ای در حد <bdi>Core i5-8250U</bdi> یا <bdi>Ryzen 5 2500U</bdi>.</dd>
       <dt>برای فایل‌های طولانی</dt>

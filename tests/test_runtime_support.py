@@ -1,6 +1,7 @@
 import json
 import os
 import runpy
+import sqlite3
 import tempfile
 import unittest
 from io import BytesIO
@@ -24,6 +25,12 @@ class RuntimeSupportTests(unittest.TestCase):
         scope.start()
         self.addCleanup(scope.stop)
 
+    def pending(self):
+        return self.client.get("/api/reports/pending").json["items"]
+
+    def review(self, report_id):
+        return self.client.get(f"/api/reports/{report_id}").json
+
     def test_goya_profile_limits_recover_after_temporary_memory_pressure(self):
         ample = {"logical_cpus": 16, "ram_mib": 16000, "available_mib": 5500, "commit_available_mib": 8000}
         low = {**ample, "available_mib": 600}
@@ -38,40 +45,56 @@ class RuntimeSupportTests(unittest.TestCase):
         with patch.object(runtime, "resources", return_value=low):
             limited = self.client.get(url).json
             self.assertEqual((limited["threads"]["effective"], limited["beam"]["effective"]), (1, 1))
+            self.assertEqual([limited[field]["choice"] for field in ("threads", "beam")], [10, 8])
+            self.assertEqual([limited[field]["limit"] for field in ("threads", "beam")], [14, 8])
+        with patch.object(runtime, "resources", return_value={**ample, "available_mib": 2350}):
+            moderate = self.client.put(url, json={"threads": 14, "beam": 8}).json
+            self.assertEqual([moderate[field]["effective"] for field in ("threads", "beam")], [14, 8])
+            self.client.put(url, json={"threads": 10})
         with patch.object(runtime, "resources", return_value=ample):
             self.assertEqual(self.client.get(url).json, manual)
             reset = self.client.put(url, json={"beam": 0}).json
             self.assertEqual((reset["threads"]["effective"], reset["beam"]["effective"]), (10, 4))
 
+    def test_wave_preference_preserves_other_settings(self):
+        runtime.write_json(self.root / "performance.json", {"threads": 4, "compute": "cpu"})
+        self.assertEqual(runtime.wave_mode(self.root), "auto")
+        route = "/api/hardware/wave"
+        self.assertEqual(self.client.put(route, json={"wave": "slow"}).status_code, 400)
+        self.assertEqual(self.client.put(route, json={"wave": "off"}).json, {"wave": "off"})
+        self.assertEqual(runtime.read_json(self.root / "performance.json"), {"threads": 4, "compute": "cpu", "wave": "off"})
+
     def test_fails_without_consent_and_preserves_report_when_send_fails(self):
         self.reports.endpoint = "https://support.example/v1/reports"
-        self.reports.record("worker_exit", "transcribe", {
+        fault = self.reports.record("worker_exit", "transcribe", {
             "model": "nava-ct2", "threads": 4, "transcript": "private text",
             "path": "C:/Users/private/secret.wav", "source": "inference_worker.py", "line": 90,
         }, 0xC0000005)
-        report = self.client.get("/api/reports/pending").json["report"]
-        self.assertNotIn("private", json.dumps(report))
-        self.assertEqual(report["source"], "inference_worker.py")
-        self.assertEqual(report["exit_code"], "C0000005")
-        url = f"/api/reports/{report['id']}"
-        with patch("httpx.post") as send:
+        url = f"/api/reports/{fault['id']}"
+        with patch.object(self.reports, "online", return_value=True), patch("httpx.post") as send:
+            info = self.review(fault["id"])
+            report = info["report"]
+            payload = {"action": "send", "revision": info["revision"], "confirmed": True}
+            self.assertNotIn("private", json.dumps(report))
+            self.assertEqual(report["errors"][0]["source"], "inference_worker.py")
+            self.assertEqual(report["errors"][0]["exit_code"], "C0000005")
             self.assertEqual(self.client.post(url, json={"action": "send"}).status_code, 400)
             send.assert_not_called()
             send.return_value = Mock(status_code=500)
-            self.assertEqual(self.client.post(url, json={"action": "send", "confirmed": True}).status_code, 502)
-            self.assertEqual(self.client.get("/api/reports/pending").json["report"], report)
+            self.assertEqual(self.client.post(url, json=payload).status_code, 502)
+            self.assertEqual(self.review(fault["id"])["report"], report)
             send.return_value = Mock(status_code=201, **{"json.return_value": {"id": report["id"]}})
-            self.assertEqual(self.client.post(url, json={"action": "send", "confirmed": True}).status_code, 204)
+            self.assertEqual(self.client.post(url, json=payload).status_code, 204)
             self.assertEqual(send.call_args.kwargs["json"], report)
-            self.assertIsNone(self.client.get("/api/reports/pending").json["report"])
+            self.assertEqual(self.pending(), [])
 
     def test_manual_report_is_local_until_consent_and_uses_whitelisted_data(self):
         self.reports.endpoint = "https://support.example/v1/reports"
-        previous = self.reports.record("model_error", "load")
+        previous = {"schema": 1, "id": "a" * 32, "version": "1.8.0",
+                    "at": "2025-01-01T10:00:00+00:00", "code": "model_error", "phase": "load"}
         previous_file = self.reports.pending / f"{previous['id']}.json"
-        timestamp = previous_file.stat().st_mtime - 5
-        os.utime(previous_file, (timestamp, timestamp))
-        with patch("httpx.post") as send:
+        runtime.write_json(previous_file, previous)
+        with patch.object(self.reports, "online", return_value=True), patch("httpx.post") as send:
             created = self.client.post("/api/reports/manual", json={"path": "private.wav"})
             self.assertEqual(created.status_code, 201)
             report = created.json["report"]
@@ -79,14 +102,19 @@ class RuntimeSupportTests(unittest.TestCase):
             self.assertEqual(report["phase"], "request")
             self.assertGreaterEqual(report["threads"], 1)
             self.assertNotIn("path", report)
-            self.assertEqual(self.client.get("/api/reports/pending").json["report"]["code"], "model_error")
-            url = f"/api/reports/{report['id']}"
-            self.assertEqual(self.client.get(url + "/download").json, report)
+            self.assertEqual(report["errors"], [{key: value for key, value in previous.items() if key != "schema"}])
+            self.assertFalse(previous_file.exists())
+            url = f"/api/reports/{created.json['id']}"
+            revision = created.json["revision"]
+            self.assertEqual(self.client.get(f"{url}/download?revision={revision}").json, report)
+            self.assertEqual(len(self.pending()), 2)
             self.assertEqual(self.client.post(url, json={"action": "send"}).status_code, 400)
             send.assert_not_called()
             send.return_value = Mock(status_code=201, **{"json.return_value": {"id": report["id"]}})
-            self.assertEqual(self.client.post(url, json={"action": "send", "confirmed": True}).status_code, 204)
+            self.assertEqual(self.client.post(url, json={"action": "send", "confirmed": True,
+                                                         "revision": revision}).status_code, 204)
             self.assertEqual(send.call_args.kwargs["json"], report)
+            self.assertEqual(self.pending(), [])
 
     def test_feedback_validates_consent_and_sends_only_the_written_message(self):
         self.reports.endpoint = "https://support.example/v1/reports"
@@ -106,7 +134,7 @@ class RuntimeSupportTests(unittest.TestCase):
             self.assertEqual(set(report), {"schema", "id", "version", "at", "code", "phase", "message"})
             self.assertEqual(report["code"], "feedback")
             self.assertEqual(report["message"], "پیشنهاد آزمایشی 🌱\nخط دوم")
-            self.assertIsNone(self.client.get("/api/reports/pending").json["report"])
+            self.assertEqual(self.pending(), [])
 
     def test_worker_exit_keeps_checkpointed_text_and_original_for_retry(self):
         def fail_after_segment(*_args, **_kwargs):
@@ -128,8 +156,10 @@ class RuntimeSupportTests(unittest.TestCase):
             self.assertTrue(result["can_retry"])
             self.assertEqual(self.client.get(f"/api/jobs/{first}/download/md").status_code, 200)
             self.assertTrue(app.job_media(app.jobs[first]).is_file())
-            self.assertNotIn("Private", str(self.reports.oldest()))
-            self.assertEqual(self.reports.oldest()["exit_code"], "C0000005")
+            fault = self.review(self.pending()[0]["id"])["report"]["errors"][0]
+            self.assertNotIn("Private", str(fault))
+            self.assertEqual(fault["exit_code"], "C0000005")
+            self.assertEqual((fault["audio_ms"], fault["processed_ms"]), (20000, 4000))
 
             app.jobs.clear()
             app.load_saved_jobs()
@@ -174,7 +204,176 @@ class RuntimeSupportTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/performance").status_code, 404)
         self.assertEqual(self.client.post("/api/performance/benchmark").status_code, 404)
 
-    def test_supervisor_reports_interruption_only_with_active_conversion(self):
+    def test_compute_mode_persists_with_cpu_threads(self):
+        route = "/api/hardware/compute"
+        with patch.object(runtime, "has_gpu_package", return_value=True):
+            self.assertEqual(runtime.compute_mode(self.root), "auto")
+            for value in (None, True, "cuda", []):
+                self.assertEqual(self.client.put(route, json={"compute": value}).status_code, 400)
+            for mode in ("gpu", "cpu", "auto"):
+                self.assertEqual(self.client.put(route, json={"compute": mode}).json, {"compute": mode})
+                self.client.put("/api/hardware/threads", json={"threads": 1})
+                self.assertEqual(runtime.compute_mode(self.root), mode)
+            self.assertEqual(runtime.read_json(self.root / "performance.json"), {"compute": "auto", "threads": 1})
+
+    def test_tinyasr_retries_on_cpu_after_a_gpu_worker_exit(self):
+        def finish_or_crash(payload, *_args, **_kwargs):
+            yield {"kind": "loaded"}
+            yield {"kind": "audio", "duration": 8.0}
+            device = payload["backend"]
+            yield {"kind": "segment", "text": device, "start": 0.0, "end": 4.0,
+                   "words": [{"start": 0.1, "end": 0.5, "text": device}]}
+            if device == "direct3d":
+                raise runtime.WorkerFailure("worker_exit", "transcribe")
+            yield {"kind": "done", "duration": 8.0}
+
+        key = runtime.TINYASR_MODEL_KEY
+        spec = {"label": "گویا", "short_label": "گویا", "path": self.root, "forced_language": None}
+        with (
+            patch.object(app.executor, "submit"),
+            patch.object(app, "model_is_available", return_value=True),
+            patch.dict(app.MODEL_SPECS, {key: spec}),
+        ):
+            batch = self.client.post("/api/batches", data={
+                "model": key, "language": "fa", "files": (BytesIO(b"audio"), "sample.wav"),
+            }).json
+        job = batch["jobs"][0]["id"]
+        with (
+            patch.object(runtime, "has_gpu_package", return_value=True),
+            patch.object(runtime, "has_nvidia_driver", return_value=False),
+            patch.object(runtime, "TINYASR_RUNTIME", self.root),
+            patch.object(runtime, "worker_events", side_effect=finish_or_crash) as worker,
+            patch.dict(app.MODEL_SPECS, {key: spec}),
+            patch.dict(app.model_paths, {key: self.root}),
+            patch.object(app, "WINDOWS_PRODUCT", True),
+        ):
+            (self.root / "tinyasr.dll").touch()
+            app.run_transcription(job)
+        self.assertEqual([call.args[0]["backend"] for call in worker.call_args_list], ["direct3d", "native"])
+        result = self.client.get(f"/api/jobs/{job}").json
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["transcript"], "native")
+        self.assertEqual(result["inference_device"], "cpu_fallback")
+        self.assertNotIn("words", result)
+        stored = json.loads(app.job_file(job).read_text(encoding="utf-8"))
+        self.assertEqual(stored["words"], [{"start": 0.1, "end": 0.5, "text": "native"}])
+        trace = self.client.post("/api/reports/manual").json["report"]["details"]["conversions"][0]
+        self.assertEqual(trace["device"], "cpu_fallback")
+        self.assertEqual([attempt["status"] for attempt in trace["attempts"]], ["fallback", "completed"])
+        self.assertEqual(trace["attempts"][0]["error"], "worker_exit")
+
+    def test_restart_interrupts_only_speaker_stage_for_completed_text(self):
+        key = runtime.TINYASR_MODEL_KEY
+        spec = {"label": "گویا", "short_label": "گویا", "path": self.root, "forced_language": None}
+        with (
+            patch.object(app.executor, "submit"),
+            patch.object(app, "model_is_available", return_value=True),
+            patch.dict(app.MODEL_SPECS, {key: spec}),
+        ):
+            data = self.client.post("/api/batches", data={
+                "model": key, "language": "fa", "files": (BytesIO(b"audio"), "sample.wav"),
+            }).json
+            job = data["jobs"][0]["id"]
+            app.update_job(job, status="completed", transcript="متن کامل",
+                           words=[{"start": 0.2, "end": 0.8, "text": "متن کامل"}],
+                           diarization=app.diarization_state("running", "تفکیک گویندگان"))
+            app.jobs.clear()
+            app.load_saved_jobs()
+            restored = self.client.get(f"/api/jobs/{job}").json
+            self.assertEqual(restored["status"], "completed")
+            self.assertEqual(restored["transcript"], "متن کامل")
+            self.assertEqual(restored["diarization"]["status"], "interrupted")
+            self.assertEqual(app.jobs[job]["words"][0]["start"], 0.2)
+
+    def test_manual_report_includes_three_runs_and_other_activity_without_private_data(self):
+        for duration in range(1, 5):
+            self.reports.remember("conversions", {
+                "model": runtime.TINYASR_MODEL_KEY, "input": "file", "status": "completed", "audio_ms": duration,
+                "filename": "private.wav", "transcript": "Private text", "attempts": [
+                    {"backend": "direct3d", "device": "direct3d", "elapsed_ms": 400, "path": "Private path"},
+                ],
+            })
+        self.reports.event("model_setup", "failed", "transfer", source="github", error="network", url="unsafe")
+        self.client.post("/api/live/diagnostics", json={
+            "event": "failed", "phase": "permission", "error": "permission_denied", "device_id": "private",
+        })
+        info = self.client.post("/api/reports/manual").json
+        report = info["report"]
+        self.assertEqual(report["schema"], 3)
+        details = report["details"]
+        self.assertEqual([run["audio_ms"] for run in details["conversions"]], [4, 3, 2])
+        self.assertEqual({event["area"] for event in details["activity"]}, {"microphone", "model_setup"})
+        self.assertTrue(all(word.lower() not in json.dumps(details).lower() for word in ("Private", "unsafe", "device_id")))
+        self.reports.endpoint = "https://support.example/v1/reports"
+        self.assertEqual([error["code"] for error in report["errors"]], ["permission_denied", "network"])
+        report_url = f"/api/reports/{info['id']}"
+        with patch.object(self.reports, "online", return_value=True), patch("httpx.post", return_value=Mock(status_code=400)) as sender:
+            response = self.client.post(report_url, json={"action": "send", "confirmed": True,
+                                                          "revision": info["revision"]})
+            self.assertEqual(response.status_code, 502)
+            sender.assert_called_once()
+        self.assertEqual(self.client.get(f"{report_url}/download?revision={info['revision']}").json, report)
+
+    def test_error_archive_survives_restart_and_a_new_error_survives_saving_an_older_snapshot(self):
+        for _ in range(31):
+            self.reports.record("model_error", "load", at="2024-01-01T00:00:00+00:00")
+        report = self.client.post("/api/reports/manual").json
+        self.assertEqual(len(report["report"]["errors"]), 31)
+        first_page = self.client.get("/api/reports/pending").json
+        self.assertEqual(len(first_page["items"]), 30)
+        self.assertEqual(len(self.client.get(f"/api/reports/pending?before={first_page['next_before']}").json["items"]), 2)
+        new_fault = self.reports.record("worker_exit", "decode")
+        url = f"/api/reports/{report['id']}"
+        self.assertEqual(self.client.get(f"{url}/download?revision={report['revision']}").json, report["report"])
+        self.assertEqual(len(self.pending()), 30)
+        self.assertEqual(self.client.post(url, json={"action": "saved", "revision": report["revision"]}).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"action": "saved", "revision": report["revision"],
+                                                     "confirmed": True}).status_code, 204)
+        restarted = runtime.Reports(self.root, self.root, "1.9.7")
+        with patch.object(app, "reports", restarted):
+            self.assertEqual([item["id"] for item in self.pending()], [new_fault["id"]])
+            later = self.client.post("/api/reports/manual").json["report"]
+            self.assertEqual(len(later["errors"]), 32)
+            self.assertEqual(later["errors"][-1]["at"], "2024-01-01T00:00:00+00:00")
+
+    def test_alert_matches_receiver_capability_and_never_submits_before_consent(self):
+        self.reports.endpoint = "https://support.example/v1/reports"
+        fault_id = "e" * 32
+        marker = self.reports.folder / f"native-{fault_id}.txt"
+        marker.parent.mkdir()
+        marker.write_text("desktop_error", encoding="utf-8")
+        url = "/api/reports/pending?alert=1"
+        with patch("httpx.get") as capability, patch("httpx.post") as submit:
+            capability.return_value = Mock(status_code=200, **{"json.return_value": {"report_schemas": [1, 2]}})
+            self.assertIsNone(self.client.get(url).json["alert"])
+            self.assertEqual(self.pending()[0]["id"], fault_id)
+            self.assertFalse(marker.exists())
+            capability.return_value.json.return_value = {"report_schemas": [1, 2, 3]}
+            self.reports.online(refresh=True)
+            self.assertEqual(self.client.get(url).json["alert"], fault_id)
+            opened = self.review(fault_id)
+            self.assertTrue(opened["online"])
+            self.client.post(f"/api/reports/{fault_id}", json={"action": "offered", "revision": opened["revision"]})
+            self.assertIsNone(self.client.get(url).json["alert"])
+            submit.assert_not_called()
+        self.assertEqual(len(self.pending()), 1)
+
+    def test_client_errors_store_only_a_known_category(self):
+        url = "/api/reports/client-fault"
+        self.assertEqual(self.client.post(url, json={"type": "some private error"}).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"type": "promise", "stack": "private text"}).status_code, 204)
+        report = self.review(self.pending()[0]["id"])["report"]
+        self.assertEqual(report["errors"][0]["client_fault"], "promise")
+        self.assertNotIn("private", json.dumps(report))
+
+    def test_journal_write_failure_preserves_diagnostics_for_later_import(self):
+        with patch.object(self.reports.journal, "add", side_effect=sqlite3.OperationalError("locked")):
+            fault = self.reports.record("worker_exit", "decode")
+        self.assertTrue((self.reports.recovery / f"{fault['id']}.json").exists())
+        self.assertEqual(self.pending()[0]["id"], fault["id"])
+        self.assertEqual(list(self.reports.recovery.iterdir()), [])
+
+    def test_supervisor_records_unclean_shutdown_and_preserves_known_conversion_context(self):
         marker = self.reports.folder / "session.json"
         active = self.reports.folder / "active.json"
         supervise = runpy.run_path(str(Path(__file__).resolve().parents[1] / "packaging" / "product_start.py"))["supervise"]
@@ -183,12 +382,15 @@ class RuntimeSupportTests(unittest.TestCase):
             engine.poll.return_value = engine.returncode = 0
             runtime.write_json(marker, {"pid": 1})
             self.assertEqual(supervise(self.root), 0)
-            self.assertFalse(self.reports.oldest())
+            startup = self.pending()[0]
+            self.assertEqual((startup["code"], startup["phase"]), ("interrupted", "startup"))
+            self.assertIsNone(self.reports.journal.summary()[2])
             runtime.write_json(marker, {"pid": 1})
             runtime.write_json(active, {"phase": "transcribe", "model": "nava-ct2", "threads": 4})
             self.assertEqual(supervise(self.root), 0)
-            self.assertEqual(self.reports.oldest()["code"], "interrupted")
-            self.assertEqual(self.reports.oldest()["model"], "nava-ct2")
+            report = self.review(self.pending()[0]["id"])["report"]
+            self.assertEqual(report["code"], "interrupted")
+            self.assertEqual(report["model"], "nava-ct2")
 
     def test_live_audio_requires_shenava_and_handles_retried_packets_in_order(self):
         with patch.object(app, "model_is_available", return_value=False):
@@ -245,6 +447,28 @@ class RuntimeSupportTests(unittest.TestCase):
             self.assertEqual(job["status"], "interrupted")
             self.assertEqual(job["transcript"], "first sentence last phrase")
             self.assertEqual(self.client.get("/api/history").json[0]["id"], job_id)
+
+    def test_goya_live_requires_pilot_and_waits_for_model_before_reading_audio(self):
+        key = runtime.TINYASR_MODEL_KEY
+        spec = {key: {"label": "گویا", "path": self.root}}
+        request = {"model": key, "language": "en"}
+        with patch.dict(app.MODEL_SPECS, spec), patch.object(app.executor, "submit"), \
+                patch.object(app, "model_is_available", return_value=True) as available:
+            with patch.dict(os.environ, AVANEVIS_PILOT="0"):
+                self.assertEqual(self.client.post("/api/live", json=request).status_code, 400)
+            with patch.dict(os.environ, AVANEVIS_PILOT="1"):
+                self.assertEqual(self.client.post("/api/live", json={**request, "language": "invalid"}).status_code, 400)
+                response = self.client.post("/api/live", json=request)
+            self.assertEqual(response.status_code, 201)
+            available.assert_called_once_with(key, "en")
+            job_id = response.json["id"]
+            self.assertEqual(app.jobs[job_id]["requested_language"], "en")
+            url = f"/api/live/{job_id}/chunks/0"
+            self.assertEqual(self.client.put(url, data=b"ab", content_type="application/octet-stream").status_code, 409)
+            self.assertEqual(app.jobs[job_id]["live_input"].next_index, 0)
+            app.update_job(job_id, status="transcribing")
+            self.assertEqual(self.client.put(url, data=b"ab", content_type="application/octet-stream").status_code, 204)
+            self.assertEqual(app.jobs[job_id]["live_input"].received, 2)
 
 
 if __name__ == "__main__":

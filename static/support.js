@@ -3,7 +3,6 @@
   const dialog = get("fault-report");
   const drawer = get("models");
   const openReport = get("open-fault-report");
-  const reportNotice = get("report-notice");
   const manualReport = get("open-manual-report");
   const openFeedback = get("open-feedback");
   const feedbackDialog = get("feedback-dialog");
@@ -14,12 +13,20 @@
   const feedbackCancel = get("feedback-cancel");
   const supportFeedback = get("support-feedback");
   const reportSend = get("fault-send");
-  const reportDiscard = get("fault-discard");
+  const inbox = get("report-inbox");
+  const inboxList = get("report-inbox-list");
+  const inboxMore = get("report-inbox-more");
+  const reportSaved = get("fault-saved");
+  const reportFile = get("fault-file");
+  const native = window.chrome?.webview;
   const reportTime = new Intl.DateTimeFormat("fa-IR", { dateStyle: "medium", timeStyle: "short" });
   let current = null;
   let busy = false;
-  let returnToSettings = false;
-  let manualTrigger = manualReport;
+  let refreshing = false;
+  let nextBefore = null;
+  let openingFromInbox = false;
+  let backTo = null;
+  let skippedAlert = null;
   let feedbackId;
 
   function openSupport(modal) {
@@ -38,112 +45,180 @@
     modal.addEventListener("close", () => clearTimeout(timer), { once: true });
   }
 
-  function openFault(fromSettings = false) {
-    if (!current || document.querySelector("dialog[open]")) return;
-    const { report, message, guidance, online, destination } = current;
+  async function reportRequest(path, payload) {
+    const response = await fetch(`/api/reports/${path}`, payload ? {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    } : { cache: "no-store" });
+    if (response.status === 204) return;
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "ارتباط با بخش گزارش‌ها برقرار نشد.");
+    return data;
+  }
+
+  function openFault(info, previous = null) {
+    if (document.querySelector("dialog[open]")) return;
+    current = info;
+    backTo = previous;
+    const { id, revision, report, message, guidance, online, destination, unavailable } = info;
     const manual = report.code === "manual_report";
-    returnToSettings = fromSettings;
     get("fault-title").textContent = manual ? "گزارش فنی آوانویس" : "گزارش خطای آوانویس";
     get("fault-message").textContent = message;
-    const recorded = new Date(report.at);
-    const timeLabel = get("fault-time");
-    timeLabel.hidden = !Number.isFinite(recorded.getTime());
-    timeLabel.textContent = timeLabel.hidden ? "" : `زمان ثبت گزارش: ${reportTime.format(recorded)}`;
+    get("fault-time").textContent = reportTime.format(new Date(report.at));
+    get("fault-time").hidden = false;
     get("fault-guidance").textContent = guidance;
     get("fault-guidance").hidden = !guidance;
-    get("fault-consent").textContent = online
-      ? `آیا مایلید گزارش فنی زیر به ${destination} ارسال شود؟ گزارش شامل فایل صوتی، نام فایل یا متن تبدیل نیست.`
-      : "می‌توانید گزارش فنی را ذخیره و برای پشتیبانی بفرستید. دریافت آنلاین در این نسخه تنظیم نشده است.";
+    const scope = "گزارش شامل خطاهای ثبت‌شده، مشخصات فنی و فعالیت‌های اخیر است. فایل صوتی، نام فایل و متن تبدیل درج نمی‌شوند.";
+    get("fault-consent").textContent = online ? `گزارش پس از تأیید شما به ${destination} ارسال می‌شود. ${scope}` : `${scope} ${unavailable}`;
+    get("fault-summary").textContent = `مشاهدهٔ گزارش و خطاها (${report.errors.length.toLocaleString("fa-IR")})`;
     get("fault-preview").textContent = JSON.stringify(report, null, 2);
+    get("fault-preview").parentElement.open = false;
     get("fault-feedback").textContent = "";
-    get("fault-file").href = `/api/reports/${report.id}/download`;
+    reportFile.href = `/api/reports/${id}/download?revision=${revision}`;
+    reportSaved.hidden = true;
     reportSend.hidden = !online;
     openSupport(dialog);
+    if (online) reportRequest(id, { action: "offered", revision }).catch(() => {});
   }
 
   async function refreshReport() {
-    if (document.hidden || dialog.open || busy) return;
+    if (document.hidden || dialog.open || busy || refreshing) return;
+    refreshing = true;
     try {
-      const response = await fetch("/api/reports/pending", { cache: "no-store" });
-      if (!response.ok) return;
-      const info = await response.json();
-      if (dialog.open || busy) return;
-      current = info.report ? info : null;
-      openReport.hidden = reportNotice.hidden = !current;
+      if (document.querySelector("dialog[open]")) return;
+      const info = await reportRequest("pending?alert=1");
+      if (info.alert && info.alert !== skippedAlert && !busy && !document.querySelector("dialog[open]")) {
+        const fault = await reportRequest(info.alert);
+        if (!busy && !document.hidden && !document.querySelector("dialog[open]")) {
+          if (fault.online) openFault(fault);
+          else if (fault.oversized) skippedAlert = info.alert;
+        }
+      }
     } catch { /* The next poll can reconnect after an engine restart. */ }
+    finally { refreshing = false; }
   }
 
-  async function openManualReport(event) {
+  async function loadInbox(before = null) {
+    inboxMore.disabled = true;
+    try {
+      const page = await reportRequest(before ? `pending?before=${before}` : "pending");
+      if (!inbox.open) return;
+      if (!before) inboxList.replaceChildren();
+      get("report-inbox-status").textContent = page.count
+        ? `${page.count.toLocaleString("fa-IR")} گزارش در انتظار. موارد پس از ارسال یا ذخیرهٔ موفق از این فهرست خارج می‌شوند.`
+        : "گزارشی در انتظار نیست.";
+      for (const item of page.items) {
+        const row = document.createElement("li");
+        const button = document.createElement("button");
+        button.className = "text-button";
+        const title = item.code === "manual_report" ? "گزارش فنی" : "خطای برنامه";
+        button.textContent = `${title} · ${reportTime.format(new Date(item.at))}`;
+        button.onclick = async () => {
+          if (busy) return;
+          busy = button.disabled = true;
+          try {
+            const info = await reportRequest(item.id);
+            if (!inbox.open) return;
+            openingFromInbox = true;
+            inbox.close();
+            openFault(info, inbox);
+          } catch (error) {
+            get("report-inbox-status").textContent = error.message;
+          } finally {
+            busy = button.disabled = false;
+          }
+        };
+        row.append(button);
+        inboxList.append(row);
+      }
+      nextBefore = page.next_before;
+      inboxMore.hidden = !nextBefore;
+    } catch (error) {
+      get("report-inbox-status").textContent = error.message;
+    } finally { inboxMore.disabled = false; }
+  }
+
+  function openInbox() {
+    inboxList.replaceChildren();
+    inboxMore.hidden = true;
+    get("report-inbox-status").textContent = "در حال خواندن گزارش‌ها…";
+    inbox.showModal();
+    loadInbox();
+  }
+
+  inboxMore.onclick = () => loadInbox(nextBefore);
+  inbox.addEventListener("close", () => {
+    if (openingFromInbox) {
+      openingFromInbox = false;
+      return;
+    }
+    if (!document.querySelector("dialog[open]")) {
+      drawer.showModal();
+      openReport.focus();
+    }
+  });
+  openReport.onclick = () => {
     if (busy) return;
-    manualTrigger = event.currentTarget;
+    drawer.close();
+    openInbox();
+  };
+
+  manualReport.onclick = async () => {
+    if (busy) return;
     busy = manualReport.disabled = true;
     supportFeedback.textContent = "در حال آماده‌سازی گزارش…";
     try {
-      const response = await fetch("/api/reports/manual", { method: "POST" });
-      const info = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(info.error || "آماده‌سازی گزارش انجام نشد.");
-      current = info;
-      openReport.hidden = false;
+      const info = await reportRequest("manual", {});
       supportFeedback.textContent = "";
-      drawer.close();
-      openFault(true);
+      if (drawer.open) drawer.close();
+      openFault(info, drawer);
     } catch (error) {
       supportFeedback.textContent = error instanceof TypeError ? "ارتباط با برنامه برقرار نشد." : error.message;
     } finally {
       busy = manualReport.disabled = false;
     }
-  }
-  manualReport.onclick = openManualReport;
+  };
 
-  async function decide(action) {
-    if (!current || busy) return;
-    busy = true;
-    reportSend.disabled = reportDiscard.disabled = true;
+  async function decide(action, snapshot) {
+    if (!snapshot) return;
+    const { id, revision } = snapshot;
+    const inDialog = () => dialog.open && current?.id === id && current.revision === revision;
+    if (action === "send") busy = reportSend.disabled = true;
     try {
-      const response = await fetch(`/api/reports/${current.report.id}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, confirmed: action === "send" }),
-      });
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        throw new Error(data.error || "درخواست انجام نشد. دوباره تلاش کنید.");
-      }
-      current = null;
-      openReport.hidden = reportNotice.hidden = true;
-      if (action === "send") showSuccess(dialog, "گزارش فنی با موفقیت ارسال شد.");
-      else {
-        if (returnToSettings) supportFeedback.textContent = "گزارش حذف شد.";
-        dialog.close();
-      }
+      await reportRequest(id, { action, confirmed: true, revision });
+      if (inDialog()) {
+        current = null;
+        showSuccess(dialog, action === "send" ? "گزارش فنی با موفقیت ارسال شد." : "فایل گزارش ذخیره شد.");
+      } else if (inbox.open) loadInbox();
     } catch (error) {
-      get("fault-feedback").textContent = error.message;
+      if (inDialog()) get("fault-feedback").textContent = error.message;
     } finally {
-      busy = false;
-      reportSend.disabled = reportDiscard.disabled = false;
+      if (action === "send") busy = reportSend.disabled = false;
+      refreshReport();
     }
   }
 
-  reportSend.onclick = () => decide("send");
-  reportDiscard.onclick = () => decide("discard");
+  reportSend.onclick = () => { if (!busy) decide("send", current); };
+  reportFile.onclick = () => { reportSaved.hidden = false; };
+  reportSaved.onclick = () => { if (!busy) decide("saved", current); };
+  native?.addEventListener("message", (event) => {
+    if (event.data?.action === "report-download-completed") decide("saved", event.data);
+  });
   get("fault-later").onclick = () => { if (!busy) dialog.close(); };
   dialog.addEventListener("cancel", (event) => { if (busy) event.preventDefault(); });
   dialog.addEventListener("close", () => {
-    if (returnToSettings && !document.querySelector("dialog[open]")) {
-      drawer.showModal();
-      manualTrigger.focus();
+    current = null;
+    if (backTo && !document.querySelector("dialog[open]")) {
+      if (backTo === inbox) openInbox();
+      else {
+        drawer.showModal();
+        manualReport.focus();
+      }
     }
-    returnToSettings = false;
-    if (!current) refreshReport();
+    backTo = null;
+    refreshReport();
   });
-  openReport.onclick = () => {
-    if (!current || busy) return;
-    supportFeedback.textContent = "";
-    manualTrigger = openReport;
-    drawer.close();
-    openFault(true);
-  };
-  reportNotice.onclick = () => { if (!busy) openFault(); };
 
   openFeedback.onclick = () => {
     if (busy) return;
@@ -194,6 +269,14 @@
       busy = feedbackSend.disabled = feedbackCancel.disabled = feedbackMessage.readOnly = false;
     }
   };
+  function recordClientFault(type) {
+    reportRequest("client-fault", { type }).then(refreshReport).catch(() => {});
+  }
+  window.addEventListener("error", (event) => {
+    if (event.target === window) recordClientFault("script");
+    else if (event.target instanceof HTMLScriptElement || event.target instanceof HTMLLinkElement) recordClientFault("resource");
+  }, true);
+  window.addEventListener("unhandledrejection", () => recordClientFault("promise"));
   refreshReport();
   setInterval(refreshReport, 3500);
   document.addEventListener("visibilitychange", refreshReport);

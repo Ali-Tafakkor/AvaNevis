@@ -10,3 +10,5 @@ huggingface-hub==1.31.0
 httpx==0.28.1
 sherpa-onnx==2.0.3
 wasmtime==51.0.0
+numpy==2.5.3; platform_system == "Windows"
+onnxruntime==1.30.0; platform_system == "Windows"

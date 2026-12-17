@@ -184,6 +184,38 @@ class ModelSetupTests(unittest.TestCase):
             self.assertEqual((target / "model.bin").read_bytes(), model)
             self.assertEqual(list(target.glob("*.part")), [])
 
+    def test_pinned_github_archive_works_after_api_rate_limit(self):
+        body = b"pinned release archive"
+        requested = []
+        info = {
+            "archive": "Model.zip",
+            "files": {"model.bin": (1, "")},
+            "pinned_github": (42, len(body), hashlib.sha256(body).hexdigest()),
+        }
+
+        def serve(request):
+            requested.append(request.url.host)
+            if request.url.host == "api.github.com":
+                return httpx.Response(403, headers={"X-RateLimit-Remaining": "0"})
+            self.assertEqual(request.headers["Range"], "bytes=4-")
+            return httpx.Response(206, headers={"Content-Range": f"bytes 4-{len(body)-1}/{len(body)}"},
+                                  stream=httpx.ByteStream(body[4:]))
+
+        with tempfile.TemporaryDirectory() as temporary, httpx.Client(transport=httpx.MockTransport(serve)) as client:
+            stage = Path(temporary)
+            part = stage / ".github-42.zip.part"
+            part.write_bytes(body[:4])
+            setup = ModelSetup({}, lambda *_: None)
+            try:
+                self.assertEqual(setup.download_github(client, info, stage).read_bytes(), body)
+                self.assertEqual(requested, ["api.github.com", "github.com"])
+                part.write_bytes(b"x" * len(body))
+                with self.assertRaises(SetupError):
+                    setup.download_github(client, info, stage)
+                self.assertFalse(part.exists())
+            finally:
+                setup.worker.shutdown(wait=True)
+
     def test_missing_packages_return_source_specific_feedback(self):
         for key, kind, fragment in (
             ("nava-ct2", "github", "فعلاً این امکان موجود نیست."),

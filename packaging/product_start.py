@@ -73,6 +73,8 @@ def supervise(root: Path) -> int:
         model = context.get("model")
         if context.get("phase") in ("load", "decode", "transcribe") and isinstance(model, str) and model in MODELS:
             reports.record("interrupted", context["phase"], context)
+        else:
+            reports.record("interrupted", "startup", prompt=False)
     try:
         marker.unlink(missing_ok=True)
         active.unlink(missing_ok=True)
@@ -105,6 +107,10 @@ def supervise(root: Path) -> int:
                 break
             context = read_json(active)
             reports.record("engine_exit", context.get("phase", "startup"), context, code)
+            try:
+                active.unlink(missing_ok=True)
+            except OSError:
+                pass
             # Only retry a server that previously reached its authenticated endpoint.
             try:
                 address, session = (root / "endpoint").read_text(encoding="ascii").splitlines()

@@ -3,18 +3,23 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 internal sealed class DesktopWindow : Form
 {
+    private const string CopyTranscriptPrefix = "copy-transcript:";
     private readonly Uri address;
     private readonly string profile;
     private readonly WebView2 view;
     private readonly System.Windows.Forms.Timer focusTimer;
     private bool microphoneAllowed;
+    private DirectTyping directTyping;
 
     public DesktopWindow(Uri address, string profile, EventWaitHandle focus)
     {
@@ -55,12 +60,19 @@ internal sealed class DesktopWindow : Form
             view.CoreWebView2.WebMessageReceived += OnWebMessage;
             view.CoreWebView2.PermissionRequested += OnPermissionRequest;
             view.CoreWebView2.ProcessFailed += OnProcessFailed;
+            view.CoreWebView2.DownloadStarting += OnReportDownload;
             view.CoreWebView2.NavigationStarting += OnNavigation;
             view.CoreWebView2.NewWindowRequested += (sender, request) =>
             {
                 request.Handled = true;
                 OpenExternal(request.Uri);
             };
+            var json = new JavaScriptSerializer { MaxJsonLength = 100000 };
+            directTyping = new DirectTyping(this, profile, message =>
+            {
+                if (view.CoreWebView2 != null && IsAppOrigin(view.CoreWebView2.Source))
+                    view.CoreWebView2.PostWebMessageAsJson(json.Serialize(message));
+            });
             view.Source = address;
         }
         catch (Exception error)
@@ -90,8 +102,47 @@ internal sealed class DesktopWindow : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) focusTimer.Dispose();
+        if (disposing)
+        {
+            if (directTyping != null) { directTyping.Dispose(); directTyping = null; }
+            focusTimer.Dispose();
+        }
         base.Dispose(disposing);
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        if (message.Msg == DirectTyping.HotkeyMessage && message.WParam.ToInt32() == DirectTyping.HotkeyId)
+        {
+            if (directTyping != null) directTyping.Toggle(false);
+            return;
+        }
+        base.WndProc(ref message);
+    }
+
+    private void OnReportDownload(object sender, CoreWebView2DownloadStartingEventArgs download)
+    {
+        var operation = download.DownloadOperation;
+        Uri uri;
+        if (!IsAppOrigin(operation.Uri) || !Uri.TryCreate(operation.Uri, UriKind.Absolute, out uri)) return;
+        var path = Regex.Match(uri.AbsolutePath, @"^/api/reports/([0-9a-f]{32})/download$");
+        var query = Regex.Match(uri.Query, @"^\?revision=([1-9][0-9]*)$");
+        long revision;
+        if (!path.Success || !query.Success || !Int64.TryParse(query.Groups[1].Value, out revision)) return;
+
+        EventHandler<object> finished = null;
+        finished = delegate
+        {
+            if (operation.State == CoreWebView2DownloadState.InProgress) return;
+            operation.StateChanged -= finished;
+            if (operation.State != CoreWebView2DownloadState.Completed || IsDisposed ||
+                view.CoreWebView2 == null || !IsAppOrigin(view.CoreWebView2.Source)) return;
+            view.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(new
+            {
+                action = "report-download-completed", id = path.Groups[1].Value, revision = revision
+            }));
+        };
+        operation.StateChanged += finished;
     }
 
     private void OnProcessFailed(object sender, CoreWebView2ProcessFailedEventArgs failure)
@@ -105,9 +156,7 @@ internal sealed class DesktopWindow : Form
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
 
-        if (failure.ProcessFailedKind != CoreWebView2ProcessFailedKind.GpuProcessExited &&
-            failure.ProcessFailedKind != CoreWebView2ProcessFailedKind.UtilityProcessExited)
-            Launcher.NoteFault(profile, "webview_error");
+        Launcher.NoteFault(profile, "webview_error");
     }
 
     private bool IsAppOrigin(string uri)
@@ -119,8 +168,39 @@ internal sealed class DesktopWindow : Form
 
     private void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs message)
     {
-        if (IsAppOrigin(message.Source) && message.WebMessageAsJson == "\"close-avanevis\"")
+        if (!IsAppOrigin(message.Source)) return;
+        string json = message.WebMessageAsJson;
+        if (json == "\"close-avanevis\"")
             BeginInvoke((Action)Close);
+        else if (json.StartsWith("\"" + CopyTranscriptPrefix, StringComparison.Ordinal))
+            CopyTranscript(message.TryGetWebMessageAsString());
+        else if (directTyping != null)
+            directTyping.OnMessage(json);
+    }
+
+    private void CopyTranscript(string command)
+    {
+        int separator = command.IndexOf(':', CopyTranscriptPrefix.Length);
+        Guid id;
+        if (separator < 0 || !Guid.TryParseExact(
+            command.Substring(CopyTranscriptPrefix.Length, separator - CopyTranscriptPrefix.Length), "D", out id))
+            return;
+
+        bool copied = false;
+        string text = command.Substring(separator + 1);
+        if (text.Length > 0)
+        {
+            try
+            {
+                Clipboard.SetText(text, TextDataFormat.UnicodeText);
+                copied = true;
+            }
+            catch (ExternalException) { }
+        }
+        view.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(new
+        {
+            action = "transcript-copied", id = id.ToString("D"), ok = copied
+        }));
     }
 
     private void OnPermissionRequest(object sender, CoreWebView2PermissionRequestedEventArgs request)
@@ -141,7 +221,11 @@ internal sealed class DesktopWindow : Form
 
     private void OnNavigation(object sender, CoreWebView2NavigationStartingEventArgs navigation)
     {
-        if (IsAppOrigin(navigation.Uri)) return;
+        if (IsAppOrigin(navigation.Uri))
+        {
+            if (directTyping != null) directTyping.Reset();
+            return;
+        }
         navigation.Cancel = true;
         OpenExternal(navigation.Uri);
     }

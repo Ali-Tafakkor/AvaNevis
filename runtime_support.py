@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import ctypes
 import errno
 import json
@@ -9,6 +10,7 @@ import os
 import queue
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -16,15 +18,18 @@ import time
 import traceback
 import uuid
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import support_diagnostics as diagnostics
 
 MIB = 1024 * 1024
 LIVE_CHUNK_BYTES = 4 * 16000 * 2
 LIVE_MAX_BYTES = 2 * 60 * 60 * 16000 * 2
 FEEDBACK_MAX_LENGTH = 500
 SHENAVA_MODEL_KEY = "shenava-koochik"
+SHENAVA_RIZEH_PACKAGE = "shenava-rizeh-v1.6"
 TINYASR_MODEL_KEY = "tinyasr-en-fa"
 TINYASR_ARABIC_PACKAGE = "tinyasr-ar"
 GIVIA_MODEL_KEY = "givia-persian-turbo"
@@ -32,8 +37,14 @@ GIVIA_V5_PACKAGE = "givia-v5"
 TARANEH_MODEL_KEY = "taraneh"
 NEMOTRON_MODEL_KEY = "nemotron"
 LOMBALO_MODEL_KEY = "lombalo"
-LIVE_MODELS = (SHENAVA_MODEL_KEY, NEMOTRON_MODEL_KEY)
-TINYASR_MODELS = {TINYASR_MODEL_KEY, LOMBALO_MODEL_KEY}
+LIVE_MODELS = (SHENAVA_MODEL_KEY, NEMOTRON_MODEL_KEY, TINYASR_MODEL_KEY)
+TINYASR_LIVE_PACKAGES = {TINYASR_MODEL_KEY, SHENAVA_RIZEH_PACKAGE}
+TINYASR_MODELS = TINYASR_LIVE_PACKAGES | {LOMBALO_MODEL_KEY}
+UNPACKED_TINYASR_PACKAGES = {LOMBALO_MODEL_KEY, SHENAVA_RIZEH_PACKAGE}
+TINYASR_RUNTIME = Path(__file__).resolve().parent / "tinyasr-runtime"
+NATIVE_TINYASR_LIBRARY = {"linux": "libtinyasr.so", "darwin": "libtinyasr.dylib"}.get(sys.platform, "tinyasr.dll")
+COMPUTE_MODES = ("auto", "gpu", "cpu")
+WAVE_MODES = ("auto", "off")
 # Keep schema-1 reports compatible with the deployed intake's model allowlist.
 REPORT_MODELS = {"nava-ct2", GIVIA_MODEL_KEY, SHENAVA_MODEL_KEY}
 MODELS = REPORT_MODELS | TINYASR_MODELS | {TARANEH_MODEL_KEY, NEMOTRON_MODEL_KEY}
@@ -77,8 +88,13 @@ def read_json(path: Path) -> dict:
         return {}
 
 
+@lru_cache(maxsize=1)
+def macos_memory_size() -> int:
+    return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], timeout=2))
+
+
 def resources(root: Path) -> dict:
-    values = {"logical_cpus": os.process_cpu_count() or 1}
+    values = {"logical_cpus": getattr(os, "process_cpu_count", os.cpu_count)() or 1}
     if os.name == "nt":
         class Memory(ctypes.Structure):
             _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
@@ -94,6 +110,26 @@ def resources(root: Path) -> dict:
             values.update(ram_mib=memory.total // MIB, available_mib=memory.available // MIB,
                           commit_available_mib=memory.commit_available // MIB)
         values["windows_build"] = sys.getwindowsversion().build
+    elif sys.platform == "linux":
+        try:
+            with Path("/proc/meminfo").open(encoding="ascii") as source:
+                memory = {key: int(kib) // 1024 for key, kib in
+                          re.findall(r"^(MemTotal|MemAvailable):\s+(\d+)\s+kB", source.read(), re.MULTILINE)}
+            values.update(ram_mib=memory["MemTotal"], available_mib=memory["MemAvailable"])
+        except (OSError, KeyError, ValueError):
+            pass
+    elif sys.platform == "darwin":
+        try:
+            total = macos_memory_size()
+            values["ram_mib"] = total // MIB
+            stats = subprocess.check_output(["/usr/bin/vm_stat"], text=True, timeout=2)
+            page_size = re.search(r"page size of (\d+) bytes", stats)
+            pages = re.findall(r"^Pages (?:free|inactive):\s+(\d+)\.", stats, re.MULTILINE)
+            if page_size and len(pages) == 2:
+                # Inactive pages can be reclaimed, so free pages alone understate available RAM.
+                values["available_mib"] = min(total, int(page_size[1]) * sum(map(int, pages))) // MIB
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     try:
         values["disk_free_mib"] = shutil.disk_usage(root).free // MIB
     except OSError:
@@ -117,27 +153,38 @@ def thread_limit(system: dict) -> int:
 
 
 def goya_limits(system: dict) -> dict[str, int]:
+    ram = system.get("ram_mib", 8192)
+    cpus = system["logical_cpus"]
+    beam = 1 if cpus <= 2 else 2 if cpus <= 4 else 4 if cpus <= 8 or ram < 3072 else 8
+    return {"threads": min(thread_limit(system), 16 if ram >= 3072 else 6), "beam": beam}
+
+
+def goya_runtime_limits(system: dict, *, manual=False) -> dict[str, int]:
+    limits = goya_limits(system)
     available = system.get("available_mib", 2048)
     available = min(available, system.get("commit_available_mib", available))
-    cpus = system["logical_cpus"]
     if available < 768:
         return {"threads": 1, "beam": 1}
     if available < 1536:
-        return {"threads": min(3, thread_limit(system)), "beam": 1 if cpus <= 2 else 2}
-    cap = min(thread_limit(system), 16 if available >= 3072 else 6)
-    beam = 1 if cpus <= 2 else 2 if cpus <= 4 else 4 if cpus <= 8 or available < 3072 else 8
-    return {"threads": cap, "beam": beam}
+        return {"threads": min(3, limits["threads"]), "beam": min(2, limits["beam"])}
+    if not manual and available < 3072:
+        return {"threads": min(6, limits["threads"]), "beam": min(4, limits["beam"])}
+    return limits
 
 
 def goya_profile(root: Path, system: dict) -> dict:
     limits = goya_limits(system)
+    automatic_limits = goya_runtime_limits(system)
+    manual_limits = goya_runtime_limits(system, manual=True)
     saved = read_json(root / "goya-performance.json")
-    automatic = {"threads": min(4, limits["threads"], recommendation(system)), "beam": max(1, limits["beam"] // 2)}
+    automatic = {"threads": min(4, automatic_limits["threads"], recommendation(system)),
+                 "beam": max(1, automatic_limits["beam"] // 2)}
     profile = {}
     for field, limit in limits.items():
         preference = saved.get(field)
         choice = min(preference, limit) if type(preference) is int and preference > 0 else 0
-        profile[field] = {"choice": choice, "limit": limit, "auto": automatic[field], "effective": choice or automatic[field]}
+        effective = min(choice, manual_limits[field]) if choice else automatic[field]
+        profile[field] = {"choice": choice, "limit": limit, "auto": automatic[field], "effective": effective}
     return profile
 
 
@@ -177,38 +224,84 @@ def fault_location(error: Exception) -> dict:
     return {}
 
 
+class ReportRejected(Exception):
+    """The inbox received the request and rejected the full report."""
+
+
 class Reports:
     def __init__(self, root: Path, base: Path, version: str) -> None:
         self.root = root
         self.folder = root / "diagnostics"
         self.pending = self.folder / "pending"
+        self.recovery = self.folder / "journal-recovery"
         self.version = re.sub(r"[^0-9.]", "", version)[:24] or "0"
         self.endpoint = report_endpoint(base)
         self.lock = threading.RLock()
+        self.journal = diagnostics.ReportJournal(self.folder / "reports.sqlite3")
+        self.connectivity = (0.0, False)
 
-    def record(self, code: str, phase: str, context: dict | None = None, exit_code: int | None = None) -> dict | None:
+    def remember(self, group, data):
+        types = {"conversions": "conversion", "activity": "activity"}
+        rule = diagnostics.SCHEMA["objects"]["details"][group]
+        item = diagnostics.sanitize({"at": diagnostics.timestamp(), **data}, types[group])
+        if item is None:
+            return
+        path = self.folder / "activity.json"
+        try:
+            with self.lock:
+                journal = read_json(path)
+                previous = diagnostics.sanitize(journal.get(group), rule) or []
+                # Lifecycle events can repeat when a dialog retries the same action.
+                if group == "activity" and previous and previous[0] == item:
+                    return
+                journal[group] = [item, *previous][:rule["max"]]
+                write_json(path, journal)
+        except OSError:
+            pass
+
+    def event(self, area, event, phase, *, archive=True, **fields):
+        self.remember("activity", dict(area=area, event=event, phase=phase, **fields))
+        if archive and event in {"failed", "interrupted"}:
+            error = fields.get("error") or ("interrupted" if event == "interrupted" else "unexpected_error")
+            self.record(error, phase, {**fields, "area": area}, prompt=area != "update")
+
+    def report_details(self, *, hardware=False, include_active=True):
+        details = read_json(self.folder / "activity.json")
+        if include_active:
+            active = read_json(self.folder / "active.json").get("diagnostic_conversion")
+            if active:
+                details["active_conversion"] = active
+        if hardware:
+            details["machine"] = diagnostics.machine_details()
+        return diagnostics.sanitize(details, "details")
+
+    def record(self, code: str, phase: str, context: dict | None = None, exit_code: int | None = None,
+               *, prompt=True, report_id=None, at=None) -> dict | None:
         try:
             context = context or {}
             values = resources(self.root)
             with self.lock:
-                files = sorted(self.pending.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+                interrupted_run = context.get("diagnostic_conversion") if code in {"engine_exit", "interrupted"} else None
+                if isinstance(interrupted_run, dict):
+                    self.remember("conversions", {
+                        **interrupted_run, "at": diagnostics.timestamp(),
+                        "status": "interrupted", "error": code, "last_phase": phase,
+                    })
                 model = context.get("model")
-                if not isinstance(model, str) or model not in REPORT_MODELS:
-                    model = None
                 device = context.get("device")
-                if code != "manual_report" and files and time.time() - files[0].stat().st_mtime < 45:
-                    last = read_json(files[0])
-                    if (last.get("code"), last.get("phase"), last.get("model"), last.get("device")) == (code, phase, model, device):
-                        return
-                report_id = uuid.uuid4().hex
                 report = {
-                    "schema": 1, "id": report_id, "version": self.version,
-                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "schema": 1, "id": report_id or uuid.uuid4().hex, "version": self.version,
+                    "at": at or diagnostics.timestamp(),
                     "code": code if code in FAULTS else "unexpected_error",
                     "phase": phase if phase in PHASES else "request",
                     **values,
                 }
-                if model:
+                details = self.report_details(hardware=code == "manual_report", include_active=not interrupted_run)
+                if activity := diagnostics.sanitize(context.get("active_activity"), "activity"):
+                    details["activity"] = [activity, *details.get("activity", [])][:18]
+                if details:
+                    report.update(schema=2, details=details)
+                if isinstance(model, str) and model in REPORT_MODELS:
                     report["model"] = model
                 if device in {"cpu", "cuda"}:
                     report["device"] = device
@@ -220,41 +313,113 @@ class Reports:
                         report[key] = value
                 if exit_code is not None:
                     report["exit_code"] = f"{exit_code & 0xffffffff:08X}"
-                write_json(self.pending / f"{report_id}.json", report)
-                for expired in files[14:]:
-                    expired.unlink(missing_ok=True)
+                fault = None if code == "manual_report" else self.fault_fact(
+                    report, {**context, "code": code, "phase": phase})
+                try:
+                    self.journal.add(report, fault, prompt=prompt)
+                except (OSError, sqlite3.Error):
+                    write_json(self.recovery / f"{report['id']}.json",
+                               {"report": report, "fault": fault, "prompt": prompt})
                 return report
-        except OSError:
+        except (OSError, sqlite3.Error):
             # Reporting must never turn an I/O failure into an engine failure.
             pass
 
-    def get(self, report_id: str) -> dict:
+    @staticmethod
+    def fault_fact(report, context=None):
+        source = {**report, **(context or {})}
+        source.update(id=report["id"], at=report["at"], version=report["version"])
+        if source.get("code") not in diagnostics.SCHEMA["enums"]["failure"]:
+            source["code"] = "unexpected_error"
+        if source.get("phase") not in diagnostics.SCHEMA["enums"]["phase"]:
+            source["phase"] = "request"
+        for seconds, millis in (("duration_seconds", "audio_ms"), ("processed_seconds", "processed_ms")):
+            if millis not in source and type(source.get(seconds)) is int:
+                source[millis] = source[seconds] * 1000
+        return diagnostics.sanitize(source, "fault")
+
+    def prepare(self, report_id: str, revision=None):
         if not re.fullmatch(r"[0-9a-f]{32}", report_id):
-            return {}
-        return read_json(self.pending / f"{report_id}.json")
+            return {}, None
+        self.import_faults()
+        return self.journal.prepare(report_id, revision)
 
-    def oldest(self) -> dict:
-        self.import_native_faults()
-        try:
-            for path in sorted(self.pending.glob("*.json"), key=lambda item: item.stat().st_mtime):
-                if report := self.get(path.stem):
-                    return report
-        except OSError:
-            pass
-        return {}
-
-    def discard(self, report_id: str) -> None:
-        (self.pending / f"{report_id}.json").unlink(missing_ok=True)
+    def import_faults(self):
+        with self.lock:
+            for path in self.recovery.glob("*.json"):
+                try:
+                    entry = read_json(path)
+                    report = entry.get("report", {})
+                    if not isinstance(report, dict) or report.get("id") != path.stem:
+                        continue
+                    self.journal.add(report, entry.get("fault"), prompt=entry.get("prompt") is True)
+                    path.unlink(missing_ok=True)
+                except (OSError, sqlite3.Error):
+                    continue
+            for path in self.pending.glob("*.json"):
+                try:
+                    report = read_json(path)
+                    if report.get("id") != path.stem or report.get("code") not in FAULTS:
+                        continue
+                    if any(diagnostics.sanitize(report.get(key), rule) is None for key, rule in (
+                        ("id", "report_id"), ("at", "timestamp"), ("version", "version"),
+                    )):
+                        continue
+                    fault = None if report["code"] == "manual_report" else self.fault_fact(report)
+                    safe = {key: report[key] for key in ("id", "version", "at", "code", "phase") if key in report}
+                    safe["phase"] = safe.get("phase") if safe.get("phase") in PHASES else "request"
+                    for key in ("logical_cpus", "ram_mib", "available_mib", "commit_available_mib",
+                                "disk_free_mib", "windows_build", "threads", "duration_seconds",
+                                "processed_seconds", "min_available_mib", "line"):
+                        if type(report.get(key)) is int and 0 <= report[key] <= 100_000_000:
+                            safe[key] = report[key]
+                    for key, values in (("model", REPORT_MODELS), ("device", {"cpu", "cuda"}), ("source", REPORT_SOURCES)):
+                        if isinstance(report.get(key), str) and report[key] in values:
+                            safe[key] = report[key]
+                    if diagnostics.sanitize(report.get("exit_code"), "hex_code"):
+                        safe["exit_code"] = report["exit_code"]
+                    if details := diagnostics.sanitize(report.get("details"), "details"):
+                        safe["details"] = details
+                    self.journal.add(safe, fault)
+                    path.unlink(missing_ok=True)
+                except (OSError, sqlite3.Error):
+                    continue
+            self.import_native_faults()
 
     def import_native_faults(self) -> None:
         try:
             for path in self.folder.glob("native-*.txt"):
                 code = path.read_text(encoding="utf-8-sig")[:48].strip()
-                if code in {"desktop_error", "webview_error"}:
-                    self.record(code, "desktop")
-                path.unlink(missing_ok=True)
+                report_id = path.stem.removeprefix("native-")
+                if code in {"desktop_error", "webview_error"} and re.fullmatch(r"[0-9a-f]{32}", report_id):
+                    at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
+                    if self.record(code, "desktop", report_id=report_id, at=at):
+                        path.unlink(missing_ok=True)
         except OSError:
             pass
+
+    @staticmethod
+    def eligible_size(report):
+        return len(json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= diagnostics.REPORT_LIMIT
+
+    def online(self, *, refresh=False):
+        if not self.endpoint:
+            return False
+        until, available = self.connectivity
+        if not refresh and time.monotonic() < until:
+            return available
+        import httpx
+
+        available = False
+        try:
+            endpoint = urlsplit(self.endpoint)
+            response = httpx.get(f"{endpoint.scheme}://{endpoint.netloc}/v1/capabilities",
+                                 timeout=3.0, follow_redirects=False)
+            available = response.status_code == 200 and 3 in response.json().get("report_schemas", ())
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+            pass
+        self.connectivity = (time.monotonic() + (30 if available else 12), available)
+        return available
 
     def deliver(self, report: dict) -> bool:
         if not self.endpoint:
@@ -263,8 +428,12 @@ class Reports:
 
         try:
             response = httpx.post(self.endpoint, json=report, timeout=8.0, follow_redirects=False)
+            if report.get("schema") in {2, 3} and response.status_code in {400, 413}:
+                raise ReportRejected()
             return response.status_code in (200, 201, 202) and response.json().get("id") == report["id"]
         except (httpx.HTTPError, ValueError, AttributeError):
+            if report.get("schema") == 3:
+                self.connectivity = (time.monotonic() + 12, False)
             return False
 
     def send_feedback(self, report_id: str, message: str) -> bool:
@@ -274,13 +443,6 @@ class Reports:
             "code": "feedback", "phase": "request", "message": message,
         })
 
-    def send(self, report_id: str) -> bool:
-        with self.lock:
-            report = self.get(report_id)
-            if not report or not self.deliver(report):
-                return False
-            self.discard(report_id)
-            return True
 
 
 def configured_threads(root: Path, system: dict) -> int:
@@ -296,6 +458,61 @@ def effective_threads(root: Path, system: dict | None = None) -> int:
     if re.fullmatch(r"[0-9]{1,2}", override) and int(override):
         return min(int(override), system["logical_cpus"])
     return recommendation(system)
+
+
+def compute_mode(root: Path) -> str:
+    mode = read_json(root / "performance.json").get("compute")
+    return mode if mode in COMPUTE_MODES else "auto"
+
+
+def wave_mode(root: Path) -> str:
+    mode = read_json(root / "performance.json").get("wave")
+    return mode if mode in WAVE_MODES else "auto"
+
+
+def has_gpu_package() -> bool:
+    return (os.name == "nt" and (TINYASR_RUNTIME / NATIVE_TINYASR_LIBRARY).is_file()
+            and (TINYASR_RUNTIME / "projection.cso").is_file())
+
+
+def has_nvidia_driver() -> bool:
+    windows = os.environ.get("SystemRoot")
+    return os.name == "nt" and bool(windows) and (Path(windows) / "System32" / "nvcuda.dll").is_file()
+
+
+def tinyasr_events(payload, stop, on_wait, mode, *, live=None):
+    """Try compatible backends without replaying audio already consumed from a microphone."""
+    backends = []
+    # The accelerator handles full-context projections. Use the CPU for low-latency
+    # live previews by default and honor an explicit preference for the GPU.
+    if (mode == "gpu" or (mode == "auto" and live is None)) and has_gpu_package():
+        if has_nvidia_driver() and (TINYASR_RUNTIME / "projection.ptx").is_file():
+            backends.append("cuda")
+        backends.append("direct3d")
+    if (TINYASR_RUNTIME / NATIVE_TINYASR_LIBRARY).is_file():
+        backends.append("native")
+    backends.append("wasm")
+    for backend in backends:
+        if stop.is_set():
+            return
+        yield {"kind": "backend", "backend": backend}
+        loaded = False
+        try:
+            with contextlib.closing(worker_events(
+                {**payload, "backend": backend, "automatic": mode == "auto"}, stop, on_wait,
+                timeout=60 if backend in {"cuda", "direct3d"} else 600,
+                **({"live": live} if live is not None else {}),
+            )) as events:
+                for event in events:
+                    loaded |= event["kind"] == "loaded"
+                    yield event
+            return
+        except WorkerFailure as error:
+            if ((live is not None and loaded) or backend == "wasm"
+                    or error.code in {"media_error", "disk_full"} or stop.is_set()):
+                raise
+            yield {"kind": "fallback", "backend": backend, "code": error.code, "phase": error.phase,
+                   "exit_code": error.exit_code, "location": error.location}
 
 
 def child_command(module: str) -> list[str]:

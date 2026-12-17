@@ -14,7 +14,7 @@
     {% endif %}
   </head>
   <body>
-    <canvas class="background-wave" data-quality="{{ visual_quality }}" data-pattern="{{ url_for('static', filename='eslimi.jpg') }}" aria-hidden="true"></canvas>
+    <canvas class="background-wave" data-quality="{{ visual_quality }}" data-mode="{{ wave_mode }}" data-pattern="{{ url_for('static', filename='eslimi.jpg') }}" aria-hidden="true"></canvas>
     <main class="shell">
       <header class="topbar glass">
         <div class="brand">
@@ -51,12 +51,49 @@
       </header>
 
       <div class="desk-content">
+      {% if windows_product %}
+      <nav class="work-mode glass" aria-label="بخش‌های آوانویس" id="work-modes" hidden>
+        <button id="open-direct-typing" type="button" aria-controls="direct-typing" aria-pressed="false">تایپ مستقیم در برنامه‌های ویندوز</button>
+        <button id="open-conversion" type="button" aria-controls="conversion-content" aria-pressed="true">تبدیل صدا به متن</button>
+      </nav>
+      <div id="direct-typing" hidden>
+        <section class="workspace-card" aria-labelledby="direct-typing-title">
+          <header class="workspace-heading">
+            <h2 id="direct-typing-title">تایپ مستقیم در برنامه‌های ویندوز</h2>
+            <p>در کادر متنی مقصد کلیک کنید و ضبط را از کنار ساعت یا با میانبر شروع کنید.</p>
+          </header>
+          <div class="typing-controls">
+            <label class="field" for="direct-model"><span>مدل تبدیل در لحظه</span>
+              <select id="direct-model">
+                {% for model in live_models if model.key in ('tinyasr-en-fa', 'shenava-koochik') %}
+                <option value="{{ model.key }}">{{ model.label }}</option>
+                {% endfor %}
+              </select>
+            </label>
+            <label class="switch-row"><span>تایپ مستقیم</span><input id="direct-enabled" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+            <label class="switch-row"><span>آیکون شروع و توقف کنار ساعت</span><input id="direct-tray" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+            <label class="switch-row"><span>میانبر سراسری ویندوز</span><input id="direct-hotkey" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+            <div class="shortcut-row">
+              <bdi id="direct-key" dir="ltr"></bdi>
+              <button class="secondary-button glass" id="direct-change-key" type="button" aria-haspopup="dialog">تغییر میانبر</button>
+            </div>
+            <p id="direct-status" class="field-hint" role="status"></p>
+          </div>
+          <p id="direct-live-preview" class="live-transcript" dir="auto" hidden></p>
+        </section>
+        <details id="direct-history-card" class="workspace-card setup-card history-card">
+          <summary>تاریخچهٔ تایپ مستقیم</summary>
+          <p id="direct-history-status" class="queue-message" role="status"></p>
+          <ul class="queue-list" id="direct-history-list"></ul>
+        </details>
+      </div>
+      {% endif %}
+      <div id="conversion-content">
 
       <section class="workspace-card" id="workspace">
         <header class="workspace-heading">
           <h2>تبدیل صدا به متن</h2>
           <p>فایل‌های صوتی و ویدیویی فارسی را روی همین رایانه به متن تبدیل کنید.</p>
-          {% if product %}<button id="report-notice" class="text-button" type="button" aria-haspopup="dialog" hidden>بررسی گزارش در انتظار</button>{% endif %}
         </header>
         <a class="last-batch" id="last-batch" hidden>باز کردن آخرین صف</a>
         <form id="upload-form">
@@ -118,6 +155,13 @@
                 {% if product %}<button class="text-button" id="goya-language-download" type="button" hidden>دریافت بستهٔ زبان</button>{% endif %}
               </div>
             </div>
+            {% if diarization_package %}
+            <div class="speaker-option" data-ready="{{ 'true' if diarization_ready else 'false' }}">
+              <label for="enable-diarization"><input type="checkbox" id="enable-diarization" aria-describedby="diarization-hint"> تفکیک گویندگان</label>
+              <small class="field-hint" id="diarization-hint">صحبت هر نفر را با نام و زمان شروع نشان بده.</small>
+              <button class="text-button" id="diarization-setup" type="button" aria-controls="models" hidden>آماده‌سازی بستهٔ تفکیک</button>
+            </div>
+            {% endif %}
             <div class="privacy-note">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10V7a4 4 0 0 1 8 0v3m-9 0h10a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1Z"/></svg>
               <span>{% if product %}فایل اصلی و متن روی همین رایانه می‌مانند تا آن‌ها را حذف کنید.{% else %}پردازش محلی؛ فایل موقت پس از پردازش پاک می‌شود.{% endif %}</span>
@@ -141,7 +185,7 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6"/></svg>
           تبدیل در لحظه
         </button>
-        <small class="field-hint" id="live-model-hint" {% if ready_live %}hidden{% endif %}>برای تبدیل در لحظه، شیوا را از تنظیمات نصب کنید.</small>
+        <small class="field-hint" id="live-model-hint" {% if ready_live %}hidden{% endif %}>برای تبدیل در لحظه، یک مدل سازگار را از تنظیمات نصب کنید.</small>
         {% endif %}
       </section>
 
@@ -153,7 +197,7 @@
           </div>
           <div class="batch-header-actions">
             <button class="secondary-button" id="new-job" type="button" hidden>صف جدید</button>
-            {% if product %}<button class="text-button danger" id="delete-batch" type="button" hidden>حذف فایل‌های این صف</button>{% endif %}
+            {% if product %}<button class="secondary-button glass" id="delete-batch" type="button" hidden>حذف فایل‌های این صف</button>{% endif %}
           </div>
         </div>
         <ol class="queue-list" id="batch-files" aria-label="وضعیت و نتیجهٔ هر فایل"></ol>
@@ -191,6 +235,7 @@
           </div>
         </div>
         <p class="queue-message" id="copy-feedback" role="status" hidden></p>
+        <textarea id="copy-fallback" class="transcript" dir="auto" aria-label="متن آماده برای کپی" rows="5" readonly hidden></textarea>
         {% if product %}
         <div class="result-media" id="result-media" hidden>
           <span>فایل اصلی</span>
@@ -199,17 +244,48 @@
           <a class="text-button" id="media-download">دریافت فایل اصلی</a>
         </div>
         {% endif %}
-        <div class="transcript" id="transcript" dir="auto" tabindex="0"></div>
-        <div class="download-row">
-          <a class="download-button pdf" id="download-pdf" href="#">
-            <span class="download-icon">PDF</span>
-            <span><strong>دریافت PDF</strong><small>صفحه‌بندی‌شده و مناسب چاپ</small></span>
-          </a>
-          <a class="download-button markdown" id="download-md" href="#">
-            <span class="download-icon">MD</span>
-            <span><strong>دریافت Markdown</strong><small>متن ساختاریافته با تایم‌کد</small></span>
-          </a>
+        {% if diarization_package %}
+        <div id="diarization-result" class="speaker-result" hidden>
+          <p id="diarization-status" class="field-hint" role="status" hidden></p>
+          <progress id="diarization-progress" max="100" aria-label="پیشرفت تفکیک گویندگان" hidden></progress>
+          <button id="diarization-cancel" class="text-button danger" type="button" hidden>لغو تفکیک گویندگان</button>
+          <button id="diarization-start" class="secondary-button" type="button" hidden>افزودن تفکیک گویندگان</button>
+          <button id="diarization-result-setup" class="text-button" type="button" aria-controls="models" hidden>آماده‌سازی بستهٔ تفکیک</button>
+          <div id="speaker-views" class="speaker-views" role="group" aria-label="نمای متن" hidden>
+            <button type="button" class="secondary-button" id="view-plain" aria-pressed="true" aria-controls="plain-result">متن ساده</button>
+            <button type="button" class="secondary-button" id="view-conversation" aria-pressed="false" aria-controls="conversation-result">گفت‌وگو</button>
+          </div>
         </div>
+        <section id="conversation-result" aria-label="گفت‌وگو" hidden>
+          <p id="conversation-detached" class="field-hint" hidden>ویرایش آزاد متن ساده در همان نما حفظ می‌شود. اصلاح ردیف‌ها در گفت‌وگو ذخیره می‌شود.</p>
+          <p id="conversation-feedback" class="queue-message" role="status" hidden></p>
+          <div class="speaker-tools">
+            <div id="speaker-names" class="speaker-tools" role="group" aria-label="نام گویندگان"></div>
+            <button class="text-button" id="speaker-undo" type="button" hidden>بازگردانی آخرین ادغام</button>
+            <label for="speaker-filter"><input id="speaker-filter" type="checkbox"> فقط نیازمند بازبینی <span id="speaker-review-count"></span></label>
+          </div>
+          <div id="speaker-rows" class="speaker-rows"></div>
+        </section>
+        {% endif %}
+        <div id="plain-result">
+          <label class="transcript-label" for="transcript">ویرایش متن</label>
+          <textarea class="transcript" id="transcript" dir="auto"
+                    placeholder="متنی در فایل تشخیص داده نشد." spellcheck="false"></textarea>
+        </div>
+        {% for view, label in [('plain', 'دانلود متن خام'), ('conversation', 'دانلود متن تفکیک‌شده')] %}
+        {% if view == 'plain' or diarization_package %}
+        <section class="transcript-download" id="{{ view }}-downloads" aria-labelledby="{{ view }}-download-label" {% if view == 'conversation' %}hidden{% endif %}>
+          <h4 id="{{ view }}-download-label" {% if view == 'plain' %}hidden{% endif %}>{{ label }}</h4>
+          <div class="download-row">
+            {% for format, name in [('pdf', 'PDF'), ('md', 'Markdown'), ('docx', 'Word')] %}
+            <a class="download-button" id="download-{{ format }}{{ '-conversation' if view == 'conversation' else '' }}"
+               data-download-format="{{ format }}" data-download-view="{{ view }}" href="#"
+               aria-label="{{ label }} – {{ name }}"><span lang="en">{{ name }}</span></a>
+            {% endfor %}
+          </div>
+        </section>
+        {% endif %}
+        {% endfor %}
       </section>
 
       <section class="error-card" id="error-card" hidden role="alert">
@@ -219,21 +295,35 @@
       </section>
 
       {% if product %}
-      <section id="live-card" class="workspace-card" aria-labelledby="live-title" hidden>
+      <section id="live-card" class="workspace-card" aria-labelledby="live-title" data-goya-live="{{ 'true' if goya_live else 'false' }}" hidden>
         <div class="queue-heading">
           <div><h3 id="live-title">تبدیل در لحظه</h3><p id="live-status" role="status"></p></div>
           <button class="icon-button glass" id="live-close" type="button" aria-label="بستن ضبط زنده">×</button>
         </div>
-        <div id="live-device-controls" hidden>
-          <div id="live-model-control" class="live-controls" hidden>
-            <label for="live-model">مدل تبدیل در لحظه</label>
+        <div id="live-model-control" hidden>
+          <label for="live-model">مدل تبدیل در لحظه</label>
+          <div class="live-controls">
             <select id="live-model">
+              {% if goya_live %}<option value="" disabled selected>مدل را انتخاب کنید</option>{% endif %}
               {% for model in live_models %}
-                <option value="{{ model.key }}" data-streaming="{{ 'true' if model.key == nemotron_model_key else 'false' }}"
-                        {% if not model.available %}disabled{% endif %}>{{ model.label }}</option>
+                <option value="{{ model.key }}" data-packet-seconds="{{ 0.32 if model.recommended else 0.56 if model.key == nemotron_model_key else 4 }}"
+                        {% if not model.available %}disabled{% endif %}>{{ model.label }}{% if model.recommended %} (آزمایشی){% endif %}</option>
               {% endfor %}
             </select>
+            {% if goya_live %}<button class="secondary-button" id="live-model-next" type="button" disabled>ادامه با این مدل</button>{% endif %}
           </div>
+          {% if goya_live %}
+          <div id="live-language-control" class="live-controls" hidden>
+            <label for="live-language">زبان گفتار</label>
+            <select id="live-language">
+              <option value="fa">فارسی</option>
+              <option value="en">انگلیسی</option>
+              <option value="ar">عربی</option>
+            </select>
+          </div>
+          {% endif %}
+        </div>
+        <div id="live-device-controls" hidden>
           <label for="live-device">میکروفون</label>
           <div class="live-controls">
             <select id="live-device"></select>
@@ -247,6 +337,7 @@
             <button class="text-button danger" id="live-cancel" type="button">لغو</button>
             <bdi id="live-time" class="live-time">۰:۰۰</bdi>
             <div id="live-meter" class="live-meter" aria-hidden="true"></div>
+            <small id="live-engine" class="field-hint" hidden></small>
           </div>
           <small id="live-signal" class="field-hint" role="status"></small>
         </div>
@@ -259,6 +350,7 @@
       </details>
       {% endif %}
       </div>
+      </div>
 
       {% if not product %}
       <footer>
@@ -267,7 +359,61 @@
       {% endif %}
     </main>
     {% if product %}{% include "models.html" %}{% endif %}
+    {% if windows_product %}
+    <dialog id="direct-shortcut-dialog" class="glass popup" aria-labelledby="direct-shortcut-title">
+      <h2 id="direct-shortcut-title">میانبر مدنظرتان را وارد کنید</h2>
+      <p id="direct-shortcut-instructions">حداکثر چهار کلید صفحه‌کلید یا دکمهٔ ماوس را هم‌زمان فشار دهید و رها کنید. برای لغو، Esc را بزنید.</p>
+      <div id="direct-shortcut-capture" tabindex="0" aria-label="ناحیهٔ دریافت میانبر" aria-describedby="direct-shortcut-instructions">
+        <bdi dir="ltr" id="direct-shortcut-preview">—</bdi>
+      </div>
+      <p id="direct-shortcut-status" role="status"></p>
+      <div class="popup-actions">
+        <button type="button" id="direct-shortcut-cancel" class="secondary-button glass">لغو</button>
+        <button type="button" id="direct-shortcut-save" class="primary-button" disabled>ذخیره</button>
+      </div>
+    </dialog>
+    {% endif %}
     {% if product %}
+    {% if diarization_package %}
+    <dialog id="speaker-manager" class="glass popup" aria-labelledby="speaker-manager-title">
+      <form id="speaker-manager-form">
+        <h2 id="speaker-manager-title">ویرایش گوینده</h2>
+        <label for="speaker-name">نام گوینده</label>
+        <input id="speaker-name" type="text" dir="auto" maxlength="100" required>
+        <div class="speaker-tools">
+          <button class="primary-button" type="submit">ذخیرهٔ نام</button>
+          <button class="secondary-button" id="speaker-close" type="button">بستن</button>
+        </div>
+        <label for="speaker-target">ادغام با</label>
+        <select id="speaker-target"></select>
+        <button class="secondary-button" id="speaker-merge" type="button" disabled>ادغام گویندگان</button>
+        <p id="speaker-manager-feedback" role="status" hidden></p>
+      </form>
+    </dialog>
+    <dialog id="diarization-confirm" class="glass popup" aria-labelledby="diarization-confirm-title">
+      <form method="dialog">
+        <h2 id="diarization-confirm-title">اجرای دوبارهٔ گویا</h2>
+        <p>این نتیجه زمان کلمه‌ها را ندارد. گویا فایل را دوباره تبدیل می‌کند و گفت‌وگو در نتیجه‌ای جداگانه ذخیره می‌شود. متن ویرایش‌شدهٔ فعلی در تاریخچه می‌ماند.</p>
+        <div class="speaker-tools">
+          <button class="primary-button" value="start">شروع تبدیل و تفکیک</button>
+          <button class="secondary-button" value="cancel" autofocus>انصراف</button>
+        </div>
+      </form>
+    </dialog>
+    {% endif %}
+    <dialog id="result-name-dialog" class="glass popup" aria-labelledby="result-name-title">
+      <form id="result-name-form">
+        <h2 id="result-name-title">نام متن در تاریخچه</h2>
+        <p id="result-name-details"></p>
+        <label for="result-name-input">نام دلخواه</label>
+        <input id="result-name-input" type="text" dir="auto" maxlength="100" autocomplete="off" autofocus>
+        <p id="result-name-error" role="status" hidden></p>
+        <div class="popup-actions">
+          <button id="result-name-default" class="secondary-button glass" type="button">استفاده از نام فایل</button>
+          <button class="primary-button" type="submit">ذخیرهٔ نام</button>
+        </div>
+      </form>
+    </dialog>
     {% if whats_new %}
     <dialog id="whats-new" class="glass popup" aria-labelledby="whats-new-title" data-version="{{ version }}">
       <form method="dialog">
@@ -281,10 +427,12 @@
       </form>
     </dialog>
     {% endif %}
+    {% if product_updater %}
     <aside id="update-toast" class="glass update-toast" aria-label="اعلان به‌روزرسانی" hidden>
       <button id="update-toast-open" class="text-button" type="button"></button>
       <button id="update-toast-close" class="icon-button glass" type="button" aria-label="بستن اعلان به‌روزرسانی">×</button>
     </aside>
+    {% endif %}
     {% macro support_success() %}
       <div class="support-success" hidden>
         <p role="status" aria-live="polite"></p>
@@ -293,21 +441,30 @@
         </form>
       </div>
     {% endmacro %}
+    <dialog id="report-inbox" class="glass popup" aria-labelledby="report-inbox-title">
+      <form method="dialog" class="popup-heading">
+        <h2 id="report-inbox-title">گزارش‌های در انتظار</h2>
+        <button class="icon-button glass" aria-label="بستن" autofocus>×</button>
+      </form>
+      <p id="report-inbox-status" role="status"></p>
+      <ul class="queue-list" id="report-inbox-list"></ul>
+      <button id="report-inbox-more" class="text-button" type="button" hidden>گزارش‌های بیشتر</button>
+    </dialog>
     <dialog id="fault-report" class="glass popup" aria-labelledby="fault-title">
       <div class="support-content">
         <h2 id="fault-title">گزارش خطای آوانویس</h2>
         <p id="fault-message"></p>
-          <p id="fault-time" class="field-hint" hidden></p>
+        <p id="fault-time" class="field-hint" hidden></p>
         <p id="fault-guidance"></p>
         <p id="fault-consent"></p>
         <details>
-          <summary>دیدن اطلاعات گزارش</summary>
+          <summary id="fault-summary">دیدن اطلاعات گزارش</summary>
           <pre id="fault-preview" dir="ltr"></pre>
         </details>
         <p id="fault-feedback" role="status"></p>
         <div class="popup-actions">
           <button class="secondary-button glass" id="fault-later" type="button" autofocus>بعداً</button>
-          <button class="secondary-button glass" id="fault-discard" type="button">حذف گزارش</button>
+          <button class="secondary-button glass" id="fault-saved" type="button" hidden>تأیید ذخیرهٔ فایل</button>
           <a class="text-button" id="fault-file" download>ذخیرهٔ فایل گزارش</a>
           <button class="primary-button" id="fault-send" type="button">موافقم، ارسال شود</button>
         </div>
@@ -343,8 +500,8 @@
           <li><strong>تاریخچه و ادامهٔ کار.</strong> متن کامل و بخش آماده‌شدهٔ تبدیل ناتمام خودکار در تاریخچه ذخیره می‌شوند. پاک کردن صف یا فایل صوتی، متن تاریخچه را نگه می‌دارد. برای فایل متوقف‌شده می‌توانید از صف «تلاش دوباره» را بزنید.</li>
           <li><strong>تبدیل در لحظه.</strong> پس از نصب شیوا، دکمهٔ «تبدیل در لحظه» را بزنید، اجازهٔ میکروفون را بدهید و ورودی صدا را انتخاب کنید. متن هم‌زمان با ضبط نمایش داده می‌شود. «اتمام» صدا و متن را در تاریخچه ذخیره می‌کند.</li>
           <li><strong>به‌روزرسانی.</strong> برنامه هنگام بازشدن نسخهٔ جدید را بررسی می‌کند. از اعلان گوشهٔ پنجره یا بخش به‌روزرسانی تنظیمات می‌توانید تغییرات را ببینید و نسخهٔ تازه را دریافت کنید. بعد از دانلود، زمان شروع نصب را تأیید کنید.</li>
-            <li><strong>تنظیمات سخت‌افزار.</strong> تعداد رشته‌های پردازنده را روی «خودکار» بگذارید یا برای اجرای بعدی مدل، دستی انتخاب کنید.</li>
-            <li><strong>پشتیبانی.</strong> از «تنظیمات ← پشتیبانی» گزارش فنی بسازید یا پیشنهادتان را بفرستید. اگر گزارشی در انتظار باشد، با دکمهٔ «بررسی گزارش در انتظار» آن را ببینید. پیش از ارسال می‌توانید محتوا را بررسی یا فایل گزارش را ذخیره کنید.</li>
+            <li><strong>تنظیمات سخت‌افزار.</strong> {% if gpu_compute %}گویا و رسا در حالت خودکار مسیر سریع‌تر را انتخاب می‌کنند. برای فایل بعدی می‌توانید گرافیک یا پردازنده را دستی انتخاب کنید.{% else %}تعداد رشته‌های پردازنده را روی «خودکار» بگذارید یا برای اجرای بعدی مدل، دستی انتخاب کنید.{% endif %}</li>
+            <li><strong>پشتیبانی.</strong> از «تنظیمات ← پشتیبانی» گزارش فنی بسازید یا پیشنهادتان را بفرستید. در «گزارش‌های در انتظار» می‌توانید محتوای گزارش‌ها را مرور کنید، برای ارسال تأیید بدهید یا فایلشان را ذخیره کنید.</li>
           <li><strong>بستن پنجره.</strong> با بستن پنجره از نوار عنوان، پردازش در پس‌زمینه ادامه دارد و با آیکون AvaNevis برمی‌گردید. «خروج» برنامه و پردازشگر را می‌بندد.</li>
           {% endif %}
         </ol>
@@ -361,11 +518,13 @@
         </div>
       </form>
     </dialog>
+    {% if product %}<script src="{{ url_for('static', filename='support.js') }}" defer></script>{% endif %}
     <script src="{{ url_for('static', filename='interface.js') }}" defer></script>
     <script src="{{ url_for('static', filename='background-wave.js') }}" defer></script>
+    {% if diarization_package %}<script src="{{ url_for('static', filename='diarization.js') }}" defer></script>{% endif %}
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
-    {% if product %}<script src="{{ url_for('static', filename='support.js') }}" defer></script>{% endif %}
-    {% if product %}<script src="{{ url_for('static', filename='update.js') }}" defer></script>{% endif %}
+    {% if product_updater %}<script src="{{ url_for('static', filename='update.js') }}" defer></script>{% endif %}
+    {% if windows_product %}<script src="{{ url_for('static', filename='vendor/tanstack-hotkeys.js') }}" defer></script>{% endif %}
     {% if product %}<script src="{{ url_for('static', filename='live.js') }}" defer></script>{% endif %}
     {% if product %}<script src="{{ url_for('static', filename='setup.js') }}" type="module"></script>{% endif %}
   </body>

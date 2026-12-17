@@ -26,6 +26,7 @@ internal static class Launcher
             root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), ProfileName);
         bool noBrowser = Array.IndexOf(args, "--no-browser") >= 0;
         AppDomain.CurrentDomain.UnhandledException += delegate { NoteFault(root, "desktop_error"); };
+        Application.ThreadException += delegate { NoteFault(root, "desktop_error"); };
 
         try
         {
