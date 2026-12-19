@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">آوانویس</string>
-    <string name="launcher_name" translatable="false">AvaNevis 0.3.5</string>
+    <string name="launcher_name" translatable="false">AvaNevis 0.5.1</string>
+    <string name="voice_name">تایپ صوتی آوانویس</string>
+    <string name="shortcut_name">میانبر تایپ صوتی آوانویس</string>
+    <string name="shortcut_description">آیکون میکروفون کنار صفحه‌کلید نمایش داده می‌شود. میانبر جای صفحه‌کلید را از اندروید می‌گیرد و با لمس آیکون به تایپ صوتی آوانویس می‌رود. محتوای پنجره‌ها را نمی‌خواند.</string>
+    <bool name="shortcut_available">false</bool>
     <item name="live_transcript_scroll" type="id" />
     <color name="app_background">#081A23</color>
     <color name="app_accent">#72CCC0</color>

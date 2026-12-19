@@ -13,9 +13,11 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.PI
@@ -35,10 +37,10 @@ internal object MobileColors {
     val warning = 0xffffce9e.toInt()
 }
 
-internal enum class ButtonStyle { PRIMARY, SECONDARY, PLAIN }
+internal enum class ButtonStyle { PRIMARY, SECONDARY, PLAIN, WARNING }
 
 internal enum class MobileIcon {
-    ADD, FILE, MIC, QUEUE, HISTORY, SETTINGS, PLAY, STOP, UP, DOWN, DELETE, BACK, COPY, SHARE, EDIT
+    ADD, FILE, MIC, SPEAKER, QUEUE, HISTORY, SETTINGS, PLAY, STOP, UP, DOWN, DELETE, BACK, COPY, SHARE, EDIT
 }
 
 internal class MobileStyle(private val context: Context) {
@@ -96,8 +98,9 @@ internal class MobileStyle(private val context: Context) {
             ButtonStyle.PRIMARY -> MobileColors.mint
             ButtonStyle.SECONDARY -> MobileColors.raised
             ButtonStyle.PLAIN -> Color.TRANSPARENT
+            ButtonStyle.WARNING -> MobileColors.warning
         }
-        val ink = if (style == ButtonStyle.PRIMARY) MobileColors.background else MobileColors.text
+        val ink = if (style == ButtonStyle.PRIMARY || style == ButtonStyle.WARNING) MobileColors.background else MobileColors.text
         return Button(context).apply {
             text = label
             setAllCaps(false)
@@ -123,6 +126,27 @@ internal class MobileStyle(private val context: Context) {
     }
 
     fun glyph(icon: MobileIcon, color: Int, size: Int = 20): Drawable = LineIcon(icon, color, dp(size))
+
+    fun editor(value: String = "", placeholder: String = "", lines: Int = 1): EditText =
+        EditText(context).apply {
+            if (lines == 1) setSingleLine()
+            else {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                minLines = lines
+                maxLines = (lines + 6).coerceAtMost(12)
+            }
+            typeface = face()
+            textDirection = View.TEXT_DIRECTION_FIRST_STRONG
+            gravity = Gravity.START or if (lines == 1) Gravity.CENTER_VERTICAL else Gravity.TOP
+            setTextColor(MobileColors.text)
+            setHintTextColor(MobileColors.muted)
+            textSize = 15f
+            setText(value)
+            hint = placeholder
+            background = shape(MobileColors.raised, 13, MobileColors.border)
+            minHeight = dp(48)
+            setPaddingRelative(dp(12), dp(10), dp(12), dp(10))
+        }
 
     fun iconButton(icon: MobileIcon, label: String, enabled: Boolean = true, onClick: () -> Unit): Button =
         button("", ButtonStyle.PLAIN, enabled = enabled, onClick = onClick).apply {
@@ -185,6 +209,11 @@ private class LineIcon(private val icon: MobileIcon, color: Int, private val siz
                 rect(9f, 3f, 15f, 14f, 3f)
                 canvas.drawArc(6f, 6f, 18f, 17f, 0f, 180f, false, paint)
                 line(12f, 17f, 12f, 21f); line(9f, 21f, 15f, 21f)
+            }
+            MobileIcon.SPEAKER -> {
+                poly(3f, 9f, 7f, 9f, 12f, 5f, 12f, 19f, 7f, 15f, 3f, 15f, 3f, 9f)
+                canvas.drawArc(9f, 7f, 18f, 17f, -55f, 110f, false, paint)
+                canvas.drawArc(6f, 4f, 22f, 20f, -50f, 100f, false, paint)
             }
             MobileIcon.QUEUE -> {
                 line(4f, 6f, 20f, 6f); line(4f, 12f, 20f, 12f); line(4f, 18f, 15f, 18f)

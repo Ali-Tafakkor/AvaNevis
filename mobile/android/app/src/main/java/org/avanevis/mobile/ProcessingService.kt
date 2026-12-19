@@ -71,21 +71,25 @@ class ProcessingService : Service() {
             return
         }
         val item = snapshot.queue.firstOrNull { it.status == JobStatus.PROCESSING }
-        if (lastItem?.id == item?.id && lastItem?.progress == item?.progress) return
+        val speaker = snapshot.speakerProgress
+        if (lastItem?.id == item?.id && lastItem?.progress == item?.progress && lastSpeaker == speaker) return
         lastItem = item
-        notifications.notify(NOTIFICATION_ID, buildNotification(item))
+        lastSpeaker = speaker
+        notifications.notify(NOTIFICATION_ID, buildNotification(item, speaker))
     }
 
-    private fun buildNotification(item: QueueItem?): Notification {
+    private var lastSpeaker: SpeakerProgress? = null
+
+    private fun buildNotification(item: QueueItem?, speaker: SpeakerProgress? = null): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val cancel = PendingIntent.getService(this, 1, Intent(this, ProcessingService::class.java).setAction(ACTION_CANCEL), PendingIntent.FLAG_IMMUTABLE)
-        val progress = item?.progress ?: 0
+        val progress = speaker?.percent ?: item?.progress ?: 0
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle("آوانویس · در حال تبدیل")
-            .setContentText(item?.title ?: "در حال آماده‌سازی صدا")
+            .setContentTitle(if (speaker == null) "آوانویس · در حال تبدیل" else "آوانویس · تفکیک گویندگان")
+            .setContentText(speaker?.label ?: item?.title ?: "در حال آماده‌سازی صدا")
             .setContentIntent(open)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOnlyAlertOnce(true)

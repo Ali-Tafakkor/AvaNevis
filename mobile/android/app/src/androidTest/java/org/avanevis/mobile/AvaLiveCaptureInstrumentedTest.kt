@@ -6,6 +6,7 @@ import android.net.Uri
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.SystemClock
+import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -15,7 +16,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -25,6 +28,103 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class AvaLiveCaptureInstrumentedTest {
+    @Test
+    fun supportsTextEditorsAndRejectsPasswordFields() {
+        val text = InputType.TYPE_CLASS_TEXT
+        assertTrue(canDictate(text or InputType.TYPE_TEXT_FLAG_MULTI_LINE))
+        assertTrue(!canDictate(text or InputType.TYPE_TEXT_VARIATION_PASSWORD))
+        assertTrue(!canDictate(text or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD))
+        assertTrue(!canDictate(text or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD))
+        assertTrue(!canDictate(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD))
+        assertTrue(!canDictate(InputType.TYPE_NULL))
+    }
+
+    @Test
+    fun dictationRecognizesSpeechWithoutCreatingARecordingOrHistoryEntry() {
+        val instrument = InstrumentationRegistry.getInstrumentation()
+        val context = instrument.targetContext
+        val model = AvaModel(context)
+        val language = Language.ENGLISH
+        val offlineModel = File(context.cacheDir, "qa-model.zip").takeIf(File::isFile)?.let(Uri::fromFile)
+        if (!model.ready(language)) model.install(language, { false }, offlineModel) {}
+        val wav = instrument.context.assets.open("jfk-inaugural-sample.wav").use { it.readBytes() }
+        val input = ByteBuffer.wrap(wav, 44, wav.size - 44).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val capture = LiveCapture("test-dictation", null) {
+            object : LiveInput {
+                override fun start() = Unit
+                override fun stop() = Unit
+                override fun close() = Unit
+                override fun read(buffer: ShortArray, offset: Int): Int {
+                    val count = minOf(buffer.size - offset, input.remaining())
+                    input.get(buffer, offset, count)
+                    return count
+                }
+            }
+        }
+        val store = AppStore.get(context)
+        val result = CompletableFuture<LiveCapture.Result>()
+        val media = File(context.noBackupFilesDir, "media")
+        val before = media.list().orEmpty().toSet()
+        lateinit var workspace: WorkspaceStorage.Saved
+        try {
+            instrument.runOnMainSync {
+                store.setLanguage(language)
+                workspace = WorkspaceStorage(context).read()
+                assertTrue(store.dictate(capture, { text ->
+                    if (text.contains("fellow Americans", ignoreCase = true)) capture.action = LiveCapture.Action.SAVE
+                }, { result.complete(it) }))
+                assertTrue(store.snapshot().dictating)
+                store.startRecording()
+                assertTrue(!store.snapshot().recording)
+                store.startLive()
+                assertEquals(null, store.snapshot().live)
+            }
+            val transcript = result.get(15, TimeUnit.SECONDS)
+            assertTrue(transcript.text.contains("fellow Americans", ignoreCase = true))
+            assertTrue(transcript.samples > 0 && !transcript.interrupted)
+            assertEquals(workspace, WorkspaceStorage(context).read())
+            assertEquals(before, media.list().orEmpty().toSet())
+        } finally {
+            capture.action = LiveCapture.Action.CANCEL
+        }
+    }
+
+    @Test
+    fun mixesAvailableMicrophoneFramesWithoutOverwritingThePlaybackTail() {
+        val playback = shortArrayOf(123, 30_000, -30_000, 900, 1_234, 567)
+        val mic = shortArrayOf(9_000, -9_000, -200)
+
+        mixMicrophone(playback, offset = 1, microphone = mic, count = 3)
+
+        assertTrue(playback.contentEquals(shortArrayOf(123, Short.MAX_VALUE, Short.MIN_VALUE, 700, 1_234, 567)))
+    }
+
+    @Test
+    fun systemKindAndRecordingStayLinkedAfterReloadingHistory() {
+        val source = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = java.nio.file.Files.createTempDirectory(source.cacheDir.toPath(), "workspace-system-").toFile()
+        val context = object : ContextWrapper(source) {
+            override fun getNoBackupFilesDir() = directory
+        }
+        try {
+            val media = File(directory, "media").apply { mkdir() }
+            val file = File(media, "system.wav").apply { writeBytes(ByteArray(120)) }
+            val original = Uri.fromFile(file)
+            val transcript = Transcript("system", "متن جلسه", "متن آزمایشی", partial = true,
+                createdAt = 1234L, language = Language.PERSIAN, originalTitle = "صدای جلسه",
+                recordingSource = original, kind = InputKind.SYSTEM, durationMillis = 5000L)
+            val recording = SavedRecording("system", original, InputKind.SYSTEM, "صدای جلسه", "متن جلسه", 1234L, 5000L)
+            val storage = WorkspaceStorage(context)
+            storage.write(WorkspaceStorage.Saved(emptyList(), listOf(transcript), Language.PERSIAN, listOf(recording)))
+
+            val reopened = WorkspaceStorage(context).read()
+            assertEquals(listOf(transcript), reopened.history)
+            assertEquals(listOf(recording), reopened.recordings)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun migratesLegacyMicrophoneLiveAndImportedSources() {
         val source = InstrumentationRegistry.getInstrumentation().targetContext

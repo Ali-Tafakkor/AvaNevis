@@ -53,6 +53,7 @@ internal class WorkspaceStorage(context: Context) {
             put("elapsedMillis", item.elapsedMillis)
             put("kind", item.kind.name)
             put("durationMillis", item.durationMillis)
+            put("separateSpeakers", item.separateSpeakers)
         })
         val history = JSONArray()
         for (item in saved.history) history.put(JSONObject().apply {
@@ -65,6 +66,7 @@ internal class WorkspaceStorage(context: Context) {
             put("originalTitle", item.originalTitle)
             put("elapsedMillis", item.elapsedMillis)
             put("recordingSource", item.recordingSource?.toString())
+            put("conversation", item.conversation?.json())
             put("kind", item.kind.name)
             put("durationMillis", item.durationMillis)
         })
@@ -103,6 +105,7 @@ internal class WorkspaceStorage(context: Context) {
             id, title, status, obj.optInt("progress").coerceIn(0, 100),
             obj.optString("text"), obj.optional("error"), source, parseLanguage(obj.optString("language")), obj.elapsed(),
             obj.kind() ?: legacyKind(source, title), obj.millis("durationMillis"),
+            obj.optional("separateSpeakers")?.toBooleanStrictOrNull(),
         )
     }
 
@@ -116,6 +119,7 @@ internal class WorkspaceStorage(context: Context) {
             id, title, text, obj.optBoolean("partial"),
             obj.optLong("createdAt"), parseLanguage(obj.optString("language")) ?: Language.PERSIAN,
             original, obj.elapsed(), source, obj.kind() ?: legacyKind(source, original), obj.millis("durationMillis"),
+            Conversation.read(obj.optJSONObject("conversation")),
         )
     }
 
@@ -123,7 +127,8 @@ internal class WorkspaceStorage(context: Context) {
         val id = obj.optional("id") ?: return null
         val source = obj.source("source") ?: return null
         val kind = obj.kind()?.takeIf { it != InputKind.FILE } ?: return null
-        if (legacyKind(source, "") != kind) return null
+        val localFormat = if (kind == InputKind.SYSTEM) InputKind.LIVE else kind
+        if (legacyKind(source, "") != localFormat) return null
         return SavedRecording(id, source, kind, obj.optString("audioTitle", kind.label),
             obj.optString("textTitle", kind.label), obj.optLong("createdAt"), obj.millis("durationMillis"))
     }

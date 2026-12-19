@@ -20,3 +20,10 @@ The source is also included in the AvaNevis Android source tree.
 Shine's GNU Library General Public License is in LGPL-2.0-Shine.txt.
 The bundled source fixes MPEG frame padding for integral frame sizes and
 declares the MDCT initialization parameter explicitly.
+
+Speaker diarization uses Microsoft ONNX Runtime 1.27.0.
+Source: https://github.com/microsoft/onnxruntime/tree/v1.27.0
+The MIT license and upstream notices are in MIT-ONNX-Runtime.txt and
+ThirdPartyNotices-ONNX-Runtime.txt.
+The optional model archive supplies Nemotron-3 INT8 and ERes2Net from the
+same pinned weights used on desktop.

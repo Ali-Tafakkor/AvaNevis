@@ -66,6 +66,7 @@ internal class MediaPreview(
     private var player: MediaPlayer? = null
     private var ready = false
     private var scrubbing = false
+    private var startAt: Long? = null
     private val tick = object : Runnable {
         override fun run() {
             val current = player ?: return
@@ -112,7 +113,11 @@ internal class MediaPreview(
                 val duration = current.duration.coerceAtLeast(0)
                 timeline.max = duration
                 timeline.visibility = if (duration > 0) View.VISIBLE else View.GONE
-                showTime(0, duration)
+                val target = startAt?.coerceIn(0L, duration.toLong()) ?: 0L
+                startAt = null
+                if (target > 0) current.seekTo(target, MediaPlayer.SEEK_CLOSEST)
+                timeline.progress = target.toInt()
+                showTime(target.toInt(), duration)
                 if (current.videoWidth > 0 && current.videoHeight > 0) configureVideo(current)
                 if (hasWindowFocus()) startPlayback(current) else play.text = "پخش فایل اصلی"
             }
@@ -158,6 +163,20 @@ internal class MediaPreview(
         play.text = "مکث پخش"
         removeCallbacks(tick)
         post(tick)
+    }
+
+    fun playFrom(seconds: Double) {
+        val target = (seconds * 1000).toLong().coerceAtLeast(0)
+        val current = player
+        if (current == null || !ready) {
+            startAt = target
+            if (current == null) load()
+            return
+        }
+        val position = target.coerceAtMost(current.duration.coerceAtLeast(0).toLong())
+        runCatching { current.seekTo(position, MediaPlayer.SEEK_CLOSEST) }.onFailure { showError(); return }
+        timeline.progress = position.toInt()
+        startPlayback(current)
     }
 
     fun pausePlayback() {

@@ -13,8 +13,8 @@ android {
         applicationId = "org.avanevis.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.3.5"
+        versionCode = 11
+        versionName = "0.5.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
@@ -55,6 +55,7 @@ kotlin {
 }
 
 dependencies {
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.27.0")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
