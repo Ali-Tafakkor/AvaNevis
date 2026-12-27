@@ -52,6 +52,33 @@ class KeyboardTypingInstrumentedTest {
     }
 
     @Test
+    fun copyAllSelectsFirstAndDelegatesClipboardToCurrentEditorOnly() = withEditor { type, _ ->
+        val events = mutableListOf<Int>()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val host = object : BaseInputConnection(View(context), true) {
+            var accept = true
+            override fun performContextMenuAction(id: Int): Boolean {
+                events += id
+                return accept
+            }
+        }
+        assertTrue(type.editText(host, regular, "#all", false))
+        assertTrue(type.editText(host, regular, "#copyAll", false))
+        assertTrue(type.editText(host, regular, "#paste", false))
+        assertEquals(listOf(android.R.id.selectAll, android.R.id.selectAll, android.R.id.copy, android.R.id.paste), events)
+        events.clear()
+        for (action in listOf("#copyAll", "#paste", "#all")) {
+            assertFalse(type.editText(host, pin, action, false))
+            assertFalse(type.editText(host, regular.copy(options = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING), action, false))
+            assertFalse(type.editText(host, regular, action, true))
+        }
+        assertTrue(events.isEmpty())
+        host.accept = false
+        assertFalse(type.editText(host, regular, "#copyAll", false))
+        assertEquals(listOf(android.R.id.selectAll), events)
+    }
+
+    @Test
     fun suggestionsVerifyTheSuffixAndRespectSensitiveEditors() = withEditor { type, input ->
         val fa = Language.PERSIAN
         type.reset(0)

@@ -12,6 +12,59 @@ class KeyboardLayoutTest {
         KeyboardLayout.rows(language, skin, page, shift, numbers, native, input, "↵")
 
     @Test
+    fun holdDigitCommandsUsePhysicalPositionsAndDoNotApplyToPins() {
+        val commands = mapOf(1 to "#numbers", 7 to "#all", 8 to "#copyAll", 9 to "#paste")
+        for (skin in KeyboardSkin.entries) for (language in Language.entries) {
+            for (native in listOf(false, true)) for (page in listOf(KeyPage.LETTERS, KeyPage.SYMBOLS)) {
+                val digits = keys(language, skin, page, numbers = true, native = native).first()
+                assertEquals(10, digits.size)
+                for ((i, key) in digits.withIndex()) {
+                    assertEquals((i + 1) % 10, key.code.single().digitToInt())
+                    assertEquals(commands[i + 1], key.holdCommand)
+                }
+            }
+            val pad = keys(language, skin, KeyPage.NUMBERS).flatten()
+            assertTrue(pad.any { it.code == "#letters" })
+            assertEquals(skin == KeyboardSkin.GOOGLE, pad.any { it.operatorIndex >= 0 })
+            assertTrue(pad.all { it.holdCommand == null })
+            val secret = keys(language, skin, input = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, numbers = true)
+            assertEquals(listOf("#numbers"), secret.first().mapNotNull { it.holdCommand })
+            val privateRow = KeyboardLayout.rows(language, skin, KeyPage.LETTERS, 0,
+                true, true, InputType.TYPE_CLASS_TEXT, "↵", allowEditing = false).first()
+            assertEquals(listOf("#numbers"), privateRow.mapNotNull { it.holdCommand })
+        }
+    }
+
+    @Test
+    fun numberRowTapsAndLongPressesDispatchSeparatelyOnReusedCells() {
+        val instrument = InstrumentationRegistry.getInstrumentation()
+        var failure: Throwable? = null
+        instrument.runOnMainSync {
+            failure = runCatching {
+                val events = mutableListOf<String>()
+                val grid = KeyboardGrid(instrument.targetContext) { events.add(it) }
+                for (skin in KeyboardSkin.entries) for (language in Language.entries) {
+                    val rows = keys(language, skin, numbers = true)
+                    grid.display(rows, skin, true, 44, false, false)
+                    for ((pos, code) in mapOf(0 to "#numbers", 6 to "#all", 7 to "#copyAll", 8 to "#paste")) {
+                        val digit = grid.getChildAt(pos)
+                        events.clear()
+                        assertTrue(digit.performClick())
+                        assertTrue(digit.isLongClickable)
+                        assertTrue(digit.performLongClick())
+                        assertEquals(listOf(rows.first()[pos].code, code), events)
+                    }
+                    grid.display(keys(language, skin), skin, false, 44, false, false)
+                    assertFalse(grid.getChildAt(6).isLongClickable)
+                    assertFalse(grid.getChildAt(7).isLongClickable)
+                    assertFalse(grid.getChildAt(8).isLongClickable)
+                }
+            }.exceptionOrNull()
+        }
+        failure?.let { throw it }
+    }
+
+    @Test
     fun mobileLetterOrderIsPhysicalAndIncludesPersianCharacters() {
         for (skin in KeyboardSkin.entries) {
             val persian = keys(Language.PERSIAN, skin)

@@ -26,6 +26,30 @@ class KeyboardArchiveInstrumentedTest {
     }
 
     @Test
+    fun idleWeightsExpireAndNeverCrossModelOrThreadProfiles() {
+        val executor = java.util.concurrent.ScheduledThreadPoolExecutor(1)
+        val released = java.util.concurrent.LinkedBlockingQueue<Long>()
+        val cache = KeyboardModelCache(executor, idleMillis = 80) { released.add(it) }
+        try {
+            executor.submit {
+                cache.release("ava", 3, 10L)
+                assertEquals(10L, cache.take("ava", 3))
+                cache.release("ava", 3, 10L)
+                assertNull(cache.take("rizeh", 3))
+                cache.release("rizeh", 3, 11L)
+                assertNull(cache.take("rizeh", 2))
+                cache.release("rizeh", 2, 12L)
+                cache.clear()
+                cache.clear()
+                cache.release("ava", 3, 13L)
+            }.get(5, TimeUnit.SECONDS)
+            assertEquals(listOf(10L, 11L, 12L, 13L), List(4) { released.poll(3, TimeUnit.SECONDS) })
+            executor.submit { assertNull(cache.take("ava", 3)) }.get(5, TimeUnit.SECONDS)
+            assertTrue(released.isEmpty())
+        } finally { executor.shutdownNow() }
+    }
+
+    @Test
     fun silenceResetsOnSpeechAndOnlyAppliesWhileDetached() {
         val quiet = ShortArray(10 * AudioDecoder.SAMPLE_RATE)
         val session = KeyboardSession(File("unused"), "test", "example.app", 1, true)
@@ -50,20 +74,26 @@ class KeyboardArchiveInstrumentedTest {
         private var position = 0
         val resumed = CountDownLatch(2)
         val drained = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        var stopAtLastSecond: (() -> Unit)? = null
         override fun start() = resumed.countDown()
         override fun stop() = Unit
-        override fun close() = Unit
+        override fun close() = closed.countDown()
         override fun read(buffer: ShortArray, offset: Int): Int {
             val n = minOf(pcm.size - position, buffer.size - offset)
             pcm.copyInto(buffer, offset, position, position + n)
             position += n
+            if (position >= pcm.size - AudioDecoder.SAMPLE_RATE) {
+                stopAtLastSecond?.invoke()
+                stopAtLastSecond = null
+            }
             if (n == 0) drained.countDown()
             return n
         }
     }
 
-    private class Session(context: Context, pcm: ShortArray, locked: Boolean) {
-        val recording = KeyboardSession.create(context, context.packageName, true).apply { detached = locked }
+    private class Session(context: Context, pcm: ShortArray, locked: Boolean, archive: Boolean = true) {
+        val recording = KeyboardSession.create(context, context.packageName, true, archive).apply { detached = locked }
         val source = SyntheticInput(pcm)
         val job = LiveCapture(recording.file.nameWithoutExtension, null) { source }.apply { keyboard = recording }
         val spoke = CompletableFuture<String>()
@@ -79,10 +109,20 @@ class KeyboardArchiveInstrumentedTest {
         val archive = File(app.cacheDir, "qa-model.zip").takeIf(File::isFile)?.let(Uri::fromFile)
         val root = Files.createTempDirectory(app.cacheDir.toPath(), "ime-check-").toFile()
         val preferences = mutableSetOf<String>()
+        val archiveEntered = CountDownLatch(1)
+        val releaseArchive = CountDownLatch(1)
+        val blockArchive = java.util.concurrent.atomic.AtomicBoolean(false)
         val context = object : ContextWrapper(app) {
             override fun getApplicationContext(): Context = this
             override fun getNoBackupFilesDir() = root
             override fun getCacheDir() = root
+            override fun getPackageManager(): android.content.pm.PackageManager {
+                if (blockArchive.get() && Thread.currentThread().name == "ime-audio-archive") {
+                    archiveEntered.countDown()
+                    releaseArchive.await(40, TimeUnit.SECONDS)
+                }
+                return app.packageManager
+            }
             override fun getSharedPreferences(name: String, mode: Int) =
                 app.getSharedPreferences((root.name + "-" + name).also { preferences.add(it) }, Context.MODE_PRIVATE)
         }
@@ -90,6 +130,24 @@ class KeyboardArchiveInstrumentedTest {
         val store = AppStore::class.java.getDeclaredConstructor(Context::class.java)
             .apply { isAccessible = true }.newInstance(context)
         val storage = WorkspaceStorage(context)
+        fun worker(name: String) = AppStore::class.java.getDeclaredField(name).apply { isAccessible = true }
+            .get(store) as ExecutorService
+        fun persisted(): WorkspaceStorage.Saved {
+            // The UI can receive results before the persistence thread completes.
+            onMain { Unit }
+            worker("workspaceWrites").submit {}.get(10, TimeUnit.SECONDS)
+            return storage.read()
+        }
+        fun awaitArchive(session: Session): WorkspaceStorage.Saved {
+            session.recording.archiveFinished.get(15, TimeUnit.SECONDS)
+            val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
+            val pending = AppStore::class.java.getDeclaredField("finishingArchives").apply { isAccessible = true }
+            while (onMain { (pending.get(store) as Set<*>).contains(session.job.id) }) {
+                assertTrue(android.os.SystemClock.elapsedRealtime() < deadline)
+                Thread.sleep(10)
+            }
+            return persisted()
+        }
         try {
             AvaModel(context).install(Language.ENGLISH, { false }, archive) {}
             val wav = instrumentation.context.assets.open("jfk-inaugural-sample.wav").use { it.readBytes() }
@@ -102,7 +160,7 @@ class KeyboardArchiveInstrumentedTest {
                 if (!locked) {
                     assertTrue(run.source.drained.await(20, TimeUnit.SECONDS))
                     assertTrue(run.spoke.get(30, TimeUnit.SECONDS).isNotBlank())
-                    val partial = onMain { storage.read() }
+                    val partial = persisted()
                     assertTrue(partial.queue.isEmpty())
                     assertEquals(run.job.id, partial.history.single().id)
                     assertTrue(partial.history.single().partial)
@@ -115,15 +173,16 @@ class KeyboardArchiveInstrumentedTest {
             }
 
             val run = begin()
-            val paused = CompletableFuture<WorkspaceStorage.Saved>()
+            val paused = CompletableFuture<Unit>()
             val unregister = onMain {
                 val remove = store.addListener {
-                    if (run.job.action == LiveCapture.Action.PAUSE) paused.complete(storage.read())
+                    if (run.job.action == LiveCapture.Action.PAUSE) paused.complete(Unit)
                 }
                 store.pauseKeyboard(run.job)
                 remove
             }
-            val saved = paused.get(10, TimeUnit.SECONDS)
+            paused.get(10, TimeUnit.SECONDS)
+            val saved = persisted()
             onMain { unregister() }
             assertTrue(saved.history.single().partial)
             assertEquals(speech.size * 1000L / AudioDecoder.SAMPLE_RATE, saved.recordings.single().durationMillis)
@@ -134,7 +193,7 @@ class KeyboardArchiveInstrumentedTest {
             val result = run.done.get(30, TimeUnit.SECONDS)
             assertFalse(result.interrupted)
             assertEquals(speech.size.toLong(), result.samples)
-            val finished = storage.read()
+            val finished = awaitArchive(run)
             val item = finished.history.single()
             assertFalse(item.partial)
             assertEquals(InputKind.KEYBOARD, item.kind)
@@ -154,6 +213,7 @@ class KeyboardArchiveInstrumentedTest {
             val cancelled = begin()
             onMain { cancelled.job.action = LiveCapture.Action.CANCEL }
             cancelled.done.get(30, TimeUnit.SECONDS)
+            awaitArchive(cancelled)
             assertFalse(cancelled.recording.file.exists())
             assertTrue(storage.read().recordings.isEmpty())
             assertTrue(storage.read().history.isEmpty())
@@ -162,7 +222,7 @@ class KeyboardArchiveInstrumentedTest {
             val exited = begin()
             onMain { store.finishKeyboard(exited.job, partial = true) }
             exited.done.get(30, TimeUnit.SECONDS)
-            assertTrue(storage.read().history.single().partial)
+            assertTrue(awaitArchive(exited).history.single().partial)
             assertTrue(onMain { store.deleteRecordings(setOf(exited.job.id)) })
             assertNull(storage.read().history.single().recordingSource)
             assertTrue(onMain { store.deleteTranscripts(setOf(exited.job.id)) })
@@ -174,15 +234,64 @@ class KeyboardArchiveInstrumentedTest {
             assertTrue(detached.recording.stoppedBySilence)
             assertEquals(LiveCapture.Action.SAVE, detached.job.action)
             assertTrue(final.text.contains("fellow Americans", ignoreCase = true))
-            assertEquals(final.text, storage.read().history.single().text)
+            assertEquals(final.text, awaitArchive(detached).history.single().text)
             assertEquals(final.samples * 2 + 44, detached.recording.file.length())
             assertNull(onMain { store.pendingFor("different.host") })
             assertEquals(final.text, onMain { store.pendingFor(context.packageName) })
             assertTrue(onMain { store.deleteTranscripts(setOf(detached.job.id)) })
             assertNull(onMain { store.pendingFor(context.packageName) })
+
+            // Stop before inference is even allowed to start, with ~1 s still buffered
+            // in the source. Both startup and tail samples must make it to the model.
+            store.discardIdleModel()
+            val gate = CountDownLatch(1)
+            worker("recognition").execute { gate.await(30, TimeUnit.SECONDS) }
+            blockArchive.set(true)
+            val cold = Session(context, speech, false)
+            cold.source.stopAtLastSecond = { cold.job.action = LiveCapture.Action.SAVE }
+            try {
+                assertTrue(onMain { cold.start(store) })
+                assertTrue(cold.source.closed.await(10, TimeUnit.SECONDS))
+                assertEquals(speech.size.toLong(), cold.job.samplesRead)
+                assertFalse(cold.done.isDone)
+                assertTrue(archiveEntered.await(5, TimeUnit.SECONDS))
+            } finally { gate.countDown() }
+            val drained = cold.done.get(30, TimeUnit.SECONDS)
+            assertFalse(drained.interrupted)
+            assertEquals(speech.size.toLong(), drained.samples)
+            assertTrue(drained.text.contains("fellow Americans", ignoreCase = true))
+            assertFalse(cold.recording.archiveFinished.isDone)
+            assertNull(onMain { store.snapshot().dictationId })
+
+            // A second, unarchived dictation remains usable during a stalled WAV save.
+            // Its temporary lock-screen handoff is available only in the same app.
+            val temporary = Session(context, speech + ShortArray(11 * AudioDecoder.SAMPLE_RATE), true, archive = false)
+            assertTrue(onMain { temporary.start(store) })
+            val ephemeral = temporary.done.get(30, TimeUnit.SECONDS)
+            assertTrue(ephemeral.text.contains("fellow Americans", ignoreCase = true))
+            assertEquals(ephemeral.text, onMain { store.pendingFor(context.packageName) })
+            assertNull(onMain { store.pendingFor("different.host") })
+            assertFalse(temporary.recording.file.exists())
+            assertTrue(persisted().history.none { it.id == temporary.job.id })
+            releaseArchive.countDown()
+            val recovered = awaitArchive(cold)
+            assertEquals(cold.job.id, recovered.recordings.single { it.id == cold.job.id }.id)
+            assertEquals(drained.text, recovered.history.single().text)
+            assertTrue(recovered.recordings.none { it.id == temporary.job.id })
+            assertArrayEquals(wav.copyOfRange(44, wav.size), cold.recording.file.readBytes().drop(44).toByteArray())
+
+            // Reusing weights must never reuse the previous session's words or its PCM.
+            val silent = Session(context, ShortArray(11 * AudioDecoder.SAMPLE_RATE), true, archive = false)
+            assertTrue(onMain { silent.start(store) })
+            assertTrue(silent.done.get(30, TimeUnit.SECONDS).text.isBlank())
+            assertFalse(silent.recording.file.exists())
+            assertNull(onMain { store.pendingFor(context.packageName) })
+            assertEquals(recovered, persisted())
         } finally {
+            releaseArchive.countDown()
             onMain { store.keyboardCapture?.action = LiveCapture.Action.CANCEL }
-            for (name in listOf("recognition", "imports")) {
+            store.discardIdleModel()
+            for (name in listOf("recognition", "imports", "workspaceWrites")) {
                 val executor = AppStore::class.java.getDeclaredField(name).apply { isAccessible = true }
                     .get(store) as ExecutorService
                 executor.shutdown()
