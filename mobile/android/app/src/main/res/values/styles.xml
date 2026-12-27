@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">آوانویس</string>
-    <string name="launcher_name" translatable="false">AvaNevis 0.7.0</string>
+    <string name="launcher_name">AvaNevis 1.0.0</string>
     <string name="voice_name">کیبورد آوانویس</string>
     <string name="ime_fa">فارسی</string>
     <string name="ime_en">English</string>
@@ -19,5 +19,13 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <style name="Theme.AvaLight" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#EAF1F5</item>
+        <item name="android:colorAccent">#00685F</item>
+        <item name="android:fontFamily">@font/vazirmatn</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>
