@@ -102,7 +102,7 @@ internal class KeyboardExtras(
     private fun text(label: String, size: Int, spoken: String = label) = style.text(label, size, ink).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_DIP, size.toFloat())
         gravity = Gravity.CENTER
-        contentDescription = spoken
+        contentDescription = tr(spoken)
         textDirection = TEXT_DIRECTION_FIRST_STRONG
         isSingleLine = true
         setHorizontallyScrolling(false)
@@ -126,7 +126,7 @@ internal class KeyboardExtras(
         val key = if (icon != null) ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER
             setImageDrawable(style.glyph(icon, fg, 20))
-            contentDescription = spoken
+            contentDescription = tr(spoken)
             isSoundEffectsEnabled = false
         } else text(label, if (label.length >= 3 && label.all { it.code < 128 }) 13 else 19, spoken).apply {
             setTextColor(fg)
@@ -187,11 +187,11 @@ internal class KeyboardExtras(
                 add(Tool("رنگ و ظاهر", "theme", "◐"))
                 add(Tool("اندازه", "size", "↕"))
                 if (editor.page == KeyPage.LETTERS && !editor.secret) add(Tool("شکلک‌ها", "#emoji", "☻"))
-                add(Tool("ردیف اعداد", "#numbersToggle", "۱۲۳", selected = options.numbers))
+                add(Tool("ردیف اعداد", "#numbersToggle", uiNumber(123), selected = options.numbers))
                 if (!editor.secret) add(Tool("واگرد", "#undo", "↶"))
                 add(Tool(if (google) "Samsung" else "Gboard", "#skin", "⌨"))
                 if (!editor.secret) add(Tool("تنظیمات", "#options", icon = MobileIcon.SETTINGS))
-                if (editor.page == KeyPage.LETTERS) add(Tool("زبان‌ها", "#languages", "ع"))
+                if (editor.page == KeyPage.LETTERS) add(Tool("زبان‌ها", "#languages", if (UiPrefs.language == "en") "A" else "ع"))
                 add(Tool("کیبورد قبلی", "#previous", icon = MobileIcon.HISTORY))
                 add(Tool("انتخاب کیبورد", "#picker", "⌨"))
             }
@@ -234,7 +234,7 @@ internal class KeyboardExtras(
         tile.isSelected = tool.selected
         tile.orientation = if (google) HORIZONTAL else VERTICAL
         tile.background = style.touch(if (tool.selected) accent else if (google) cap else Color.TRANSPARENT, if (google) 26 else 15)
-        tile.contentDescription = tool.title
+        tile.contentDescription = tr(tool.title)
         tile.setOnClickListener {
             when (val code = tool.command) {
                 "size", "theme", "hand" -> tools(code)
@@ -272,7 +272,12 @@ internal class KeyboardExtras(
     private enum class Kind { EMOJI, MIX, TEXT }
 
     private fun symbolTabs(kind: Kind) = strip().apply {
-        tab(if (google) (if (options.language == Language.ENGLISH) "ABC" else "اب‌پ") else "⌨",
+        val letters = when (options.language) {
+            Language.ENGLISH -> "ABC"
+            Language.PERSIAN -> "اب‌پ"
+            Language.ARABIC -> "أبج"
+        }
+        tab(if (google) letters else "⌨",
             "بازگشت به حروف") { press("#keys") }
         if (google) {
             tab(":-)", "صورتک‌های متنی", selected = kind == Kind.TEXT) { symbols(Kind.TEXT) }
@@ -430,22 +435,23 @@ internal class KeyboardExtras(
         }
 
         header.setPadding(dp(6), dp(3), dp(6), dp(3))
-        val chips = strip().apply { layoutDirection = LAYOUT_DIRECTION_RTL }
+        val chips = strip().apply { layoutDirection = UiPrefs.direction }
         val scroller = HorizontalScrollView(context).apply {
-            layoutDirection = LAYOUT_DIRECTION_RTL
+            layoutDirection = UiPrefs.direction
             isHorizontalScrollBarEnabled = false
             background = style.shape(cap, 20)
             addView(chips, android.widget.FrameLayout.LayoutParams(-2, -1))
         }
         // Keep the search affordance visible until the user expands the emoji category picker.
         val query = text("جستجوی ایموجی", 14, "جست‌وجوی شکلک").apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            layoutDirection = UiPrefs.direction
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
             background = style.touch(cap, 20)
             setPadding(dp(12), 0, dp(12), 0)
             val icon = context.getDrawable(android.R.drawable.ic_menu_search)?.mutate()
             icon?.setTint(ink)
             icon?.setBounds(0, 0, dp(20), dp(20))
-            setCompoundDrawables(null, null, icon, null)
+            setCompoundDrawablesRelative(icon, null, null, null)
             compoundDrawablePadding = dp(8)
             setOnClickListener { search() }
         }
@@ -530,16 +536,17 @@ internal class KeyboardExtras(
             if (line < 0) {
                 val heading = convert as? TextView ?: text("", 12).apply {
                     layoutParams = AbsListView.LayoutParams(-1, dp(if (compact) 22 else 26))
-                    gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                    layoutDirection = UiPrefs.direction
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
                     setPadding(dp(8), 0, dp(8), 0)
                     alpha = .78f
                 }
-                heading.text = group.title
-                heading.contentDescription = group.title
+                heading.text = tr(group.title)
+                heading.contentDescription = tr(group.title)
                 return heading
             }
             val row = convert as? LinearLayout ?: strip().apply {
-                layoutDirection = LAYOUT_DIRECTION_RTL
+                layoutDirection = UiPrefs.direction
                 layoutParams = AbsListView.LayoutParams(-1, dp(if (compact) 36 else if (emoji) 44 else 52))
             }
             if (row.childCount > columns) row.removeViews(columns, row.childCount - columns)
@@ -605,7 +612,7 @@ internal class KeyboardExtras(
         val choices = mutableListOf<TextView>()
         var term = ""
         fun update() {
-            query.text = term.ifEmpty { if (inline) "جست‌وجو" else "جست‌وجوی شکلک، مثلاً قلب یا گل" }
+            query.text = term.ifEmpty { tr(if (inline) "جست‌وجو" else "جست‌وجوی شکلک، مثلاً قلب یا گل") }
             query.contentDescription = query.text
             val matches = if (term.isBlank()) KeyboardPanels.icons else KeyboardPanels.search(term)
             message.visibility = if (matches.isEmpty()) VISIBLE else GONE

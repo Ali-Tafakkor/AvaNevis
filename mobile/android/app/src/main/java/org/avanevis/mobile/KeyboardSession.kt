@@ -9,15 +9,22 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CompletableFuture
 
-/** Only a user-started, non-private dictation can have a recording and background ownership. */
+/** Lock-screen handoff is independent of the optional archive. Private editors have no session. */
 internal class KeyboardSession(
     val file: File,
-    val title: String,
+    title: String,
     val owner: String,
     val created: Long,
     val allowLocked: Boolean,
+    val archive: Boolean = true,
 ) {
+    @Volatile var title = title
+        private set
+    @Volatile var archiveFailed = false
+    val archiveFinished = CompletableFuture<Unit>()
     val began = SystemClock.elapsedRealtime()
     @Volatile var foreground = false
     @Volatile var detached = false
@@ -40,21 +47,26 @@ internal class KeyboardSession(
         return true
     }
 
+    // PackageManager IPC, date formatting, and storage preparation stay off the mic and IME threads.
+    fun prepareArchive(context: Context) {
+        check(archive)
+        val name = runCatching {
+            val manager = context.packageManager
+            @Suppress("DEPRECATION")
+            manager.getApplicationLabel(manager.getApplicationInfo(owner, 0)).toString()
+        }.getOrNull()?.ifBlank { null } ?: owner.ifBlank { tr("کیبورد") }
+        val label = name.replace(Regex("[\\p{Cntrl}/\\\\:*?\"<>|\\u202A-\\u202E\\u2066-\\u2069]"), " ")
+            .trim().take(64)
+        val date = java.text.SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.ROOT).format(Date(created))
+        title = "$label $date"
+        val folder = requireNotNull(file.parentFile)
+        if (!folder.isDirectory && !folder.mkdirs() && !folder.isDirectory) throw java.io.IOException("No storage")
+    }
+
     companion object {
-        fun create(context: Context, owner: String, locked: Boolean): KeyboardSession {
-            val now = System.currentTimeMillis()
-            val name = runCatching {
-                val manager = context.packageManager
-                @Suppress("DEPRECATION")
-                manager.getApplicationLabel(manager.getApplicationInfo(owner, 0)).toString()
-            }.getOrNull()?.ifBlank { null } ?: owner.ifBlank { "کیبورد" }
-            val label = name.replace(Regex("[\\p{Cntrl}/\\\\:*?\"<>|\\u202A-\\u202E\\u2066-\\u2069]"), " ")
-                .trim().take(64)
-            val date = java.text.SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.ROOT).format(Date(now))
-            val folder = File(context.noBackupFilesDir, "media")
-            if (!folder.isDirectory && !folder.mkdirs()) throw java.io.IOException("No storage")
-            val file = File(folder, "${java.util.UUID.randomUUID()}.wav")
-            return KeyboardSession(file, "$label $date", owner, now, locked)
+        fun create(context: Context, owner: String, locked: Boolean, archive: Boolean = true): KeyboardSession {
+            val file = File(context.noBackupFilesDir, "media/${java.util.UUID.randomUUID()}.wav")
+            return KeyboardSession(file, owner, owner, System.currentTimeMillis(), locked, archive)
         }
     }
 }
@@ -88,7 +100,61 @@ internal class DictationSilence {
     }
 }
 
-/** Write from the audio thread, before inference. A pause or process death leaves a usable WAV. */
+/**
+ * PCM blocks are immutable once dispatched, so inference and archiving can share them.
+ * The mic never waits for disk. Reserve a slot for close, and fail only the archive if
+ * storage falls more than two minutes behind. Even then the recognizer keeps running.
+ */
+internal class KeyboardPcmWriter(private val context: Context, private val entry: KeyboardSession) {
+    private val blocks = ArrayBlockingQueue<ShortArray>(751)
+    private val checkpoint = ShortArray(0)
+    private val end = ShortArray(0)
+    private var started = false
+    @Volatile private var cancelled = false
+
+    fun append(pcm: ShortArray) {
+        if (entry.archiveFailed) return
+        if (!started) {
+            started = true
+            Thread({ write() }, "ime-audio-archive").start()
+        }
+        if (blocks.remainingCapacity() > 1) blocks.add(pcm)
+        else entry.archiveFailed = true
+    }
+
+    fun pause() {
+        if (started && blocks.remainingCapacity() > 1) blocks.add(checkpoint)
+    }
+
+    fun finish(discard: Boolean) {
+        cancelled = discard
+        if (!started) entry.archiveFinished.complete(Unit)
+        else blocks.offer(end)
+    }
+
+    private fun write() {
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            entry.prepareArchive(context)
+            KeyboardWav(entry).use { wav ->
+                while (!cancelled) {
+                    val block = blocks.take()
+                    if (block === end) break
+                    if (block === checkpoint) wav.checkpoint()
+                    else wav.append(block, 0, block.size)
+                }
+            }
+        } catch (_: Exception) {
+            entry.archiveFailed = true
+        } finally {
+            blocks.clear()
+            if (entry.savedFrames == 0L) entry.file.delete()
+            entry.archiveFinished.complete(Unit)
+        }
+    }
+}
+
+/** A pause or process death leaves a usable WAV. */
 internal class KeyboardWav(private val entry: KeyboardSession) : java.io.Closeable {
     private val bytes = ByteBuffer.allocate(16384).order(ByteOrder.LITTLE_ENDIAN)
     private val data = RandomAccessFile(entry.file, "rw")

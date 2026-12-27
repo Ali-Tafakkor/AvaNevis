@@ -146,15 +146,15 @@ internal class KeyboardRecorder(
         action = job?.action
         val paused = action == LiveCapture.Action.PAUSE
         val saving = action == LiveCapture.Action.SAVE
-        close.bind("بستن و ذخیره در تاریخچه", !saving)
+        close.bind(if (job?.keyboard?.archive == true) "بستن و ذخیره در تاریخچه" else "بستن", !saving)
         cancel.bind("حذف گفتار با تأیید", !saving)
         pause.bind(if (paused) "ادامهٔ گفتار" else "مکث", !saving)
         stop.bind("پایان گفتار و درج متن", !saving)
-        meter.contentDescription = when {
+        meter.contentDescription = tr(when {
             saving -> "در حال تکمیل متن"
             paused -> "مکث"
             else -> "دریافت صدا"
-        }
+        })
     }
 
     private inner class Action(private val code: String) : View(this@KeyboardRecorder.context) {
@@ -168,7 +168,7 @@ internal class KeyboardRecorder(
             setOnClickListener { press(code) }
         }
         fun bind(name: String, enabled: Boolean) {
-            contentDescription = name
+            contentDescription = tr(name)
             isEnabled = enabled
             alpha = if (enabled) 1f else .38f
             invalidate()

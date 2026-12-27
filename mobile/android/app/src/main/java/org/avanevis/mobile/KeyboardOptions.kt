@@ -39,7 +39,8 @@ internal class KeyboardOptions(context: Context) {
         (theme == 0 && (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES)
 
     companion object {
-        private val DEFAULTS = setOf("samsungNumbers", "lang_fa", "lang_en", "lang_ar", "nativeDigits",
+        private val DEFAULTS = setOf("samsungNumbers", "googleNumbers", "archiveDictation",
+            "lang_fa", "lang_en", "lang_ar", "nativeDigits",
             "haptics", "preview", "suggestions", "autoCaps", "doubleSpace", "glide")
     }
 }

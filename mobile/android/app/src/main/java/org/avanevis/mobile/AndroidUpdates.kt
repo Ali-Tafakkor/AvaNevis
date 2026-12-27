@@ -398,12 +398,12 @@ internal class AndroidUpdates private constructor(private val context: Context) 
             val notifications = context.getSystemService(NotificationManager::class.java)
             if (notifications.areNotificationsEnabled()) {
                 val channel = "avanevis-update"
-                notifications.createNotificationChannel(NotificationChannel(channel, "به‌روزرسانی آوانویس",
+                notifications.createNotificationChannel(NotificationChannel(channel, tr("به‌روزرسانی آوانویس"),
                     NotificationManager.IMPORTANCE_DEFAULT))
                 val pending = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE)
                 notifications.notify(27, Notification.Builder(context, channel)
-                    .setSmallIcon(R.drawable.avanevis_icon).setContentTitle("آوانویس به‌روز شد")
-                    .setContentText("برای باز کردن نسخهٔ جدید بزنید.").setContentIntent(pending).setAutoCancel(true).build())
+                    .setSmallIcon(R.drawable.avanevis_icon).setContentTitle(tr("آوانویس به‌روز شد"))
+                    .setContentText(tr("برای باز کردن نسخهٔ جدید بزنید.")).setContentIntent(pending).setAutoCancel(true).build())
             }
         }
     }

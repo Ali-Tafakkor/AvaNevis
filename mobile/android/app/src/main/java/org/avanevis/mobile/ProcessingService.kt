@@ -24,7 +24,7 @@ class ProcessingService : Service() {
         super.onCreate()
         store = AppStore.get(this)
         notifications = getSystemService(NotificationManager::class.java)
-        notifications.createNotificationChannel(NotificationChannel(CHANNEL_ID, "تبدیل آفلاین", NotificationManager.IMPORTANCE_LOW))
+        notifications.createNotificationChannel(NotificationChannel(CHANNEL_ID, tr("تبدیل آفلاین"), NotificationManager.IMPORTANCE_LOW))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -88,14 +88,14 @@ class ProcessingService : Service() {
         val progress = speaker?.percent ?: item?.progress ?: 0
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle(if (speaker == null) "آوانویس · در حال تبدیل" else "آوانویس · تفکیک گویندگان")
-            .setContentText(speaker?.label ?: item?.title ?: "در حال آماده‌سازی صدا")
+            .setContentTitle(tr(if (speaker == null) "آوانویس · در حال تبدیل" else "آوانویس · تفکیک گویندگان"))
+            .setContentText(speaker?.label?.let(::tr) ?: item?.title ?: tr("در حال آماده‌سازی صدا"))
             .setContentIntent(open)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setProgress(100, progress, progress == 0)
-            .addAction(Notification.Action.Builder(null, "لغو تبدیل", cancel).build())
+            .addAction(Notification.Action.Builder(null, tr("لغو تبدیل"), cancel).build())
             .build()
     }
 

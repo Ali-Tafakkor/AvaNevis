@@ -17,7 +17,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.text.format.Formatter
 import android.view.Gravity
 import android.view.View
@@ -46,6 +48,8 @@ class MainActivity : Activity() {
         TRANSCRIBE("تبدیل", MobileIcon.QUEUE),
         HISTORY("تاریخچه", MobileIcon.HISTORY),
         SETTINGS("تنظیمات", MobileIcon.SETTINGS),
+        KEYBOARD("کیبورد آوانویس", MobileIcon.MIC),
+        MODELS("مدل‌ها و زبان گفتار", MobileIcon.QUEUE),
         UPDATES("به‌روزرسانی", MobileIcon.DOWN)
     }
 
@@ -121,9 +125,12 @@ class MainActivity : Activity() {
     private val selectedHistory = linkedSetOf<String>()
     private var lastLayoutState: AppSnapshot? = null
     private var lastResult: ResultDetails? = null
+    private val subPages = setOf(Page.KEYBOARD, Page.MODELS, Page.UPDATES)
     private var page = Page.TRANSCRIBE
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        UiPrefs.read(this)
+        if (UiPrefs.light) setTheme(R.style.Theme_AvaLight)
         super.onCreate(savedInstanceState)
         style = MobileStyle(this)
         store = AppStore.get(applicationContext)
@@ -156,7 +163,7 @@ class MainActivity : Activity() {
         revealedLiveId = savedInstanceState?.getString("revealedLiveId")
         pageOffsets[page] = savedInstanceState?.getInt("pageOffset") ?: 0
         pendingKeyboardEnable = savedInstanceState?.getBoolean("pendingKeyboardEnable") == true
-        if (savedInstanceState == null && isKeyboardSettings(intent)) page = Page.SETTINGS
+        if (savedInstanceState == null && isKeyboardSettings(intent)) page = Page.KEYBOARD
         createShell()
         if (savedInstanceState == null && intent.action == KeyboardCaptureService.HISTORY) openKeyboardHistory()
         if (Build.VERSION.SDK_INT >= 33) {
@@ -167,9 +174,7 @@ class MainActivity : Activity() {
         val info = packageManager.getPackageInfo(packageName, 0)
         val settings = getPreferences(MODE_PRIVATE)
         val build = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
-        if (isKeyboardSettings(intent)) {
-            if (intent.action == VoiceKeyboard.OPTIONS || intent.component?.className == "$packageName.KeyboardSetup") keyboardOptions()
-        } else if (info.lastUpdateTime > info.firstInstallTime && settings.getLong("seenBuild", -1L) != build) {
+        if (!isKeyboardSettings(intent) && info.lastUpdateTime > info.firstInstallTime && settings.getLong("seenBuild", -1L) != build) {
             showWhatsNew()
             settings.edit().putLong("seenBuild", build).apply()
         }
@@ -191,7 +196,7 @@ class MainActivity : Activity() {
             pendingKeyboardEnable = false
             if (voiceEnabled() && microphoneGranted()) setVoiceActive(true)
             else toast("فعال‌سازی کامل نشد. تایپ صوتی خاموش است.")
-        } else if (page == Page.SETTINGS && detailId == null) {
+        } else if (page == Page.KEYBOARD && detailId == null) {
             pageOffsets[page] = scroll.scrollY
             render()
         }
@@ -230,9 +235,8 @@ class MainActivity : Activity() {
         if (intent.action == CaptureService.OPEN) navigate(Page.TRANSCRIBE)
         if (intent.action == KeyboardCaptureService.HISTORY) openKeyboardHistory()
         if (isKeyboardSettings(intent)) {
-            navigate(Page.SETTINGS)
+            navigate(Page.KEYBOARD)
             scroll.post { scroll.scrollTo(0, 0) }
-            if (intent.action != VoiceKeyboard.SETUP) keyboardOptions()
         }
         importShare(intent)
     }
@@ -277,7 +281,7 @@ class MainActivity : Activity() {
                 detailId = null
                 render()
             }
-            page == Page.UPDATES -> navigate(Page.SETTINGS)
+            page in subPages -> navigate(Page.SETTINGS)
             page == Page.HISTORY && selectingHistory -> finishHistorySelection()
             page != Page.TRANSCRIBE -> navigate(Page.TRANSCRIBE)
             else -> finish()
@@ -298,6 +302,17 @@ class MainActivity : Activity() {
                 View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
         }
 
+        window.decorView.layoutDirection = UiPrefs.direction
+        if (UiPrefs.light) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                window.insetsController?.setSystemBarsAppearance(mask, mask)
+            } else {
+                window.decorView.systemUiVisibility = window.decorView.systemUiVisibility or
+                    View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            }
+        }
         val root = style.column().apply { setBackgroundColor(MobileColors.background) }
         val body = style.column()
         val maxWidth = minOf(resources.displayMetrics.widthPixels, style.dp(700))
@@ -401,7 +416,7 @@ class MainActivity : Activity() {
         val newError = snapshot.error != null && snapshot.error != lastLayoutState?.error
         // Replacing a focused editor tears down its InputConnection and cancels dictation.
         // The store already rejects conflicting model operations while the mic is busy.
-        if (page == Page.SETTINGS && currentFocus is EditText &&
+        if (page == Page.KEYBOARD && currentFocus is EditText &&
             lastLayoutState?.copy(dictating = snapshot.dictating, dictationId = snapshot.dictationId,
                 history = snapshot.history) == layoutState(snapshot)) return
         pageOffsets[page] = if (newError) 0 else scroll.scrollY
@@ -447,7 +462,7 @@ class MainActivity : Activity() {
             navigator.visibility = View.GONE
             drawResult(details)
         } else {
-            if (page == Page.UPDATES) {
+            if (page in subPages) {
                 toolbar.addView(style.button("بازگشت به تنظیمات", ButtonStyle.PLAIN, MobileIcon.BACK) { goBack() })
                 navigator.visibility = View.GONE
             } else {
@@ -462,6 +477,8 @@ class MainActivity : Activity() {
                 Page.TRANSCRIBE -> drawQueue(snapshot)
                 Page.HISTORY -> drawHistory(snapshot)
                 Page.SETTINGS -> drawSettings(snapshot)
+                Page.KEYBOARD -> drawKeyboardSettings()
+                Page.MODELS -> drawModels(snapshot)
                 Page.UPDATES -> drawUpdates(snapshot)
             }
         }
@@ -491,7 +508,7 @@ class MainActivity : Activity() {
 
     private fun drawNavigation() {
         navigator.visibility = View.VISIBLE
-        Page.entries.filter { it != Page.UPDATES }.forEach { destination ->
+        Page.entries.filter { it !in subPages }.forEach { destination ->
             val selected = destination == page
             val color = if (selected) MobileColors.mint else MobileColors.muted
             val tab = style.button(destination.label, ButtonStyle.PLAIN) { navigate(destination) }.apply {
@@ -510,7 +527,7 @@ class MainActivity : Activity() {
     private fun drawQueue(snapshot: AppSnapshot) {
         updater.state.release?.let { release ->
             val banner = style.card()
-            banner.addView(style.text("نسخهٔ ${fa(release.version)} آوانویس آماده است", 16, emphasis = true))
+            banner.addView(style.text(trf("نسخهٔ {0} آوانویس آماده است", fa(release.version)), 16, emphasis = true))
             val download = updater.state.stage == AndroidUpdates.Stage.IDLE && !updater.state.checking
             banner.addView(style.button(if (download) "دانلود به‌روزرسانی" else "مشاهدهٔ به‌روزرسانی",
                 ButtonStyle.SECONDARY, MobileIcon.DOWN) {
@@ -523,7 +540,7 @@ class MainActivity : Activity() {
         drawHero(snapshot)
         drawLiveTranscript(snapshot.live, snapshot.liveResult)
         gap(23)
-        heading("صف تبدیل", if (snapshot.queue.isEmpty()) null else "${fa(snapshot.queue.size)} فایل")
+        heading("صف تبدیل", if (snapshot.queue.isEmpty()) null else trf("{0} فایل", fa(snapshot.queue.size)))
         gap(8)
         if (snapshot.queue.isEmpty()) {
             empty("صف خالی است", "فایل‌های اضافه‌شده و وضعیت تبدیل آن‌ها اینجا نمایش داده می‌شوند.", MobileIcon.FILE)
@@ -541,7 +558,7 @@ class MainActivity : Activity() {
         } else if (waiting > 0 || importing) {
             val label = when {
                 importing -> "در حال افزودن فایل‌ها"
-                !snapshot.model.ready -> "ابتدا مدل ${snapshot.speechModel.label} را دریافت کنید"
+                !snapshot.model.ready -> trf("ابتدا مدل {0} را دریافت کنید", tr(snapshot.speechModel.label))
                 else -> "شروع تبدیل"
             }
             controls.addView(style.button(label, ButtonStyle.PRIMARY, MobileIcon.PLAY,
@@ -564,7 +581,7 @@ class MainActivity : Activity() {
         val speakerDefault = snapshot.speakers.enabled.takeIf { snapshot.language == Language.PERSIAN && snapshot.speakers.ready }
         if (snapshot.language == Language.PERSIAN && !snapshot.speakers.ready && !snapshot.active &&
             snapshot.queue.any { it.status == JobStatus.WAITING && it.supportsSpeakerSeparation }) {
-            add(style.button("آماده‌سازی مدل تفکیک گویندگان", ButtonStyle.PLAIN, MobileIcon.SETTINGS) { navigate(Page.SETTINGS) })
+            add(style.button("آماده‌سازی مدل تفکیک گویندگان", ButtonStyle.PLAIN, MobileIcon.SETTINGS) { navigate(Page.MODELS) })
             gap(8)
         }
         snapshot.queue.forEachIndexed { index, item ->
@@ -586,7 +603,7 @@ class MainActivity : Activity() {
         val intro = style.column().apply { setPadding(style.dp(17), style.dp(15), style.dp(17), 0) }
         val headline = style.text("صدا به متن", 30, emphasis = true).apply { markHeading() }
         intro.addView(headline)
-        intro.addView(style.text("تبدیل فایل صوتی و ویدیویی با مدل ${snapshot.speechModel.label}", 14, MobileColors.muted))
+        intro.addView(style.text(trf("تبدیل فایل صوتی و ویدیویی با مدل {0}", tr(snapshot.speechModel.label)), 14, MobileColors.muted))
         hero.addView(intro)
 
         hero.addView(AvaWave(this), LinearLayout.LayoutParams(MATCH, style.dp(71)))
@@ -594,10 +611,10 @@ class MainActivity : Activity() {
         val actions = style.column().apply { setPadding(style.dp(14), 0, style.dp(14), style.dp(14)) }
         if (!snapshot.model.ready) {
             if (snapshot.model.downloading) {
-                modelProgress = progress(actions, "دریافت مدل ${snapshot.speechModel.label}", snapshot.model.progress)
+                modelProgress = progress(actions, trf("دریافت مدل {0}", tr(snapshot.speechModel.label)), snapshot.model.progress)
                 actions.addView(style.button("لغو دریافت مدل", ButtonStyle.PLAIN) { store.cancelDownload() })
             } else {
-                actions.addView(style.button("دریافت مدل ${snapshot.speechModel.label}", ButtonStyle.PRIMARY, MobileIcon.DOWN,
+                actions.addView(style.button(trf("دریافت مدل {0}", tr(snapshot.speechModel.label)), ButtonStyle.PRIMARY, MobileIcon.DOWN,
                     enabled = !snapshot.active && !snapshot.recording) { store.downloadModel() },
                     LinearLayout.LayoutParams(MATCH, WRAP))
             }
@@ -650,7 +667,7 @@ class MainActivity : Activity() {
             })
             actions.addView(status)
         }
-        actions.addView(style.button("زبان تبدیل   ·   ${snapshot.language.label}", ButtonStyle.PLAIN,
+        actions.addView(style.button(trf("زبان تبدیل   ·   {0}", tr(snapshot.language.label)), ButtonStyle.PLAIN,
             enabled = idle) { chooseLanguage(snapshot.language) })
         hero.addView(actions)
         add(hero)
@@ -690,7 +707,7 @@ class MainActivity : Activity() {
             card.addView(style.text(audio.microphone.label, 13, MobileColors.muted))
         }
         if (live == null && saved != null) {
-            card.addView(style.text(saved.title, 15, emphasis = true))
+            card.addView(style.text(saved.title, 15, emphasis = true, literal = true))
             card.addView(style.text(dates(saved.createdAt), 13, MobileColors.muted))
             card.addView(style.text(resultMetadata(saved), 13, MobileColors.muted))
         }
@@ -698,7 +715,7 @@ class MainActivity : Activity() {
         liveText = viewport
         val height = (resources.configuration.screenHeightDp * .34f).toInt().coerceIn(150, 320)
         card.addView(viewport, LinearLayout.LayoutParams(MATCH, style.dp(height)).apply { topMargin = style.dp(10) })
-        viewport.showText(live?.text?.ifBlank { "متن با شروع گفتار نمایش داده می‌شود." } ?: saved?.text.orEmpty(),
+        viewport.showText(live?.text?.ifBlank { tr("متن با شروع گفتار نمایش داده می‌شود.") } ?: saved?.text.orEmpty(),
             restore = true, position = liveScrollPosition)
         if (live == null && saved != null) {
             card.addView(style.button("مشاهدهٔ متن و صوت", ButtonStyle.PLAIN, MobileIcon.FILE) { openResult(saved.id) })
@@ -757,12 +774,12 @@ class MainActivity : Activity() {
             if (item.status == JobStatus.FAILED) MobileColors.warning else MobileColors.mint),
             LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = style.dp(7) })
         card.addView(top)
-        card.addView(style.text(saved?.title ?: item.title, 14, MobileColors.muted))
+        card.addView(style.text(saved?.title ?: item.title, 14, MobileColors.muted, literal = true))
         if (item.status == JobStatus.WAITING && item.supportsSpeakerSeparation && defaultSeparation != null) {
             val label = "تفکیک گویندگان این فایل"
             val toggle = Switch(this).apply {
-                text = label
-                contentDescription = "$label · ${item.title}"
+                text = tr(label)
+                contentDescription = "${tr(label)} · ${item.title}"
                 typeface = style.face()
                 setTextColor(MobileColors.text)
                 textSize = 13f
@@ -797,16 +814,16 @@ class MainActivity : Activity() {
             } else if (item.status == JobStatus.WAITING) {
                 val hasPrior = !active && queue.getOrNull(index - 1)?.status == JobStatus.WAITING
                 val hasNext = !active && queue.getOrNull(index + 1)?.status == JobStatus.WAITING
-                controls.addView(style.iconButton(MobileIcon.UP, "جابه‌جایی ${item.title} به بالا", hasPrior) { store.move(item.id, -1) })
-                controls.addView(style.iconButton(MobileIcon.DOWN, "جابه‌جایی ${item.title} به پایین", hasNext) { store.move(item.id, 1) })
+                controls.addView(style.iconButton(MobileIcon.UP, trf("جابه‌جایی {0} به بالا", item.title), hasPrior) { store.move(item.id, -1) })
+                controls.addView(style.iconButton(MobileIcon.DOWN, trf("جابه‌جایی {0} به پایین", item.title), hasNext) { store.move(item.id, 1) })
             }
             if (item.text.isBlank() && item.kind != InputKind.FILE && item.source != null) {
-                controls.addView(style.iconButton(MobileIcon.DOWN, "ذخیره یا اشتراک‌گذاری صدای ${item.title}") {
+                controls.addView(style.iconButton(MobileIcon.DOWN, trf("ذخیره یا اشتراک‌گذاری صدای {0}", item.title)) {
                     recordingActions(item.source, item.title, item.kind)
                 })
             }
             controls.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-            if (!active) controls.addView(style.iconButton(MobileIcon.DELETE, "حذف ${item.title} از صف") { store.remove(item.id) })
+            if (!active) controls.addView(style.iconButton(MobileIcon.DELETE, trf("حذف {0} از صف", item.title)) { store.remove(item.id) })
             card.addView(controls, LinearLayout.LayoutParams(MATCH, WRAP))
             if (!active && item.source != null && item.status in setOf(JobStatus.FAILED, JobStatus.PARTIAL)) {
                 card.addView(style.button("تبدیل دوباره", ButtonStyle.PLAIN) { store.retry(item.id) })
@@ -819,7 +836,7 @@ class MainActivity : Activity() {
         modelProgress?.let { updateProgress(it, snapshot.model.progress) }
         for (item in snapshot.queue) jobProgress[item.id]?.let { updateProgress(it, item.progress) }
         snapshot.live?.let { state ->
-            val text = state.text.ifBlank { "متن با شروع گفتار نمایش داده می‌شود." }
+            val text = state.text.ifBlank { tr("متن با شروع گفتار نمایش داده می‌شود.") }
             liveText?.showText(text)
         }
     }
@@ -834,7 +851,7 @@ class MainActivity : Activity() {
             max = 100
             progressTintList = ColorStateList.valueOf(MobileColors.mint)
             progressBackgroundTintList = ColorStateList.valueOf(MobileColors.border)
-            contentDescription = name
+            contentDescription = tr(name)
         }
         parent.addView(indicator, LinearLayout.LayoutParams(MATCH, style.dp(7)).apply { topMargin = style.dp(5) })
         return ProgressViews(indicator, label).also { updateProgress(it, value) }
@@ -843,8 +860,8 @@ class MainActivity : Activity() {
     private fun updateProgress(views: ProgressViews, value: Int) {
         val progress = value.coerceIn(0, 100)
         if (views.bar.progress != progress) views.bar.progress = progress
-        val label = "${fa(progress)}٪"
-        if (views.label.text != label) views.label.text = label
+        val label = trf("{0}٪", fa(progress))
+        if (views.label.text != label) views.label.text = tr(label)
     }
 
     private fun openKeyboardHistory() = showHistorySection(HistorySection.KEYBOARD)
@@ -868,7 +885,7 @@ class MainActivity : Activity() {
         }
         val eligible = history.mapNotNull { it.id.takeUnless(busyIds::contains) }.toSet()
         val keyboard = historySection == HistorySection.KEYBOARD
-        heading("تاریخچه", "${fa(history.size)} متن")
+        heading("تاریخچه", trf("{0} متن", fa(history.size)))
         gap(8)
         val tabs = style.row().apply {
             background = style.shape(MobileColors.panel, 19, MobileColors.border)
@@ -882,7 +899,7 @@ class MainActivity : Activity() {
                 if (!current) showHistorySection(section)
             }.apply {
                 isSelected = current
-                contentDescription = if (section == HistorySection.KEYBOARD) "تاریخچهٔ تایپ صوتی کیبورد" else "تاریخچهٔ تبدیل‌ها"
+                contentDescription = tr(if (section == HistorySection.KEYBOARD) "تاریخچهٔ تایپ صوتی کیبورد" else "تاریخچهٔ تبدیل‌ها")
                 setPaddingRelative(style.dp(7), 0, style.dp(7), 0)
             }, LinearLayout.LayoutParams(0, WRAP, 1f))
         }
@@ -893,7 +910,7 @@ class MainActivity : Activity() {
         if (selectingHistory) {
             val delete = style.button("حذف انتخاب‌ها", ButtonStyle.SECONDARY, MobileIcon.DELETE, enabled = false) {
                 val ids = selectedHistory.toSet()
-                confirm("حذف از تاریخچه", "${fa(ids.size)} متن از این بخش حذف می‌شود. فایل‌های صوتی در فهرست ضبط‌ها می‌مانند.",
+                confirm("حذف از تاریخچه", trf("{0} متن از این بخش حذف می‌شود. فایل‌های صوتی در فهرست ضبط‌ها می‌مانند.", fa(ids.size)),
                     "حذف", destructive = true) {
                     if (store.deleteTranscripts(ids)) finishHistorySelection()
                     else toast("حذف انجام نشد. پس از پایان تبدیل دوباره تلاش کنید.")
@@ -917,12 +934,12 @@ class MainActivity : Activity() {
         } else {
             gap(10)
             if (files.isNotEmpty()) {
-                add(style.button("صداهای ضبط‌شده  ·  ${fa(files.size)}", ButtonStyle.SECONDARY, MobileIcon.SPEAKER) {
+                add(style.button(trf("صداهای ضبط‌شده  ·  {0}", fa(files.size)), ButtonStyle.SECONDARY, MobileIcon.SPEAKER) {
                     val dialog = popup("صداهای ضبط‌شده", MobileIcon.SPEAKER)
                     dialog.message("برای ذخیره یا اشتراک‌گذاری، یک ضبط را انتخاب کنید. ضبط‌های بدون متن هم اینجا هستند.")
                     for (file in files) {
                         val size = store.recordingBytes(file)?.let { fa(Formatter.formatShortFileSize(this, it)) }.orEmpty()
-                        dialog.choice("${file.audioTitle}\n${file.kind.label}  ·  $size", MobileIcon.SPEAKER) {
+                        dialog.choice("${file.audioTitle}\n${tr(file.kind.label)}  ·  $size", MobileIcon.SPEAKER) {
                             recordingActions(file.source, file.audioTitle, file.kind)
                         }
                     }
@@ -936,7 +953,9 @@ class MainActivity : Activity() {
             if (keyboard && files.isNotEmpty()) empty("متنی در این بخش نیست",
                 "صداهای کیبورد را از «صداهای ضبط‌شده» باز کنید. می‌توانید آن‌ها را ذخیره یا ارسال کنید.", MobileIcon.SPEAKER)
             else if (keyboard) empty("هنوز تایپ صوتی ذخیره نشده است",
-                "با میکروفون کیبورد آوانویس صحبت کنید. هر متن با نام برنامه، تاریخ و ساعت ذخیره می‌شود.", MobileIcon.MIC)
+                if (KeyboardOptions(this).flag("archiveDictation"))
+                    "با میکروفون کیبورد آوانویس صحبت کنید. هر متن با نام برنامه، تاریخ و ساعت ذخیره می‌شود."
+                else "ذخیرهٔ دیکته در تنظیمات کیبورد خاموش است.", MobileIcon.MIC)
             else empty("هنوز متنی ذخیره نشده است", "نتیجهٔ کامل یا بخش آمادهٔ تبدیل ناتمام، خودکار اینجا ذخیره می‌شود.", MobileIcon.HISTORY)
             return
         }
@@ -949,7 +968,7 @@ class MainActivity : Activity() {
             val top = style.row()
             if (selection != null) {
                 val check = CheckBox(this).apply {
-                    contentDescription = "انتخاب ${record.title}"
+                    contentDescription = trf("انتخاب {0}", record.title)
                     minHeight = style.dp(48)
                     minWidth = style.dp(48)
                     buttonTintList = ColorStateList.valueOf(MobileColors.mint)
@@ -964,9 +983,9 @@ class MainActivity : Activity() {
             else if (record.partial) top.addView(style.status("متن ناتمام", MobileColors.warning))
             card.addView(top)
             card.addView(style.text(dates(record.createdAt), 13, MobileColors.muted))
-            card.addView(style.text(record.title, 15, emphasis = true))
+            card.addView(style.text(record.title, 15, emphasis = true, literal = true))
             card.addView(style.text(resultMetadata(record), 13, MobileColors.muted))
-            card.addView(style.text(record.text, 14, MobileColors.muted).apply {
+            card.addView(style.text(record.text, 14, MobileColors.muted, literal = true).apply {
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
             })
@@ -996,7 +1015,7 @@ class MainActivity : Activity() {
         val proceed = dialog.primary("ادامه", enabled = false) {
             dialog.dismiss()
             confirm("حذف صدای ضبط‌شده",
-                "${fa(selected.size)} فایل ضبط‌شده از فضای آوانویس پاک می‌شود. متن‌ها در تاریخچه می‌مانند.",
+                trf("{0} فایل ضبط‌شده از فضای آوانویس پاک می‌شود. متن‌ها در تاریخچه می‌مانند.", fa(selected.size)),
                 "حذف فایل‌ها", destructive = true) {
                 if (store.deleteRecordings(selected)) {
                     // A recording may have neither a queue entry nor a transcript to trigger a redraw.
@@ -1021,7 +1040,7 @@ class MainActivity : Activity() {
             store.keyboardCapture?.let { store.finishKeyboard(it, partial = true) }
         }
         voicePreferences.edit().putBoolean(VOICE_ACTIVE, active).apply()
-        if (page == Page.SETTINGS && detailId == null) {
+        if (page == Page.KEYBOARD && detailId == null) {
             pageOffsets[page] = scroll.scrollY
             render()
         }
@@ -1031,7 +1050,7 @@ class MainActivity : Activity() {
         when {
             !microphoneGranted() -> requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), VOICE_PERMISSION)
             !voiceEnabled() -> confirm("افزودن کیبورد آوانویس",
-                "در فهرست صفحه‌کلیدهای اندروید، «کیبورد آوانویس» را روشن کنید و به برنامه برگردید. صدا و گفتار با نام برنامه و زمان در تاریخچهٔ خصوصی گوشی ذخیره می‌شوند.",
+                "در فهرست صفحه‌کلیدهای اندروید، «کیبورد آوانویس» را روشن کنید و به برنامه برگردید.",
                 "فهرست صفحه‌کلیدها") {
                 pendingKeyboardEnable = true
                 if (!openKeyboardSettings(Settings.ACTION_INPUT_METHOD_SETTINGS)) pendingKeyboardEnable = false
@@ -1048,100 +1067,137 @@ class MainActivity : Activity() {
         false
     }
 
-    private fun keyboardStyleTitle() = "شخصی‌سازی کیبورد  ·  " +
+    private fun keyboardStyleTitle() = tr("چیدمان و ظاهر") + "  ·  " +
         if (KeyboardOptions(this).skin == KeyboardSkin.GOOGLE) "Gboard" else "Samsung"
 
-    private fun voiceSettings(): LinearLayout = style.card().apply {
+    private fun switchRow(title: String, on: Boolean, change: (Boolean) -> Unit = {}) =
+        Switch(this).apply {
+            text = tr(title)
+            typeface = style.face(true)
+            textSize = 14f
+            minHeight = style.dp(50)
+            switchPadding = style.dp(10)
+            setTextColor(MobileColors.text)
+            isChecked = on
+            setOnClickListener { change(isChecked) }
+        }
+
+    private fun drawKeyboardSettings() {
+        val options = KeyboardOptions(this)
         val systemEnabled = voiceEnabled()
         val selected = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) == voiceId()
-        val header = style.row()
-        header.addView(style.text("کیبورد آوانویس", 19, emphasis = true), LinearLayout.LayoutParams(0, WRAP, 1f))
-        header.addView(style.status(when {
-            selected -> "پیش‌فرض"
-            systemEnabled -> "فعال"
-            else -> "اختیاری"
-        }))
-        addView(header)
-        addView(style.text("برای تایپ عادی به مجوز میکروفون و دسترس‌پذیری نیازی نیست. کیبورد فعلی‌تان را هم می‌توانید روشن نگه دارید.", 13, MobileColors.muted))
-        with(style) { space(9) }
-        addView(style.button(if (systemEnabled) "انتخاب کیبورد" else "فعال‌سازی در اندروید", ButtonStyle.PRIMARY) {
-            if (systemEnabled) getSystemService(android.view.inputmethod.InputMethodManager::class.java).showInputMethodPicker()
-            else confirm("فعال‌سازی کیبورد", "در صفحهٔ بعد، «کیبورد آوانویس» را روشن کنید. سپس به اینجا برگردید و «انتخاب کیبورد» را بزنید.", "باز کردن تنظیمات") {
-                openKeyboardSettings(Settings.ACTION_INPUT_METHOD_SETTINGS)
-            }
-        })
-        with(style) { space(7) }
-        addView(style.button(keyboardStyleTitle(), ButtonStyle.SECONDARY, MobileIcon.SETTINGS) {
-            keyboardOptions()
-        }.also { keyboardStyleButton = it })
-        with(style) { space(9) }
-        addView(Switch(this@MainActivity).apply {
-            text = "تایپ صوتی در کیبورد"
-            typeface = style.face(true)
-            textSize = 15f
-            minHeight = style.dp(48)
-            setTextColor(MobileColors.text)
-            isChecked = voiceActive() && systemEnabled && microphoneGranted()
-            setOnClickListener {
-                if (isChecked) {
-                    isChecked = false
-                    enableVoice()
-                } else setVoiceActive(false)
-            }
-        }, LinearLayout.LayoutParams(MATCH, WRAP))
-        addView(style.text("در کادرهای عادی، گفتار و صدای کیبورد با نام برنامه و زمان در تاریخچهٔ همین گوشی ذخیره می‌شود. کلیدهایی که می‌زنید و متن قبلی کادر در این تاریخچه ثبت نمی‌شوند.", 13, MobileColors.muted))
-        if (voiceActive() && systemEnabled && microphoneGranted()) {
-            if (KeyboardCaptureService.canNotify(this@MainActivity)) {
-                addView(Switch(this@MainActivity).apply {
-                    text = "ادامهٔ ضبط هنگام قفل صفحه"
-                    typeface = style.face(true)
-                    textSize = 14f
-                    minHeight = style.dp(48)
-                    setTextColor(MobileColors.text)
-                    isChecked = voicePreferences.getBoolean("backgroundVoice", true)
-                    setOnCheckedChangeListener { _, enabled ->
-                        voicePreferences.edit().putBoolean("backgroundVoice", enabled).apply()
-                        if (!enabled) store.keyboardCapture?.let { store.finishKeyboard(it, partial = true) }
-                    }
-                }, LinearLayout.LayoutParams(MATCH, WRAP))
-                addView(style.text("با قفل شدن گوشی، ضبط تا ۱۰ ثانیه سکوت ادامه دارد. از اعلان هم می‌توانید ضبط را تمام کنید.", 13, MobileColors.muted))
-            } else {
-                addView(style.button("فعال‌سازی اعلان برای ضبط هنگام قفل", ButtonStyle.SECONDARY) {
-                    if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-                        !getPreferences(MODE_PRIVATE).getBoolean("askedKeyboardNotification", false)) {
-                        getPreferences(MODE_PRIVATE).edit().putBoolean("askedKeyboardNotification", true).apply()
-                        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), SHOW_STATUS)
-                    } else runCatching {
-                        startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
-                    }.onFailure { toast("اعلان‌های آوانویس را در تنظیمات گوشی روشن کنید.") }
-                })
-            }
-        }
-        if (systemEnabled) {
+        val setup = style.card()
+        with(setup) {
+            val header = style.row()
+            header.addView(style.text("کیبورد آوانویس", 19, emphasis = true), LinearLayout.LayoutParams(0, WRAP, 1f))
+            header.addView(style.status(when {
+                selected -> "پیش‌فرض"
+                systemEnabled -> "فعال"
+                else -> "اختیاری"
+            }))
+            addView(header)
+            addView(style.text("برای تایپ عادی به مجوز میکروفون و دسترس‌پذیری نیازی نیست. کیبورد فعلی‌تان را هم می‌توانید روشن نگه دارید.", 13, MobileColors.muted))
+            with(style) { space(9) }
+            addView(style.button(if (systemEnabled) "انتخاب کیبورد" else "فعال‌سازی در اندروید", ButtonStyle.PRIMARY) {
+                if (systemEnabled) getSystemService(android.view.inputmethod.InputMethodManager::class.java).showInputMethodPicker()
+                else confirm("فعال‌سازی کیبورد", "در صفحهٔ بعد، «کیبورد آوانویس» را روشن کنید. سپس به اینجا برگردید و «انتخاب کیبورد» را بزنید.", "باز کردن تنظیمات") {
+                    openKeyboardSettings(Settings.ACTION_INPUT_METHOD_SETTINGS)
+                }
+            })
             if (selected) {
-                with(style) { space(8) }
+                with(style) { space(9) }
                 addView(style.editor(placeholder = "اینجا کیبورد را امتحان کنید").apply {
                     isSaveEnabled = false
                     imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
                 })
             }
-            if (voiceActive() && microphoneGranted() && Build.VERSION.SDK_INT >= 30) {
-                addView(style.button("میانبر روی کیبوردهای دیگر", ButtonStyle.PLAIN, MobileIcon.MIC) {
-                    confirm("میانبر اختیاری", getString(R.string.shortcut_description) +
-                        " برای روشن یا خاموش کردن، «میانبر تایپ صوتی آوانویس» را در دسترس‌پذیری انتخاب کنید.", "باز کردن تنظیمات") {
-                        openKeyboardSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                    }
+        }
+        add(setup)
+        gap(12)
+        val speech = style.card()
+        with(speech) {
+            addView(style.text("دیکته و حریم خصوصی", 17, emphasis = true))
+            val enabled = voiceActive() && systemEnabled && microphoneGranted()
+            addView(switchRow("تایپ صوتی در کیبورد", enabled).apply {
+                // The permission and setup flow must finish before the switch stays on.
+                setOnClickListener {
+                    if (isChecked) {
+                        isChecked = false
+                        enableVoice()
+                    } else setVoiceActive(false)
+                }
+            }, LinearLayout.LayoutParams(MATCH, WRAP))
+            addView(switchRow("ذخیرهٔ صدا و متن دیکته", options.flag("archiveDictation")) { on ->
+                options.setFlag("archiveDictation", on)
+            }, LinearLayout.LayoutParams(MATCH, WRAP))
+            addView(style.text("این انتخاب از دیکتهٔ بعدی اعمال می‌شود. با خاموش کردن آن، صدا و متن جدید در تاریخچه نمی‌مانند. موارد قبلی حذف نمی‌شوند.", 13, MobileColors.muted))
+            if (voiceActive() && systemEnabled && microphoneGranted()) {
+                if (KeyboardCaptureService.canNotify(this@MainActivity)) {
+                    addView(Switch(this@MainActivity).apply {
+                        text = tr("ادامهٔ ضبط هنگام قفل صفحه")
+                        typeface = style.face(true)
+                        textSize = 14f
+                        minHeight = style.dp(48)
+                        setTextColor(MobileColors.text)
+                        isChecked = voicePreferences.getBoolean("backgroundVoice", true)
+                        setOnCheckedChangeListener { _, enabled ->
+                            voicePreferences.edit().putBoolean("backgroundVoice", enabled).apply()
+                            if (!enabled) store.keyboardCapture?.let { store.finishKeyboard(it, partial = true) }
+                        }
+                    }, LinearLayout.LayoutParams(MATCH, WRAP))
+                    addView(style.text("با قفل شدن گوشی، ضبط تا ۱۰ ثانیه سکوت ادامه دارد. از اعلان هم می‌توانید ضبط را تمام کنید.", 13, MobileColors.muted))
+                } else {
+                    addView(style.button("فعال‌سازی اعلان برای ضبط هنگام قفل", ButtonStyle.SECONDARY) {
+                        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+                            !getPreferences(MODE_PRIVATE).getBoolean("askedKeyboardNotification", false)) {
+                            getPreferences(MODE_PRIVATE).edit().putBoolean("askedKeyboardNotification", true).apply()
+                            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), SHOW_STATUS)
+                        } else runCatching {
+                            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                        }.onFailure { toast("اعلان‌های آوانویس را در تنظیمات گوشی روشن کنید.") }
+                    })
+                }
+            }
+        }
+        add(speech)
+        gap(12)
+        val typing = style.card()
+        with(typing) {
+            addView(style.text("شخصی‌سازی کیبورد", 17, emphasis = true))
+            with(style) { space(9) }
+            addView(style.button(keyboardStyleTitle(), ButtonStyle.SECONDARY, MobileIcon.SETTINGS) {
+                keyboardOptions()
+            }.also { keyboardStyleButton = it })
+            with(style) { space(7) }
+            addView(style.button("زبان‌ها و تایپ", ButtonStyle.SECONDARY, MobileIcon.EDIT) { keyboardOptions(true) })
+            with(style) { space(10) }
+            addView(style.text("میانبرهای ردیف اعداد", 14, MobileColors.mint, true))
+            addView(style.text("کلید را نگه دارید. ۱ برای صفحهٔ اعداد، ۷ برای انتخاب همه، ۸ برای کپی همه و ۹ برای چسباندن.", 13, MobileColors.muted))
+        }
+        add(typing)
+        if (systemEnabled) {
+            gap(12)
+            val system = style.card()
+            with(system) {
+                if (voiceActive() && microphoneGranted() && Build.VERSION.SDK_INT >= 30) {
+                    addView(style.button("میانبر روی کیبوردهای دیگر", ButtonStyle.PLAIN, MobileIcon.MIC) {
+                        confirm("میانبر اختیاری", tr(shortcutDescription) + " " +
+                            tr("برای روشن یا خاموش کردن، «میانبر تایپ صوتی آوانویس» را در دسترس‌پذیری انتخاب کنید."), "باز کردن تنظیمات") {
+                            openKeyboardSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                        }
+                    })
+                }
+                addView(style.button("مدیریت صفحه‌کلیدهای اندروید", ButtonStyle.PLAIN) {
+                    openKeyboardSettings(Settings.ACTION_INPUT_METHOD_SETTINGS)
                 })
             }
-            addView(style.button("مدیریت صفحه‌کلیدهای اندروید", ButtonStyle.PLAIN) {
-                openKeyboardSettings(Settings.ACTION_INPUT_METHOD_SETTINGS)
-            })
+            add(system)
         }
     }
 
-    private fun keyboardOptions() {
+    private fun keyboardOptions(typing: Boolean = false) {
         val options = KeyboardOptions(this)
-        val dialog = popup("شخصی‌سازی کیبورد", MobileIcon.SETTINGS)
+        val dialog = popup(if (typing) "زبان‌ها و تایپ" else "چیدمان و ظاهر", MobileIcon.SETTINGS)
         fun section(title: String) {
             with(style) { dialog.body.space(10) }
             dialog.body.addView(style.text(title, 15, emphasis = true))
@@ -1175,59 +1231,62 @@ class MainActivity : Activity() {
             box.setOnCheckedChangeListener { _, checked -> options.setFlag(key, checked) }
             return box
         }
-        dialog.message("چیدمان آشنا را انتخاب کنید. تنظیمات بلافاصله ذخیره می‌شوند.")
-        lateinit var numbers: CheckBox
-        section("سبک کلیدها")
-        choices(listOf("Gboard", "Samsung"), options.skin.ordinal) {
-            options.skin = KeyboardSkin.entries[it]
-            numbers.isChecked = options.numbers
-        }
-        section("ظاهر")
-        choices(listOf("سیستم", "روشن", "تیره"), options.theme) { options.theme = it }
-        section("ارتفاع کلیدها")
-        choices(listOf("کوتاه", "معمولی", "بلند"), options.height + 1) { options.height = it - 1 }
-        section("جای کیبورد")
-        choices(listOf("چپ", "تمام عرض", "راست"), options.side + 1) { options.side = it - 1 }
-        option("کنتراست زیاد", "contrast")
-        section("زبان‌های کیبورد")
-        dialog.message("در سبک سامسونگ روی کلید فاصله به چپ یا راست بکشید. در سبک گوگل کرهٔ زمین را بزنید.")
-        for (language in Language.entries) {
-            val key = "lang_" + language.code
-            val check = dialog.selection(language.label)
-            check.isChecked = options.flag(key)
-            check.setOnCheckedChangeListener { _, checked ->
-                if (!checked && options.enabledLanguages.size <= 1) {
-                    check.isChecked = true
-                    toast("دست‌کم یک زبان را روشن بگذارید.")
-                } else {
-                    options.setFlag(key, checked)
-                    if (options.language !in options.enabledLanguages) options.language = options.enabledLanguages.first()
+        if (!typing) {
+            dialog.message("چیدمان آشنا را انتخاب کنید. تنظیمات بلافاصله ذخیره می‌شوند.")
+            lateinit var numbers: CheckBox
+            section("سبک کلیدها")
+            choices(listOf("Gboard", "Samsung"), options.skin.ordinal) {
+                options.skin = KeyboardSkin.entries[it]
+                numbers.isChecked = options.numbers
+            }
+            section("ظاهر")
+            choices(listOf("سیستم", "روشن", "تیره"), options.theme) { options.theme = it }
+            section("ارتفاع کلیدها")
+            choices(listOf("کوتاه", "معمولی", "بلند"), options.height + 1) { options.height = it - 1 }
+            section("جای کیبورد")
+            choices(listOf("چپ", "تمام عرض", "راست"), options.side + 1) { options.side = it - 1 }
+            option("کنتراست زیاد", "contrast")
+            numbers = dialog.selection("ردیف اعداد").apply {
+                isChecked = options.numbers
+                setOnCheckedChangeListener { _, checked -> options.setFlag(options.numberOption, checked) }
+            }
+        } else {
+            section("زبان‌های کیبورد")
+            dialog.message("در سبک سامسونگ روی کلید فاصله به چپ یا راست بکشید. در سبک گوگل کرهٔ زمین را بزنید.")
+            for (language in Language.entries) {
+                val key = "lang_" + language.code
+                val check = dialog.selection(language.label)
+                check.isChecked = options.flag(key)
+                check.setOnCheckedChangeListener { _, checked ->
+                    if (!checked && options.enabledLanguages.size <= 1) {
+                        check.isChecked = true
+                        toast("دست‌کم یک زبان را روشن بگذارید.")
+                    } else {
+                        options.setFlag(key, checked)
+                        if (options.language !in options.enabledLanguages) options.language = options.enabledLanguages.first()
+                    }
                 }
             }
-        }
-        section("تایپ")
-        numbers = dialog.selection("ردیف اعداد").apply {
-            isChecked = options.numbers
-            setOnCheckedChangeListener { _, checked -> options.setFlag(options.numberOption, checked) }
-        }
-        option("ارقام فارسی و عربی", "nativeDigits")
-        option("لرزش کلیدها", "haptics")
-        option("صدای کلیدها", "sound")
-        option("نمایش کلید لمس‌شده", "preview")
-        option("حرف بزرگ انگلیسی در آغاز جمله", "autoCaps")
-        option("نقطه با دو بار فاصله", "doubleSpace")
-        option("پیشنهاد واژه‌ها", "suggestions", "برای افزودن واژهٔ خودتان، پیشنهاد اول را نگه دارید.")
-        option("اصلاح خودکار", "correct", "با فاصله اعمال می‌شود. بلافاصله با پس‌بر بازگردانید.")
-        option("تایپ کشیدنی", "glide", "روی حروف بکشید و برای ثبت واژه و فاصله انگشت را بردارید. برای اتصال ادامهٔ واژه، نیم‌فاصله را بزنید.")
-        option("فقط تایپ صوتی", "voiceOnly", "وقتی تایپ صوتی روشن است، پنل کوچک گفتار را نشان می‌دهد و پس از درج متن به کیبورد قبلی برمی‌گردد.")
-        dialog.choice("پاک کردن واژه‌های شخصی", MobileIcon.DELETE) {
-            confirm("حذف واژه‌ها", "واژه‌هایی که به فرهنگ شخصی اضافه کرده‌اید پاک شوند؟", "پاک کردن", destructive = true) {
-                KeyboardLexicon(applicationContext).clearWords()
+            section("تایپ")
+            option("ارقام فارسی و عربی", "nativeDigits")
+            option("لرزش کلیدها", "haptics")
+            option("صدای کلیدها", "sound")
+            option("نمایش کلید لمس‌شده", "preview")
+            option("حرف بزرگ انگلیسی در آغاز جمله", "autoCaps")
+            option("نقطه با دو بار فاصله", "doubleSpace")
+            option("پیشنهاد واژه‌ها", "suggestions", "برای افزودن واژهٔ خودتان، پیشنهاد اول را نگه دارید.")
+            option("اصلاح خودکار", "correct", "با فاصله اعمال می‌شود. بلافاصله با پس‌بر بازگردانید.")
+            option("تایپ کشیدنی", "glide", "روی حروف بکشید و برای ثبت واژه و فاصله انگشت را بردارید. برای اتصال ادامهٔ واژه، نیم‌فاصله را بزنید.")
+            option("فقط تایپ صوتی", "voiceOnly", "وقتی تایپ صوتی روشن است، پنل کوچک گفتار را نشان می‌دهد و پس از درج متن به کیبورد قبلی برمی‌گردد.")
+            dialog.choice("پاک کردن واژه‌های شخصی", MobileIcon.DELETE) {
+                confirm("حذف واژه‌ها", "واژه‌هایی که به فرهنگ شخصی اضافه کرده‌اید پاک شوند؟", "پاک کردن", destructive = true) {
+                    KeyboardLexicon(applicationContext).clearWords()
+                }
             }
         }
         dialog.primary("انجام شد", onClick = dialog::dismiss)
         showDialog(dialog) {
-            if (!isDestroyed && !isFinishing && page == Page.SETTINGS) {
+            if (!isDestroyed && !isFinishing && page == Page.KEYBOARD) {
                 pageOffsets[page] = scroll.scrollY
                 render()
             }
@@ -1237,8 +1296,104 @@ class MainActivity : Activity() {
     private fun drawSettings(snapshot: AppSnapshot) {
         heading("تنظیمات")
         gap(10)
-        add(voiceSettings())
+        val appearance = style.card()
+        appearance.addView(style.text("نمایش و زبان", 18, emphasis = true))
+        fun options(label: String, names: List<String>, current: Int, select: (Int) -> Unit) {
+            with(style) { appearance.space(10) }
+            appearance.addView(style.text(label, 13, MobileColors.muted))
+            with(style) { appearance.space(4) }
+            val row = style.row()
+            names.forEachIndexed { index, name ->
+                val selected = index == current
+                val button = style.button(name, if (selected) ButtonStyle.PRIMARY else ButtonStyle.SECONDARY) {
+                    if (!selected) {
+                        select(index)
+                        recreate()
+                    }
+                }.apply {
+                    if (label == "زبان برنامه") text = name
+                    isSelected = selected
+                    setPadding(style.dp(3), style.dp(5), style.dp(3), style.dp(5))
+                    textSize = 14f
+                }
+                row.addView(button, LinearLayout.LayoutParams(0, WRAP, 1f).apply {
+                    if (index > 0) marginStart = style.dp(6)
+                })
+            }
+            appearance.addView(row)
+        }
+        options("تم برنامه", listOf("خودکار", "روشن", "تیره"), UiPrefs.theme) {
+            UiPrefs.save(this, mode = it)
+        }
+        val locales = listOf("fa", "en", "ar")
+        options("زبان برنامه", listOf("فارسی", "English", "العربية"), locales.indexOf(UiPrefs.language)) {
+            UiPrefs.save(this, locale = locales[it])
+        }
+        add(appearance)
         gap(12)
+        val tools = style.card()
+        fun setting(title: String, detail: String, icon: MobileIcon, target: Page) {
+            val row = style.row().apply {
+                background = style.touch(Color.TRANSPARENT, 14)
+                minimumHeight = style.dp(70)
+                setOnClickListener { navigate(target) }
+            }
+            row.addView(ImageView(this).apply {
+                background = style.shape(MobileColors.deepGreen, 13)
+                scaleType = ImageView.ScaleType.CENTER
+                setImageDrawable(style.glyph(icon, MobileColors.mint, 22))
+            }, LinearLayout.LayoutParams(style.dp(42), style.dp(42)))
+            val labels = style.column()
+            labels.addView(style.text(title, 16, emphasis = true))
+            labels.addView(style.text(detail, 13, MobileColors.muted))
+            row.addView(labels, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = style.dp(12) })
+            row.addView(ImageView(this).apply {
+                setImageDrawable(style.glyph(MobileIcon.BACK, MobileColors.muted))
+                rotation = 180f
+            })
+            tools.addView(row)
+        }
+        setting("کیبورد آوانویس", "تایپ، دیکته و ذخیرهٔ تاریخچه", MobileIcon.EDIT, Page.KEYBOARD)
+        tools.addView(View(this).apply { setBackgroundColor(MobileColors.border) }, LinearLayout.LayoutParams(MATCH, style.dp(1)))
+        setting("مدل‌ها و زبان گفتار", tr(snapshot.speechModel.label) + "  ·  " + tr(snapshot.language.label),
+            MobileIcon.MIC, Page.MODELS)
+        add(tools)
+        gap(12)
+        val actions = style.card()
+        actions.addView(style.text("راهنما و پشتیبانی", 17, emphasis = true))
+        val settingsActions = listOf(
+            "تازه‌های نسخه" to ::showWhatsNew,
+            "بررسی به‌روزرسانی" to { navigate(Page.UPDATES) },
+            "پیش‌نمایش گزارش فنی" to ::showReport,
+            "ارسال نظر و پیشنهاد" to ::showFeedback,
+            "راهنمای استفاده" to ::showGuide,
+        )
+        settingsActions.forEachIndexed { index, (label, action) ->
+            if (index != 0) actions.addView(View(this).apply { setBackgroundColor(MobileColors.border) }, LinearLayout.LayoutParams(MATCH, style.dp(1)))
+            actions.addView(style.button(label, ButtonStyle.PLAIN, onClick = action).apply {
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, style.glyph(MobileIcon.FORWARD, MobileColors.muted), null)
+                compoundDrawablePadding = style.dp(8)
+            })
+        }
+        add(actions)
+        gap(12)
+        val privacy = style.card()
+        privacy.addView(style.text("حریم خصوصی", 18, emphasis = true))
+        privacy.addView(style.text("بعد از دریافت مدل، تبدیل و ذخیرهٔ تاریخچه روی همین گوشی انجام می‌شود. فایل صوتی و متن برای پردازش به اینترنت ارسال نمی‌شوند.",
+            14, MobileColors.muted))
+        add(privacy)
+        gap(12)
+
+        val about = style.card()
+        about.addView(style.text("دربارهٔ آوانویس", 18, emphasis = true))
+        about.addView(style.text(trf("نسخهٔ {0} اندروید", fa(updater.version)), 14, MobileColors.muted))
+        add(about)
+    }
+
+    private fun drawModels(snapshot: AppSnapshot) {
+        heading("مدل‌ها و زبان گفتار")
+        gap(10)
         val modelIdle = !snapshot.active && !snapshot.recording && !snapshot.dictating &&
             snapshot.live == null && !snapshot.model.downloading && snapshot.speakers.installing == null
         val model = style.card()
@@ -1278,10 +1433,10 @@ class MainActivity : Activity() {
         with(style) { model.space(10) }
         when {
             snapshot.model.downloading -> {
-                modelProgress = progress(model, "دریافت مدل ${snapshot.speechModel.label}", snapshot.model.progress)
+                modelProgress = progress(model, trf("دریافت مدل {0}", tr(snapshot.speechModel.label)), snapshot.model.progress)
                 model.addView(style.button("لغو دریافت مدل", ButtonStyle.PLAIN) { store.cancelDownload() })
             }
-            !snapshot.model.ready -> model.addView(style.button("دریافت مدل ${snapshot.speechModel.label}", ButtonStyle.SECONDARY, MobileIcon.DOWN,
+            !snapshot.model.ready -> model.addView(style.button(trf("دریافت مدل {0}", tr(snapshot.speechModel.label)), ButtonStyle.SECONDARY, MobileIcon.DOWN,
                 enabled = modelIdle) { store.downloadModel() })
         }
         snapshot.model.error?.let { model.addView(style.text(it, 13, MobileColors.warning)) }
@@ -1292,33 +1447,6 @@ class MainActivity : Activity() {
         add(model)
         gap(12)
         drawSpeakerSettings(snapshot.speakers, modelIdle)
-        gap(12)
-
-        val actions = style.card()
-        val settingsActions = listOf(
-            "تازه‌های نسخه" to ::showWhatsNew,
-            "بررسی به‌روزرسانی" to { navigate(Page.UPDATES) },
-            "پیش‌نمایش گزارش فنی" to ::showReport,
-            "ارسال نظر و پیشنهاد" to ::showFeedback,
-            "راهنمای استفاده" to ::showGuide,
-        )
-        settingsActions.forEachIndexed { index, (label, action) ->
-            if (index != 0) with(style) { actions.space(8) }
-            actions.addView(style.button(label, ButtonStyle.SECONDARY, onClick = action))
-        }
-        add(actions)
-        gap(12)
-        val privacy = style.card()
-        privacy.addView(style.text("حریم خصوصی", 18, emphasis = true))
-        privacy.addView(style.text("بعد از دریافت مدل، تبدیل و ذخیرهٔ تاریخچه روی همین گوشی انجام می‌شود. فایل صوتی و متن برای پردازش به اینترنت ارسال نمی‌شوند.",
-            14, MobileColors.muted))
-        add(privacy)
-        gap(12)
-
-        val about = style.card()
-        about.addView(style.text("دربارهٔ آوانویس", 18, emphasis = true))
-        about.addView(style.text("نسخهٔ ${fa(updater.version)} اندروید", 14, MobileColors.muted))
-        add(about)
     }
 
     private fun drawSpeakerSettings(state: SpeakerStatus, idle: Boolean) {
@@ -1327,7 +1455,7 @@ class MainActivity : Activity() {
         card.addView(style.text("پس از تبدیل فایل فارسی، نوبت‌های گفت‌وگو با Nemotron و ERes2Net روی گوشی مشخص می‌شوند. تا هشت گوینده.", 14, MobileColors.muted))
         if (state.ready) {
             val toggle = Switch(this).apply {
-                text = "پیش‌فرض تفکیک فایل‌های فارسی"
+                text = tr("پیش‌فرض تفکیک فایل‌های فارسی")
                 typeface = getResources().getFont(R.font.vazirmatn)
                 setTextColor(MobileColors.text)
                 isChecked = state.enabled
@@ -1378,15 +1506,24 @@ class MainActivity : Activity() {
         heading("متن تبدیل‌شده")
         gap(7)
         val card = style.card()
-        card.addView(style.text(result.title, 18, emphasis = true))
+        val headline = style.row()
+        result.saved?.let { record ->
+            headline.addView(style.iconButton(MobileIcon.EDIT, "تغییر نام") {
+                val recording = store.savedRecordings().firstOrNull { it.id == result.id }
+                if (recording != null) showRecordingNames(recording, newRecording = false)
+                else renameResult(record, result.media != null)
+            })
+        }
+        headline.addView(style.text(result.title, 18, emphasis = true, literal = true),
+            LinearLayout.LayoutParams(0, WRAP, 1f))
+        card.addView(headline)
         val metadata = style.row()
-        metadata.addView(style.text(result.saved?.let { "${it.language.label}\n${dates(it.createdAt)}" }.orEmpty(),
+        metadata.addView(style.text(result.saved?.let { "${tr(it.language.label)}\n${dates(it.createdAt)}" }.orEmpty(),
             13, MobileColors.muted), LinearLayout.LayoutParams(0, WRAP, 1f))
         if (result.partial) metadata.addView(style.status("متن ناتمام", MobileColors.warning))
         card.addView(metadata)
         result.saved?.let {
             card.addView(style.text(resultMetadata(it), 13, MobileColors.muted))
-            card.addView(style.button("نام متن", ButtonStyle.PLAIN, MobileIcon.EDIT) { renameResult(it) })
         }
         with(style) { card.space(12) }
         val conversation = result.saved?.conversation
@@ -1403,35 +1540,36 @@ class MainActivity : Activity() {
             with(style) { card.space(8) }
         }
         val topActions = style.row()
-        addAction(topActions, "کپی متن", MobileIcon.COPY) { copy(if (showConversation) conversation!!.text(false) else result.text) }
+        result.media?.let { uri ->
+            addAction(topActions, "ذخیرهٔ صدا", MobileIcon.DOWN) {
+                chooseAudioFormat(uri, audioTitle(result), audioKind(result), AudioExport.Action.SAVE)
+            }
+        }
         addAction(topActions, "اشتراک‌گذاری", MobileIcon.SHARE) { chooseTextVersion(result, MobileIcon.SHARE, ::chooseShare) }
         card.addView(topActions)
         with(style) { card.space(7) }
         val more = style.row()
-        addAction(more, "خروجی فایل", MobileIcon.DOWN) { chooseTextVersion(result, MobileIcon.DOWN, ::chooseExport) }
+        addAction(more, "ذخیره متن", MobileIcon.DOWN) { chooseTextVersion(result, MobileIcon.DOWN, ::chooseExport) }
         if (result.saved != null && !showConversation) addAction(more, "ویرایش متن", MobileIcon.EDIT) { editResult(result.saved) }
         card.addView(more)
         add(card)
         gap(12)
         result.media?.let { uri ->
-            val preview = MediaPreview(this, uri, style)
+            val preview = MediaPreview(this, uri, style, audioTitle(result))
             mediaPreview = preview
             add(preview)
-            gap(12)
-            add(style.button("ذخیرهٔ صدا", ButtonStyle.SECONDARY, MobileIcon.DOWN) {
-                chooseAudioFormat(uri, audioTitle(result), audioKind(result), AudioExport.Action.SAVE)
-            })
-            store.savedRecordings().firstOrNull { it.id == result.id }?.let { recording ->
-                add(style.button("نام صوت و متن", ButtonStyle.PLAIN, MobileIcon.EDIT) {
-                    showRecordingNames(recording, newRecording = false)
-                })
-            }
             gap(10)
         }
+        add(style.button("کپی متن", ButtonStyle.SECONDARY, MobileIcon.COPY) {
+            copy(if (showConversation) conversation!!.text(false) else result.text)
+        })
+        gap(8)
         if (showConversation) drawConversation(result.id, requireNotNull(conversation))
         else add(style.card().apply {
-            addView(style.text(result.text, 17).apply {
-                if (result.saved?.language == Language.ENGLISH) gravity = Gravity.LEFT or Gravity.TOP
+            addView(style.text(result.text, 17, literal = true).apply {
+                layoutDirection = if (result.saved?.language == Language.ENGLISH)
+                    View.LAYOUT_DIRECTION_LTR else View.LAYOUT_DIRECTION_RTL
+                gravity = Gravity.START or Gravity.TOP
                 setTextIsSelectable(true)
                 setLineSpacing(style.dp(6).toFloat(), 1f)
             })
@@ -1483,7 +1621,7 @@ class MainActivity : Activity() {
         for (row in filtered.drop(conversationPage * 20).take(20)) {
             val card = style.card()
             val top = style.row()
-            top.addView(style.text(conversation.name(row.speaker), 16, MobileColors.mint, true),
+            top.addView(style.text(conversation.name(row.speaker), 16, MobileColors.mint, true, literal = true),
                 LinearLayout.LayoutParams(0, WRAP, 1f))
             top.addView(style.text(fa(speakerTime(row.start)), 13, MobileColors.muted).apply {
                 textDirection = View.TEXT_DIRECTION_LTR
@@ -1491,10 +1629,10 @@ class MainActivity : Activity() {
             card.addView(top)
             if (row.flags != 0 || row.reviewed) {
                 val reasons = listOf(1 to "هم‌پوشانی", 2 to "شباهت امتیازها", 4 to "اطمینان کم", 8 to "گویندهٔ نامشخص")
-                    .filter { row.flags and it.first != 0 }.joinToString(" · ") { it.second }
+                    .filter { row.flags and it.first != 0 }.joinToString(" · ") { tr(it.second) }
                 card.addView(style.text(if (row.reviewed) "بازبینی شد" else reasons, 12, MobileColors.warning))
             }
-            card.addView(style.text(row.text, 16).apply { setTextIsSelectable(true) })
+            card.addView(style.text(row.text, 16, literal = true).apply { setTextIsSelectable(true) })
             val buttons = style.row()
             if (player != null) addAction(buttons, "بازشنوی", MobileIcon.PLAY) { player.playFrom(row.start) }
             addAction(buttons, "ویرایش گفته", MobileIcon.EDIT) { editConversationRow(id, conversation, row) }
@@ -1508,7 +1646,7 @@ class MainActivity : Activity() {
                 conversationPage--
                 render()
             })
-            pager.addView(style.text("${fa(conversationPage + 1)} از ${fa(lastPage + 1)}", 14, MobileColors.muted).apply {
+            pager.addView(style.text(trf("{0} از {1}", fa(conversationPage + 1), fa(lastPage + 1)), 14, MobileColors.muted).apply {
                 gravity = Gravity.CENTER
             }, LinearLayout.LayoutParams(0, WRAP, 1f))
             pager.addView(style.button("بعدی", ButtonStyle.SECONDARY, enabled = conversationPage < lastPage) {
@@ -1539,11 +1677,11 @@ class MainActivity : Activity() {
         val choices = conversation.visibleSpeakers().map { it as Int? } + listOf(null)
         val index = choices.indexOf(conversation.speaker(row.speaker)).coerceAtLeast(0)
         val picker = android.widget.Spinner(this)
-        picker.contentDescription = "گویندهٔ گفته"
+        picker.contentDescription = tr("گویندهٔ گفته")
         picker.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, choices.map(conversation::name))
         picker.setSelection(index)
         dialog.body.addView(picker, LinearLayout.LayoutParams(MATCH, style.dp(48)))
-        val entry = style.editor(row.text, lines = 4).apply { contentDescription = "متن گفته" }
+        val entry = style.editor(row.text, lines = 4).apply { contentDescription = tr("متن گفته") }
         dialog.body.addView(entry)
         val reviewed = dialog.selection("بازبینی شد").apply { isChecked = row.reviewed }
         val error = dialog.formError()
@@ -1568,16 +1706,16 @@ class MainActivity : Activity() {
         val dialog = popup("مدیریت گویندگان", MobileIcon.EDIT)
         val keys = conversation.visibleSpeakers()
         keys.forEach { speaker ->
-            dialog.choice("تغییر نام ${conversation.name(speaker)}", MobileIcon.EDIT) {
+            dialog.choice(trf("تغییر نام {0}", conversation.name(speaker)), MobileIcon.EDIT) {
                 val rename = popup("نام گوینده", MobileIcon.EDIT)
-                val entry = style.editor(conversation.name(speaker)).apply { contentDescription = "نام گوینده" }
+                val entry = style.editor(conversation.name(speaker)).apply { contentDescription = tr("نام گوینده") }
                 rename.body.addView(entry)
                 val error = rename.formError()
                 rename.primary("ذخیره") {
                     val name = entry.text.toString().trim()
                     if (name.length !in 1..100 || name.any(Char::isISOControl)) {
                         showFormError(error, "نام گوینده را در یک خط و حداکثر ۱۰۰ نویسه وارد کنید.")
-                    } else if (saveConversation(id, conversation, conversation.copy(speakers = conversation.speakers + (speaker to name)))) {
+                    } else if (name == conversation.name(speaker) || saveConversation(id, conversation, conversation.copy(speakers = conversation.speakers + (speaker to name)))) {
                         rename.dismiss()
                     }
                 }
@@ -1613,26 +1751,83 @@ class MainActivity : Activity() {
     }
 
     private fun resultMetadata(record: Transcript): String = buildString {
-        append(record.modelLabel)
-        record.durationMillis?.let { append("   ·   مدت صوت ${duration(it)}") }
+        append(tr(record.modelLabel))
+        record.durationMillis?.let { append(trf("   ·   مدت صوت {0}", duration(it))) }
         record.elapsedMillis?.let {
             val label = when (record.kind) {
                 InputKind.KEYBOARD, InputKind.LIVE, InputKind.SYSTEM -> "مدت نشست"
                 else -> "زمان پردازش"
             }
-            append("   ·   $label ${duration(it)}")
+            append("   ·   ${tr(label)} ${duration(it)}")
         }
-        if (record.originalTitle != record.title) append("\nفایل اصلی   ·   ${record.originalTitle}")
+
     }
 
-    private fun renameResult(record: Transcript) {
+    private fun EditText.watchName(changed: (String) -> Unit) {
+        addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable) = changed(s.toString())
+        })
+    }
+
+    private fun nameFields(dialog: MobileDialog, audioTitle: String?, textTitle: String): Pair<EditText?, EditText> {
+        val names = ResultNames(audioTitle, textTitle)
+        fun field(label: String, value: String): EditText {
+            dialog.body.addView(style.text(label, 13, MobileColors.muted))
+            return style.editor(value).apply {
+                contentDescription = tr(label)
+                // A pasted filename may already contain an extension. Preserve IME spans
+                // for normal edits and let a user type dotted names such as meeting.v2.
+                val filenamePaste = android.text.InputFilter { source, start, end, dest, _, replaceEnd ->
+                    if (end - start < 2 || replaceEnd != dest.length) null else {
+                        val input = source.subSequence(start, end).toString()
+                        ResultNames.stem(input).takeIf { it != input }
+                    }
+                }
+                filters = arrayOf(filenamePaste, android.text.InputFilter.LengthFilter(100))
+                setOnFocusChangeListener { _, focused ->
+                    if (!focused) {
+                        val current = text.toString()
+                        val baseName = ResultNames.stem(current)
+                        if (baseName != current) setText(baseName)
+                    }
+                }
+            }
+        }
+        val audio = names.audio?.let { stem ->
+            val editor = field("نام فایل صوتی", stem)
+            // Keep the export suffix visible and out of the editable text, even in RTL.
+            val row = style.row().apply {
+                background = editor.background
+                editor.background = null
+                addView(editor, LinearLayout.LayoutParams(0, WRAP, 1f))
+                addView(style.text(".mp3", 14, MobileColors.mint, literal = true).apply {
+                    textDirection = View.TEXT_DIRECTION_LTR
+                    setPaddingRelative(0, 0, style.dp(12), 0)
+                })
+            }
+            dialog.body.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
+            with(style) { dialog.body.space(10) }
+            editor
+        }
+        val transcript = field("نام متن تبدیل‌شده", names.transcript)
+        dialog.body.addView(transcript, LinearLayout.LayoutParams(MATCH, WRAP))
+        if (audio != null) {
+            transcript.watchName(names::transcriptChanged)
+            audio.watchName { value ->
+                names.audioChanged(value)?.let { if (it != transcript.text.toString()) transcript.setText(it) }
+            }
+        }
+        return audio to transcript
+    }
+
+    private fun renameResult(record: Transcript, hasAudio: Boolean = false) {
         val dialog = popup("نام نتیجه", MobileIcon.EDIT)
-        val entry = style.editor(record.title.takeIf { it != record.originalTitle }.orEmpty(), record.originalTitle)
-        entry.contentDescription = "نام نتیجه"
-        dialog.body.addView(entry)
+        val (audio, entry) = nameFields(dialog, record.originalTitle.takeIf { hasAudio }, record.title)
         val error = dialog.formError()
         dialog.primary("ذخیره") {
-            if (store.renameTranscript(record.id, entry.text.toString())) dialog.dismiss()
+            if (store.renameTranscript(record.id, entry.text.toString(), audio?.text?.toString())) dialog.dismiss()
             else showFormError(error, "نام نتیجه ذخیره نشد. نام حداکثر ۱۰۰ نویسه باشد.")
         }
         dialog.secondary("لغو")
@@ -1642,7 +1837,7 @@ class MainActivity : Activity() {
     private fun editResult(record: Transcript) {
         val dialog = popup("ویرایش متن", MobileIcon.EDIT)
         val entry = style.editor(record.text, lines = 4).apply {
-            contentDescription = "متن تبدیل‌شده"
+            contentDescription = tr("متن تبدیل‌شده")
             layoutDirection = if (record.language == Language.ENGLISH) View.LAYOUT_DIRECTION_LTR else View.LAYOUT_DIRECTION_RTL
         }
         dialog.body.addView(entry)
@@ -1661,7 +1856,7 @@ class MainActivity : Activity() {
     }
 
     private fun copy(text: String) {
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("آوانویس", text))
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(tr("آوانویس"), text))
         if (Build.VERSION.SDK_INT <= 32) toast("متن کپی شد.")
     }
 
@@ -1697,8 +1892,8 @@ class MainActivity : Activity() {
         appendLine()
         appendLine(result.text)
         appendLine()
-        appendLine("فایل صوتی: ${audioTitle(result)}")
-        append("تبدیل‌شده با آوانویس")
+        appendLine(trf("فایل صوتی: {0}", audioTitle(result)))
+        append(tr("تبدیل‌شده با آوانویس"))
     }
 
     private fun shareText(result: ResultDetails) {
@@ -1706,7 +1901,7 @@ class MainActivity : Activity() {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, result.title)
             putExtra(Intent.EXTRA_TEXT, structuredText(result))
-        }, "اشتراک‌گذاری متن"))
+        }, tr("اشتراک‌گذاری متن")))
     }
 
     private fun audioKind(result: ResultDetails) = result.saved?.kind
@@ -1714,8 +1909,8 @@ class MainActivity : Activity() {
 
     private fun recordingActions(source: Uri, name: String, kind: InputKind) {
         val dialog = popup("فایل ضبط‌شده", MobileIcon.SPEAKER)
-        dialog.message(name)
-        val keyboardPlayer = if (kind == InputKind.KEYBOARD) MediaPreview(this, source, style) else null
+        dialog.body.addView(style.text(name, 14, MobileColors.muted, literal = true))
+        val keyboardPlayer = if (kind == InputKind.KEYBOARD) MediaPreview(this, source, style, name) else null
         if (keyboardPlayer != null) {
             with(style) { dialog.body.space(8) }
             dialog.body.addView(keyboardPlayer)
@@ -1753,8 +1948,8 @@ class MainActivity : Activity() {
         val original = AudioExport.original(this, source, name) ?: return start(false)
         val format = original.lastPathSegment!!.substringAfterLast('.').uppercase()
         val dialog = popup("قالب فایل صوتی", MobileIcon.SPEAKER)
-        dialog.choice("MP3  ·  حجم کمتر", MobileIcon.SPEAKER) { start(false) }
-        dialog.choice("فایل اصلی $format  ·  بدون تبدیل", MobileIcon.FILE) { start(true) }
+        dialog.choice("حجم کمتر  ·  \u2066MP3\u2069", MobileIcon.SPEAKER) { start(false) }
+        dialog.choice(trf("فایل اصلی {0}  ·  بدون تبدیل", "\u2066$format\u2069"), MobileIcon.FILE) { start(true) }
         dialog.secondary("بستن")
         showDialog(dialog)
     }
@@ -1787,11 +1982,11 @@ class MainActivity : Activity() {
         val dialog = popup("خروجی صدا", MobileIcon.SPEAKER)
         dialog.message(message)
         val label = output.format.uppercase()
-        dialog.choice("ذخیرهٔ $label", MobileIcon.DOWN) {
+        dialog.choice(trf("ذخیرهٔ {0}", tr(label)), MobileIcon.DOWN) {
             openAudio(output.copy(action = AudioExport.Action.SAVE, text = null))
         }
         val share = if (output.text == null) AudioExport.Action.SHARE else AudioExport.Action.SHARE_TEXT
-        val shareLabel = if (output.text == null) "اشتراک‌گذاری $label" else "اشتراک‌گذاری متن و $label"
+        val shareLabel = if (output.text == null) trf("اشتراک‌گذاری {0}", tr(label)) else trf("اشتراک‌گذاری متن و {0}", tr(label))
         dialog.choice(shareLabel, MobileIcon.SHARE) { openAudio(output.copy(action = share)) }
         dialog.secondary("بستن")
         showDialog(dialog)
@@ -1811,7 +2006,7 @@ class MainActivity : Activity() {
                 }, WRITE_AUDIO)
             } else {
                 val intent = AudioExport.shareIntent(output.uri, output.text, output.title)
-                startActivity(Intent.createChooser(intent, "اشتراک‌گذاری"))
+                startActivity(Intent.createChooser(intent, tr("اشتراک‌گذاری")))
             }
             diagnostics.audioExport(output.kind, output.action, output.format, if (save) "started" else "ready", "request")
         } catch (failure: Exception) {
@@ -1891,10 +2086,8 @@ class MainActivity : Activity() {
     }
 
     private fun fileTitle(result: ResultDetails): String {
-        val name = if (result.saved == null || (result.saved.kind == InputKind.FILE && result.saved.originalTitle == result.title))
-            result.title.substringBeforeLast('.')
-            else result.title
-        return safeFileName(if (result.separated) "${name.take(86)} - تفکیک گویندگان" else name)
+        val name = ResultNames.stem(result.title)
+        return safeFileName(if (result.separated) trf("{0} - تفکیک گویندگان", name.take(86)) else name)
     }
 
     private fun safeFileName(name: String) = name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
@@ -1916,7 +2109,7 @@ class MainActivity : Activity() {
             "ضبط میکروفون و تبدیل در لحظه" to "پس از ضبط، می‌توانید MP3 یا فایل اصلی را ذخیره کنید یا بفرستید. در تاریخچه، «صداهای ضبط‌شده» حتی بدون متن در دسترس است.",
             "ضبط صدای سیستم" to "در اندروید ۱۰ به بالا، آوانویس صدای پخش‌هایی را تبدیل می‌کند که اجازهٔ ضبط دارند. بعضی برنامه‌های تماس یا کلاس آنلاین ضبط را محدود می‌کنند. افزودن میکروفون اختیاری و وابسته به دسترسی اندروید است.",
             "کیبورد آوانویس" to "کیبورد آوانویس را در تنظیمات اندروید روشن و انتخاب کنید. برای تغییر زبان در سبک گوگل کرهٔ زمین را بزنید و در سبک سامسونگ روی فاصله بکشید. برای جابه‌جایی مکان‌نما در سامسونگ، اول فاصله را نگه دارید و بعد بکشید. آیکون کیبورد کنار میکروفون فهرست کیبوردهای اندروید را باز می‌کند.",
-            "تایپ صوتی" to "میکروفون سمت راست را بزنید و به زبان کیبورد صحبت کنید. با پایان یا بستن، صدا و گفتار در بخش کیبورد تاریخچه ذخیره می‌شوند. سطل زباله فقط با تأیید شما گفتار را پاک می‌کند.",
+            "تایپ صوتی" to "میکروفون را بزنید و به زبان کیبورد صحبت کنید. ذخیرهٔ صدا و متن اختیاری است.",
             "ضبط هنگام قفل" to "با اعلان فعال، ضبط کیبورد هنگام قفل تا ۱۰ ثانیه سکوت ادامه می‌یابد. برای درج ادامهٔ گفتار به همان برنامه برگردید. کادرهای خصوصی در تاریخچه ثبت نمی‌شوند.",
             "کلیپ‌بورد و GIF" to "ثبت موقت متن‌های کپی‌شده را در پنل کلیپ‌بورد روشن کنید. برای ارسال GIF ابتدا فایل را از گوشی انتخاب کنید، سپس در همان برنامه دوباره GIF را بزنید.",
             "تاریخچه و خروجی" to "متن و صوت از تاریخچه در دسترس‌اند. می‌توانید آن‌ها را با هم یا جداگانه به اشتراک بگذارید یا صداهای ضبط‌شده را جدا از متن حذف کنید."
@@ -1935,14 +2128,13 @@ class MainActivity : Activity() {
         val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         val dialog = popup("تازه‌های آوانویس", MobileIcon.HISTORY)
         val cards = listOf(
-            Triple(MobileIcon.MIC, "تایپ صوتی کیبورد", "صدا و گفتار در بخش کیبورد تاریخچه ذخیره می‌شوند. با فعال بودن اعلان می‌توانید هنگام قفل هم تا ۱۰ ثانیه سکوت به گفتار ادامه دهید."),
-            Triple(MobileIcon.EDIT, "تایپ کشیدنی", "روی حروف یک واژه بکشید. با برداشتن انگشت، واژه و فاصله درج می‌شود. برای پیوند دو بخش واژه، نیم‌فاصله را بزنید."),
-            Triple(MobileIcon.SETTINGS, "شنوا ریزه ۱٫۶", "مدل تبدیل را برای همهٔ بخش‌ها، از جمله کیبورد، یک‌جا در تنظیمات انتخاب کنید."),
-            Triple(MobileIcon.EDIT, "چیدمان فارسی", "در سبک سامسونگ برای تغییر زبان روی فاصله بکشید. در هر دو سبک، از آیکون کیبورد کنار میکروفون به صفحه‌کلیدهای دیگر بروید."),
-            Triple(MobileIcon.QUEUE, "کلیپ‌بورد و شکلک‌ها", "متن‌های پرکاربرد را موقتاً سنجاق کنید و شکلک‌های اخیر را در پنل تازه پیدا کنید."),
-            Triple(MobileIcon.SETTINGS, "اندازهٔ کیبورد", "ارتفاع ردیف‌ها و عرض کلیدها با حالت افقی، پنجرهٔ کوچک و تبلت تنظیم می‌شوند."),
+            Triple(MobileIcon.EDIT, "نام‌گذاری صدا و متن", "نام صدا را بنویسید تا نام متن هم پر شود. اگر نام متن را جداگانه تغییر دهید، دیگر همراه نام صدا تغییر نمی‌کند."),
+            Triple(MobileIcon.MIC, "تایپ صوتی کیبورد", "هنگام آماده شدن مدل، گفتار در صف می‌ماند. با زدن پایان، تبدیل تا آخرین بخش صدا ادامه دارد."),
+            Triple(MobileIcon.HISTORY, "دیکته و حریم خصوصی", "ذخیرهٔ صدا و متن را در تنظیمات کیبورد روشن یا خاموش کنید."),
+            Triple(MobileIcon.EDIT, "میانبرهای ردیف اعداد", "کلید را نگه دارید. ۱ برای صفحهٔ اعداد، ۷ برای انتخاب همه، ۸ برای کپی همه و ۹ برای چسباندن."),
+            Triple(MobileIcon.SETTINGS, "نمایش و زبان", "در تنظیمات، تم روشن، تیره یا خودکار و زبان فارسی، انگلیسی یا عربی را انتخاب کنید."),
         )
-        dialog.body.addView(style.status("نسخهٔ ${fa(version)}"), LinearLayout.LayoutParams(WRAP, WRAP))
+        dialog.body.addView(style.status(trf("نسخهٔ {0}", fa(version))), LinearLayout.LayoutParams(WRAP, WRAP))
         with(style) { dialog.body.space(10) }
         cards.forEachIndexed { index, (icon, label, text) ->
             val feature = style.column().apply {
@@ -1962,7 +2154,7 @@ class MainActivity : Activity() {
         dialog.primary("بستن", onClick = dialog::dismiss)
         dialog.secondary("تنظیم کیبورد") {
             dialog.dismiss()
-            navigate(Page.SETTINGS)
+            navigate(Page.KEYBOARD)
             scroll.post { scroll.scrollTo(0, 0) }
         }
         showDialog(dialog)
@@ -1974,8 +2166,8 @@ class MainActivity : Activity() {
         val panel = style.card()
         val state = updater.state
         val release = state.release
-        panel.addView(style.text("نسخهٔ نصب‌شده  ${fa(updater.version)}", 15, MobileColors.muted))
-        if (release != null) panel.addView(style.text("نسخهٔ ${fa(release.version)} آماده است", 19, emphasis = true))
+        panel.addView(style.text(trf("نسخهٔ نصب‌شده  {0}", fa(updater.version)), 15, MobileColors.muted))
+        if (release != null) panel.addView(style.text(trf("نسخهٔ {0} آماده است", fa(release.version)), 19, emphasis = true))
         with(style) { panel.space(9) }
         panel.addView(style.text("پس از انتخاب نصب، اندروید آوانویس را می‌بندد و نسخهٔ جدید را روی همین برنامه نصب می‌کند. تاریخچه و مدل‌ها می‌مانند.", 14))
         panel.addView(style.text("پس از نصب، آوانویس تلاش می‌کند نسخهٔ جدید را خودکار باز کند. اگر گوشی تأیید نصب خواست، آن را تأیید کنید. اگر برنامه باز نشد، از اعلان یا آیکون آوانویس آن را باز کنید.", 14, MobileColors.muted))
@@ -2050,21 +2242,12 @@ class MainActivity : Activity() {
 
     private fun showRecordingNames(recording: SavedRecording, newRecording: Boolean) {
         val dialog = popup(recording.kind.label, if (recording.kind == InputKind.SYSTEM) MobileIcon.SPEAKER else MobileIcon.MIC)
-        fun field(label: String, value: String): EditText {
-            dialog.body.addView(style.text(label, 13, MobileColors.muted))
-            return style.editor(value).apply {
-                contentDescription = label
-                filters = arrayOf(android.text.InputFilter.LengthFilter(100))
-                dialog.body.addView(this, LinearLayout.LayoutParams(MATCH, WRAP))
-            }
-        }
-        val audio = field("نام فایل صوتی", recording.audioTitle)
-        with(style) { dialog.body.space(10) }
-        val transcript = field("نام متن تبدیل‌شده", recording.textTitle)
+        val (audio, transcript) = nameFields(dialog, recording.audioTitle, recording.textTitle)
         val start = newRecording && store.snapshot().queue.any { it.id == recording.id && it.status == JobStatus.WAITING }
         val error = dialog.formError()
+        if (!newRecording) dialog.secondary("لغو")
         dialog.primary(if (start) "ذخیره و تبدیل" else "ذخیره") {
-            if (!store.nameRecording(recording.id, audio.text.toString(), transcript.text.toString())) {
+            if (!store.nameRecording(recording.id, requireNotNull(audio).text.toString(), transcript.text.toString())) {
                 showFormError(error, "ذخیرهٔ نام‌ها انجام نشد.")
             } else {
                 dialog.dismiss()
@@ -2081,7 +2264,7 @@ class MainActivity : Activity() {
         val dialog = popup("ارسال اختیاری گزارش فنی", MobileIcon.FILE)
         dialog.message("می‌توانید پیش از ارسال، محتوای گزارش را بررسی کنید.")
         with(style) { dialog.body.space(8) }
-        dialog.body.addView(style.text(report, 12).apply {
+        dialog.body.addView(style.text(report, 12, literal = true).apply {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             textDirection = View.TEXT_DIRECTION_LTR
             gravity = Gravity.START
@@ -2153,7 +2336,7 @@ class MainActivity : Activity() {
             start()
             return
         }
-        val dialog = popup("راهنمای ${guide.title}", guide.icon)
+        val dialog = popup(trf("راهنمای {0}", tr(guide.title)), guide.icon)
         dialog.message(guide.explanation)
         addGuidePreference(dialog, guide)
         dialog.primary("ادامه") {
@@ -2261,7 +2444,7 @@ class MainActivity : Activity() {
             else toast("برای تایپ صوتی، اجازهٔ میکروفون را در مجوزهای آوانویس فعال کنید.")
         }
         if (requestCode == SHOW_UPDATE_NOTIFICATION && page == Page.UPDATES) render()
-        if (requestCode == SHOW_STATUS && page == Page.SETTINGS) render()
+        if (requestCode == SHOW_STATUS && page == Page.KEYBOARD) render()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -2366,7 +2549,7 @@ class MainActivity : Activity() {
     }
 
     private fun showFormError(label: TextView, message: String) {
-        label.text = message
+        label.text = tr(message)
         label.visibility = View.VISIBLE
     }
 
@@ -2408,10 +2591,15 @@ class MainActivity : Activity() {
 
     private fun dates(time: Long): String {
         val value = Date(time)
-        val solar = DateFormat.getDateInstance(DateFormat.LONG, Locale.forLanguageTag("fa-IR-u-ca-persian")).format(value)
-        val gregorian = DateFormat.getDateInstance(DateFormat.LONG, Locale.forLanguageTag("fa-IR-u-ca-gregory")).format(value)
-        val clock = android.icu.text.SimpleDateFormat("HH:mm", Locale.forLanguageTag("fa-IR")).format(value)
-        return "شمسی: $solar  ·  میلادی: $gregorian  ·  ساعت $clock"
+        val locale = when (UiPrefs.language) {
+            "en" -> "en-US"
+            "ar" -> "ar-EG"
+            else -> "fa-IR"
+        }
+        val solar = DateFormat.getDateInstance(DateFormat.LONG, Locale.forLanguageTag("$locale-u-ca-persian")).format(value)
+        val gregorian = DateFormat.getDateInstance(DateFormat.LONG, Locale.forLanguageTag("$locale-u-ca-gregory")).format(value)
+        val clock = android.icu.text.SimpleDateFormat("HH:mm", Locale.forLanguageTag(locale)).format(value)
+        return trf("شمسی: {0}  ·  میلادی: {1}  ·  ساعت {2}", solar, gregorian, clock)
     }
 
     private fun duration(millis: Long): String {
@@ -2421,9 +2609,9 @@ class MainActivity : Activity() {
         return fa(formatted)
     }
 
-    private fun fa(value: Any): String = value.toString().map { if (it in '0'..'9') '۰' + (it - '0') else it }.joinToString("")
+    private fun fa(value: Any): String = uiNumber(value)
 
-    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+    private fun toast(text: String) = Toast.makeText(this, tr(text), Toast.LENGTH_SHORT).show()
 
     private companion object {
         val EXPORTS = Executors.newSingleThreadExecutor()

@@ -25,22 +25,22 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 internal object MobileColors {
-    val background = 0xff081a23.toInt()
-    val panel = 0xff102934.toInt()
-    val raised = 0xff15343e.toInt()
-    val border = 0xff31505a.toInt()
-    val text = 0xfff0f0ea.toInt()
-    val muted = 0xffb8cec6.toInt()
-    val mint = 0xff8ad9cb.toInt()
-    val green = 0xff0e4d55.toInt()
-    val deepGreen = 0xff07363c.toInt()
-    val warning = 0xffffce9e.toInt()
+    val background get() = if (UiPrefs.light) 0xffeaf1f5.toInt() else 0xff081a23.toInt()
+    val panel get() = if (UiPrefs.light) 0xffffffff.toInt() else 0xff102934.toInt()
+    val raised get() = if (UiPrefs.light) 0xffe1eff1.toInt() else 0xff15343e.toInt()
+    val border get() = if (UiPrefs.light) 0xffacc4cc.toInt() else 0xff31505a.toInt()
+    val text get() = if (UiPrefs.light) 0xff102f3c.toInt() else 0xfff0f0ea.toInt()
+    val muted get() = if (UiPrefs.light) 0xff405d69.toInt() else 0xffb8cec6.toInt()
+    val mint get() = if (UiPrefs.light) 0xff00685f.toInt() else 0xff8ad9cb.toInt()
+    val green get() = if (UiPrefs.light) 0xffc4e9e2.toInt() else 0xff0e4d55.toInt()
+    val deepGreen get() = if (UiPrefs.light) 0xffd0f0ea.toInt() else 0xff07363c.toInt()
+    val warning get() = if (UiPrefs.light) 0xff963817.toInt() else 0xffffce9e.toInt()
 }
 
 internal enum class ButtonStyle { PRIMARY, SECONDARY, PLAIN, WARNING }
 
 internal enum class MobileIcon {
-    ADD, FILE, MIC, SPEAKER, QUEUE, HISTORY, SETTINGS, PLAY, STOP, UP, DOWN, DELETE, BACK, COPY, SHARE, EDIT
+    ADD, FILE, MIC, SPEAKER, QUEUE, HISTORY, SETTINGS, PLAY, PAUSE, STOP, UP, DOWN, DELETE, BACK, FORWARD, COPY, SHARE, EDIT
 }
 
 internal class MobileStyle(private val context: Context) {
@@ -57,13 +57,13 @@ internal class MobileStyle(private val context: Context) {
 
     fun column(): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        layoutDirection = UiPrefs.direction
     }
 
     fun row(): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        layoutDirection = UiPrefs.direction
     }
 
     fun shape(color: Int, radius: Int, outline: Int? = null): GradientDrawable = GradientDrawable().apply {
@@ -76,9 +76,10 @@ internal class MobileStyle(private val context: Context) {
         ColorStateList.valueOf(0x33b8cec6), shape(color, radius, outline), shape(Color.WHITE, radius)
     )
 
-    fun text(value: CharSequence, size: Int, color: Int = MobileColors.text, emphasis: Boolean = false): TextView =
+    fun text(value: CharSequence, size: Int, color: Int = MobileColors.text, emphasis: Boolean = false,
+             literal: Boolean = false): TextView =
         TextView(context).apply {
-            text = value
+            text = if (!literal && value is String) tr(value) else value
             textSize = size.toFloat()
             setTextColor(color)
             typeface = face(emphasis)
@@ -102,7 +103,8 @@ internal class MobileStyle(private val context: Context) {
         }
         val ink = if (style == ButtonStyle.PRIMARY || style == ButtonStyle.WARNING) MobileColors.background else MobileColors.text
         return Button(context).apply {
-            text = label
+            text = tr(label)
+            textDirection = if (UiPrefs.language == "en") View.TEXT_DIRECTION_LTR else View.TEXT_DIRECTION_RTL
             setAllCaps(false)
             textSize = 14f
             setTextColor(ink)
@@ -142,7 +144,7 @@ internal class MobileStyle(private val context: Context) {
             setHintTextColor(MobileColors.muted)
             textSize = 15f
             setText(value)
-            hint = placeholder
+            hint = tr(placeholder)
             background = shape(MobileColors.raised, 13, MobileColors.border)
             minHeight = dp(48)
             setPaddingRelative(dp(12), dp(10), dp(12), dp(10))
@@ -150,7 +152,7 @@ internal class MobileStyle(private val context: Context) {
 
     fun iconButton(icon: MobileIcon, label: String, enabled: Boolean = true, onClick: () -> Unit): Button =
         button("", ButtonStyle.PLAIN, enabled = enabled, onClick = onClick).apply {
-            contentDescription = label
+            contentDescription = tr(label)
             setCompoundDrawablesRelativeWithIntrinsicBounds(glyph(icon, MobileColors.muted), null, null, null)
             setPaddingRelative(dp(14), 0, dp(14), 0)
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
@@ -227,6 +229,7 @@ private class LineIcon(private val icon: MobileIcon, color: Int, private val siz
                 line(5f, 12f, 7f, 12f); line(11f, 12f, 19f, 12f); canvas.drawCircle(9f, 12f, 2f, paint)
                 line(5f, 18f, 13f, 18f); line(17f, 18f, 19f, 18f); canvas.drawCircle(15f, 18f, 2f, paint)
             }
+            MobileIcon.PAUSE -> { line(8f, 5f, 8f, 19f); line(16f, 5f, 16f, 19f) }
             MobileIcon.PLAY -> poly(8f, 5f, 19f, 12f, 8f, 19f, 8f, 5f)
             MobileIcon.STOP -> rect(6f, 6f, 18f, 18f, 2f)
             MobileIcon.UP -> poly(6f, 14f, 12f, 8f, 18f, 14f)
@@ -236,7 +239,7 @@ private class LineIcon(private val icon: MobileIcon, color: Int, private val siz
                 poly(6f, 6f, 7f, 20f, 17f, 20f, 18f, 6f)
                 line(10f, 10f, 10f, 16f); line(14f, 10f, 14f, 16f)
             }
-            MobileIcon.BACK -> poly(9f, 5f, 16f, 12f, 9f, 19f)
+            MobileIcon.BACK, MobileIcon.FORWARD -> if ((UiPrefs.language == "en") == (icon == MobileIcon.BACK)) poly(15f, 5f, 8f, 12f, 15f, 19f) else poly(9f, 5f, 16f, 12f, 9f, 19f)
             MobileIcon.COPY -> {
                 rect(8f, 8f, 19f, 20f); poly(5f, 16f, 5f, 4f, 16f, 4f)
             }
@@ -274,6 +277,8 @@ internal class AvaWave(context: Context) : View(context) {
         for (index in 0..6) {
             val spacing = height * (.073f + index * .011f)
             paint.color = when {
+                UiPrefs.light && index == 0 -> 0xb100685f.toInt()
+                UiPrefs.light -> 0x4800685f
                 index == 0 -> 0xc28ad9cb.toInt()
                 index <= 2 -> 0x785fa69b
                 else -> 0x455fa69b

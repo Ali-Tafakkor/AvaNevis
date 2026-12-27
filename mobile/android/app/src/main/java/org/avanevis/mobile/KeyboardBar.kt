@@ -94,7 +94,7 @@ internal class KeyboardBar(context: Context, private val style: MobileStyle, pri
             }
         }
         if (code == "#mic") microphone = icon
-        icon.contentDescription = description
+        icon.contentDescription = tr(description)
         icon.background = style.touch(0, 20)
         icon.setOnClickListener { press(code) }
         addView(icon, LayoutParams(0, -1, 1f))
@@ -122,7 +122,7 @@ internal class KeyboardBar(context: Context, private val style: MobileStyle, pri
         }
         fun info(weight: Float) {
             val notice = caption(14).apply {
-                text = message
+                text = tr(message)
                 accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
             }
             addView(notice, LayoutParams(0, -1, weight))
@@ -163,7 +163,7 @@ internal class KeyboardBar(context: Context, private val style: MobileStyle, pri
                 if (!google && !field.secret) tool("#edit", "ویرایش متن", MobileIcon.EDIT)
                 // The input picker stays immediately to the left of the microphone.
                 if (google && field.page == KeyPage.LETTERS && !field.privateEditor) tool("#gif", "درج فایل GIF")
-                tool("#options", "شخصی‌سازی کیبورد", MobileIcon.SETTINGS)
+                tool("#options", "تنظیمات کیبورد", MobileIcon.SETTINGS)
                 if (!google) tool("#tools", "ابزارها")
                 tool("#picker", "انتخاب کیبورد")
                 mic()

@@ -24,7 +24,14 @@ data class Conversation(
         return current
     }
 
-    fun name(id: Int?) = speakers[speaker(id)] ?: "نامشخص"
+    fun name(id: Int?): String {
+        val resolved = speaker(id) ?: return tr("نامشخص")
+        val stored = speakers[resolved] ?: return tr("نامشخص")
+        // Only the engine's original label is localized. Keep saved names and JSON unchanged.
+        return if (resolved in 0..7 && stored == "گویندهٔ ${'۱' + resolved}") {
+            trf("گویندهٔ {0}", uiNumber(resolved + 1))
+        } else stored
+    }
     fun visibleSpeakers() = speakers.keys.filter { speaker(it) == it }
 
     fun text(withTimes: Boolean): String = buildString {

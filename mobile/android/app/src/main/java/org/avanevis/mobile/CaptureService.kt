@@ -51,7 +51,7 @@ class CaptureService : Service() {
         val live = intent.getBooleanExtra("live", false)
         token = UUID.randomUUID().toString()
         try {
-            val initial = if (system) "آماده‌سازی ضبط صدای سیستم" else "آماده‌سازی میکروفون"
+            val initial = tr(if (system) "آماده‌سازی ضبط صدای سیستم" else "آماده‌سازی میکروفون")
             promote(initial, system, includeMic)
             if (store.captureId != null) {
                 store.reportCaptureFailure(system, "busy")
@@ -92,7 +92,7 @@ class CaptureService : Service() {
     }
 
     private fun promote(title: String, system: Boolean, includeMic: Boolean) {
-        notifications.createNotificationChannel(NotificationChannel(CHANNEL, "ضبط و تبدیل در لحظه",
+        notifications.createNotificationChannel(NotificationChannel(CHANNEL, tr("ضبط و تبدیل در لحظه"),
             NotificationManager.IMPORTANCE_LOW))
         val initial = notification(title, saving = true)
         when {
@@ -124,14 +124,14 @@ class CaptureService : Service() {
         }
         val live = store.snapshot().live
         val next = when {
-            live == null -> "ضبط صدا"
-            live.finishing -> "در حال ذخیره"
-            live.paused -> "${live.kind.label} · مکث"
-            else -> live.kind.label
+            live == null -> tr("ضبط صدا")
+            live.finishing -> tr("در حال ذخیره")
+            live.paused -> trf("{0} · مکث", tr(live.kind.label))
+            else -> tr(live.kind.label)
         }
         val detail = live?.takeUnless { it.paused || it.finishing }?.systemAudio?.let {
-            "${it.playback.label} · ${it.microphone.label}"
-        } ?: "برای بازگشت به برنامه لمس کنید."
+            "${tr(it.playback.label)} · ${tr(it.microphone.label)}"
+        } ?: tr("برای بازگشت به برنامه لمس کنید.")
         val key = "$next\n$detail"
         if (key != status) {
             status = key
@@ -140,7 +140,7 @@ class CaptureService : Service() {
     }
 
     private fun notification(
-        title: String, saving: Boolean = false, detail: String = "برای بازگشت به برنامه لمس کنید.",
+        title: String, saving: Boolean = false, detail: String = tr("برای بازگشت به برنامه لمس کنید."),
     ): Notification {
         val open = PendingIntent.getActivity(this, ID, Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -150,14 +150,14 @@ class CaptureService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("آوانویس · $title")
+            .setContentTitle(trf("آوانویس · {0}", title))
             .setContentText(detail)
             .setStyle(Notification.BigTextStyle().bigText(detail))
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .apply {
                 if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-                if (!saving) addAction(Notification.Action.Builder(null, "پایان و ذخیره", save).build())
+                if (!saving) addAction(Notification.Action.Builder(null, tr("پایان و ذخیره"), save).build())
             }.build()
     }
 

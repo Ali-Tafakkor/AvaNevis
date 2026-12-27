@@ -242,7 +242,7 @@ internal class KeyboardClipboard(
         changeMode(Mode.BROWSE)
     }
 
-    private fun hint(value: String) = Toast.makeText(context, value, Toast.LENGTH_SHORT).show()
+    private fun hint(value: String) = Toast.makeText(context, tr(value), Toast.LENGTH_SHORT).show()
 
     private fun addPin() {
         if (!canRead()) return
@@ -279,6 +279,7 @@ internal class KeyboardClipboard(
 
     private fun render() {
         if (visibility != VISIBLE) return
+        layoutDirection = UiPrefs.direction
         val pinned = store.pinned.toList().asReversed()
         val others = (listOfNotNull(current) + store.recent).distinct().filterNot { it in store.pinned }
         selected.retainAll((pinned + others).toSet())
@@ -292,9 +293,9 @@ internal class KeyboardClipboard(
         val title = when (mode) {
             Mode.BROWSE -> "کلیپ‌بورد"
             Mode.CONSENT -> "تاریخچهٔ کلیپ‌بورد"
-            Mode.PIN -> if (count > 0) "سنجاق ($count)" else "متن را انتخاب کنید"
-            Mode.DELETE -> if (count > 0) "حذف ($count)" else "متن را انتخاب کنید"
-            Mode.EDIT -> if (count > 0) "$count انتخاب شد" else "مدیریت"
+            Mode.PIN -> if (count > 0) trf("سنجاق ({0})", uiNumber(count)) else "متن را انتخاب کنید"
+            Mode.DELETE -> if (count > 0) trf("حذف ({0})", uiNumber(count)) else "متن را انتخاب کنید"
+            Mode.EDIT -> if (count > 0) trf("{0} انتخاب شد", uiNumber(count)) else "مدیریت"
         }
         fun tool(icon: Icon, label: String, active: Boolean = false, click: () -> Unit) {
             val size = if (width in 1 until dp(310)) 36 else 42
@@ -393,7 +394,7 @@ internal class KeyboardClipboard(
                     google -> Icon.COPY
                     else -> null
                 }
-                val text = style.text(value.take(320), 13, ink).apply {
+                val text = style.text(value.take(320), 13, ink, literal = true).apply {
                     textAlignment = TEXT_ALIGNMENT_TEXT_START
                     gravity = Gravity.TOP or Gravity.START
                     maxLines = if (compact) 2 else 4
@@ -449,7 +450,7 @@ internal class KeyboardClipboard(
         }?.let { style.glyph(it, ink) }
 
         init {
-            contentDescription = label
+            contentDescription = tr(label)
             if (action != null) {
                 background = style.touch(0, 20)
                 setOnClickListener { action() }

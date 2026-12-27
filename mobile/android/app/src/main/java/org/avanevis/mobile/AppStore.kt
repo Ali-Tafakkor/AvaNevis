@@ -107,8 +107,15 @@ data class LiveStatus(
 class AppStore private constructor(private val context: Context) {
     private val callbacks = linkedSetOf<() -> Unit>()
     private val main = Handler(Looper.getMainLooper())
-    private val recognition = Executors.newSingleThreadExecutor()
+    private val recognition = java.util.concurrent.ScheduledThreadPoolExecutor(1).apply {
+        removeOnCancelPolicy = true
+    }
+    private val keyboardModel = KeyboardModelCache(recognition)
     private val imports = Executors.newSingleThreadExecutor()
+    // All writes share this FIFO. A later delete, rename or import cannot be overwritten by
+    // an older keyboard checkpoint. Only explicit transactional changes wait for the result.
+    private val workspaceWrites = Executors.newSingleThreadExecutor()
+    private val finishingArchives = mutableSetOf<String>()
     private val model = AvaModel(context)
     private val speakerModels = SpeakerModels(context)
     private val speakerSettings = context.getSharedPreferences("speaker-settings", Context.MODE_PRIVATE)
@@ -170,7 +177,7 @@ class AppStore private constructor(private val context: Context) {
     }
 
     fun snapshot() = AppSnapshot(
-        queue.toList(), history.toList(), language,
+        queue.toList(), history.filterNot { it.id in finishingArchives }, language,
         ModelStatus(model.ready(language), download != null, downloadProgress, modelError),
         currentRun != null, error, recording != null, dictation != null, liveStatus,
         lastLiveId?.let { id -> history.firstOrNull { it.id == id } },
@@ -207,6 +214,7 @@ class AppStore private constructor(private val context: Context) {
         speakerError = null
         notifyListeners()
         recognition.execute {
+            keyboardModel.clear()
             val status = try {
                 speakerModels.install(uri, stopped::get) { percent ->
                     main.post {
@@ -244,6 +252,7 @@ class AppStore private constructor(private val context: Context) {
         if (model.selected == value || currentRun != null || download != null || live != null ||
             recording != null || dictation != null || speakerInstall != null) return
         model.selected = value
+        discardIdleModel()
         if (!value.supports(language)) language = Language.PERSIAN
         modelError = null
         downloadProgress = 0
@@ -271,6 +280,7 @@ class AppStore private constructor(private val context: Context) {
         modelError = null
         notifyListeners()
         recognition.execute {
+            keyboardModel.clear()
             var lastPercent = -1
             val failure = try {
                 model.install(target, stopped::get, packageUri) { percent ->
@@ -448,7 +458,10 @@ class AppStore private constructor(private val context: Context) {
         error = null
         ProcessingService.start(context)
         notifyListeners()
-        recognition.execute { runQueue(work, selected, speakersAvailable, defaultSeparation, stopped) }
+        recognition.execute {
+            keyboardModel.clear()
+            runQueue(work, selected, speakersAvailable, defaultSeparation, stopped)
+        }
     }
 
     fun cancel() {
@@ -653,7 +666,7 @@ class AppStore private constructor(private val context: Context) {
         val created = if (existing < 0) System.currentTimeMillis() else history[existing].createdAt
         val old = history.getOrNull(existing)
         val recording = recordings.firstOrNull { it.id == item.id }
-        val value = Transcript(item.id, old?.title ?: recording?.textTitle ?: item.title, item.text, partial,
+        val value = Transcript(item.id, old?.title ?: recording?.textTitle ?: ResultNames.stem(item.title).ifBlank { item.title }, item.text, partial,
             old?.createdAt ?: recording?.createdAt ?: created, item.language,
             recording?.audioTitle ?: item.title, item.elapsedMillis, item.source, item.kind, item.durationMillis,
             old?.conversation, model.selected.label)
@@ -663,7 +676,7 @@ class AppStore private constructor(private val context: Context) {
     fun deleteTranscript(id: String) = deleteTranscripts(setOf(id))
 
     fun deleteTranscripts(ids: Set<String>): Boolean {
-        val removed = history.filter { it.id in ids && it.id != live?.id && it.id != dictation?.id &&
+        val removed = history.filter { it.id in ids && it.id != live?.id && it.id != dictation?.id && it.id !in finishingArchives &&
             (currentRun == null || queue.none { item -> item.id == it.id }) }
         if (removed.isEmpty()) return false
         val keys = removed.map(Transcript::id).toSet()
@@ -675,7 +688,8 @@ class AppStore private constructor(private val context: Context) {
         return true
     }
 
-    internal fun savedRecordings() = recordings.filter { it.id != dictation?.id && recordingFile(it.source)?.isFile == true }
+    internal fun savedRecordings() = recordings.filter { it.id != dictation?.id && it.id !in finishingArchives &&
+        recordingFile(it.source)?.isFile == true }
         .sortedByDescending(SavedRecording::createdAt)
 
     internal fun recordingBytes(recording: SavedRecording): Long? =
@@ -722,8 +736,8 @@ class AppStore private constructor(private val context: Context) {
 
     internal fun nameRecording(id: String, audioName: String, textName: String): Boolean {
         val old = recordings.firstOrNull { it.id == id } ?: return false
-        val audio = audioName.trim().ifBlank { old.audioTitle }
-        val title = textName.trim().ifBlank { old.textTitle }
+        val audio = ResultNames.stem(audioName.trim()).trim().ifBlank { old.audioTitle }
+        val title = ResultNames.stem(textName.trim()).trim().ifBlank { old.textTitle }
         if (!validName(audio) || !validName(title)) return false
         val next = old.copy(audioTitle = audio, textTitle = title)
         if (!saveWorkspace(queue.map { if (it.id == id) it.copy(title = audio) else it },
@@ -759,14 +773,19 @@ class AppStore private constructor(private val context: Context) {
         return true
     }
 
-    fun renameTranscript(id: String, title: String): Boolean {
+    fun renameTranscript(id: String, title: String, audioName: String? = null): Boolean {
         val index = history.indexOfFirst { it.id == id }
-        val value = title.trim()
-        if (index < 0 || !validName(value)) return false
+        if (index < 0 || id in finishingArchives || id == dictation?.id) return false
         val saved = history[index]
-        val titleValue = value.ifBlank { saved.originalTitle }
-        if (!saveWorkspace(queue, history.map { if (it.id == id) it.copy(title = titleValue) else it },
-                recordings.map { if (it.id == id) it.copy(textTitle = titleValue) else it })) return false
+        val original = audioName?.let { ResultNames.stem(it.trim()).trim() }?.takeIf { it.isNotBlank() } ?: saved.originalTitle
+        val titleValue = ResultNames.stem(title.trim()).trim().ifBlank { ResultNames.stem(original).ifBlank { saved.title } }
+        if (original != saved.originalTitle && original != ResultNames.stem(saved.originalTitle) && !validName(original)) return false
+        if (titleValue != ResultNames.stem(saved.title) && !validName(titleValue)) return false
+        // Only display labels change, never the source URI or the external file.
+        val items = if (audioName == null) queue else queue.map { if (it.id == id) it.copy(title = original) else it }
+        if (!saveWorkspace(items, history.map { if (it.id == id) it.copy(title = titleValue, originalTitle = original) else it },
+                recordings.map { if (it.id == id) it.copy(textTitle = titleValue,
+                    audioTitle = if (audioName == null) it.audioTitle else original) else it })) return false
         notifyListeners()
         return true
     }
@@ -789,8 +808,9 @@ class AppStore private constructor(private val context: Context) {
     }
 
     // Archive only model output, never the surrounding text, selection, or manual keystrokes.
-    private fun checkpointKeyboard(job: LiveCapture, target: Language, partial: Boolean) {
-        val session = job.keyboard ?: return
+    private fun checkpointKeyboard(job: LiveCapture, target: Language, partial: Boolean,
+                                   modelName: String = model.selected.label) {
+        val session = job.keyboard?.takeIf { it.archive } ?: return
         if (job.action == LiveCapture.Action.CANCEL) {
             val staged = File(mediaDir, "${session.file.name}.removed")
             val exists = session.file.isFile
@@ -806,7 +826,7 @@ class AppStore private constructor(private val context: Context) {
                     persist()
                 }
                 error = "حذف کامل انجام نشد. در تاریخچه دوباره تلاش کنید."
-                android.widget.Toast.makeText(context, error, android.widget.Toast.LENGTH_LONG).show()
+                android.widget.Toast.makeText(context, tr(error.orEmpty()), android.widget.Toast.LENGTH_LONG).show()
             }
             return
         }
@@ -824,12 +844,44 @@ class AppStore private constructor(private val context: Context) {
         if (session.text.isNotBlank()) {
             val entry = Transcript(job.id, session.title, session.text, partial, session.created, target,
                 elapsedMillis = now - session.began, recordingSource = uri, kind = InputKind.KEYBOARD,
-                durationMillis = duration, modelLabel = model.selected.label)
+                durationMillis = duration, modelLabel = modelName)
             val index = history.indexOfFirst { it.id == job.id }
             if (index < 0) history.add(0, entry) else history[index] = entry
         }
         session.lastCheckpoint = now
-        persist()
+        val snapshot = WorkspaceStorage.Saved(queue.toList(), history.toList(), language, recordings.toList())
+        workspaceWrites.execute {
+            try {
+                storage.write(snapshot)
+            } catch (failure: Exception) {
+                Log.w(TAG, "Could not save keyboard checkpoint", failure)
+                main.post {
+                    error = "ذخیرهٔ تغییرات ممکن نبود. فضای آزاد دستگاه را بررسی کنید."
+                    notifyListeners()
+                }
+            }
+        }
+    }
+
+    // Recognition may finish before a slow disk. Keep unfinished rows out of operations
+    // until the final WAV header is written, while allowing another dictation immediately.
+    private fun publishArchive(job: LiveCapture, target: Language, partial: Boolean) {
+        val session = job.keyboard?.takeIf { it.archive } ?: return
+        val modelName = model.selected.label
+        fun publish() {
+            finishingArchives.remove(job.id)
+            checkpointKeyboard(job, target, partial, modelName)
+            if (session.archiveFailed && job.action != LiveCapture.Action.CANCEL) {
+                android.widget.Toast.makeText(context,
+                    tr("ذخیرهٔ صدای کیبورد کامل نشد. فضای آزاد دستگاه را بررسی کنید."),
+                    android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+        if (session.archiveFinished.isDone) publish()
+        else {
+            finishingArchives.add(job.id)
+            session.archiveFinished.thenRun { main.post { publish(); notifyListeners() } }
+        }
     }
 
     internal fun pauseKeyboard(job: LiveCapture) {
@@ -850,6 +902,8 @@ class AppStore private constructor(private val context: Context) {
     }
     private var dictationLanguage = Language.PERSIAN
 
+    internal fun discardIdleModel() = recognition.execute { keyboardModel.clear() }
+
     internal fun dictate(capture: LiveCapture, update: (String) -> Unit, done: (LiveCapture.Result) -> Unit,
         target: Language = language): Boolean {
         if (recording != null || live != null || dictation != null || currentRun != null ||
@@ -857,15 +911,15 @@ class AppStore private constructor(private val context: Context) {
         dictation = capture
         dictationLanguage = target
         pendingSpeech = null
-        notifyListeners()
+        capture.beginDictation(context)
         recognition.execute {
             val result = try {
-                capture.run(context, model, target) { text -> main.post {
+                capture.run(context, model, target, keyboardModel) { text -> main.post {
                     if (dictation === capture && capture.action != LiveCapture.Action.CANCEL) {
                         capture.keyboard?.let { session ->
                             val first = session.text.isEmpty() && text.isNotBlank()
                             if (text.isNotBlank()) session.text = text
-                            if (first || SystemClock.elapsedRealtime() - session.lastCheckpoint >= 5_000) {
+                            if (session.archive && (first || SystemClock.elapsedRealtime() - session.lastCheckpoint >= 5_000)) {
                                 checkpointKeyboard(capture, target, true)
                                 if (first) notifyListeners()
                             }
@@ -881,23 +935,24 @@ class AppStore private constructor(private val context: Context) {
             main.post {
                 capture.keyboard?.let { session ->
                     session.text = result.text.ifBlank { session.text }
-                    checkpointKeyboard(capture, target, session.leftEarly || result.interrupted)
-                    if (session.savedFrames == 0L) session.file.delete()
+                    publishArchive(capture, target, session.leftEarly || result.interrupted)
                     if (session.detached && capture.action != LiveCapture.Action.CANCEL) {
                         val revised = !session.text.startsWith(session.displayed)
                         val suffix = session.text.removePrefix(session.displayed)
                         if (suffix.isNotBlank()) {
                             val pending = PendingSpeech(capture.id, session.owner, suffix, SystemClock.elapsedRealtime() + 300_000L, revised)
                             pendingSpeech = pending
-                            main.postDelayed({ if (pendingSpeech === pending) pendingSpeech = null }, 300_000L)
+                            val id = pending.id
+                            main.postDelayed({ if (pendingSpeech?.id == id) pendingSpeech = null }, 300_000L)
                         }
                     }
                 }
                 dictation = null
-                notifyListeners()
                 done(result)
+                notifyListeners()
             }
         }
+        notifyListeners()
         return true
     }
 
@@ -967,6 +1022,7 @@ class AppStore private constructor(private val context: Context) {
         error = null
         notifyListeners()
         recognition.execute {
+            keyboardModel.clear()
             val began = SystemClock.elapsedRealtime()
             val result = capture.run(context, model, target) { text ->
                 main.post {
@@ -1192,7 +1248,8 @@ class AppStore private constructor(private val context: Context) {
 
     private fun writeWorkspace(items: List<QueueItem>, entries: List<Transcript>, audio: List<SavedRecording>): Boolean {
         return try {
-            storage.write(WorkspaceStorage.Saved(items, entries, language, audio))
+            val saved = WorkspaceStorage.Saved(items, entries, language, audio)
+            workspaceWrites.submit { storage.write(saved) }.get()
             true
         } catch (failure: Exception) {
             Log.w(TAG, "Could not save workspace", failure)
@@ -1227,6 +1284,10 @@ class AppStore private constructor(private val context: Context) {
     companion object {
         private const val TAG = "AvaNevis"
         @Volatile private var instance: AppStore? = null
+
+        internal fun releaseIdleModel() {
+            instance?.discardIdleModel()
+        }
 
         fun get(context: Context): AppStore = instance ?: synchronized(this) {
             instance ?: AppStore(context.applicationContext).also { instance = it }

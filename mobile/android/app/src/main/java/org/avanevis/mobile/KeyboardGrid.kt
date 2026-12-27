@@ -56,6 +56,7 @@ internal class KeyboardGrid(context: Context, private val press: (String) -> Uni
     private val shape = Path()
     private var rows: List<List<TypingKey>> = emptyList()
     private var google = true
+    private var displayLocale = ""
     private var mirrorArrows = false
     private var palette = googleLight
     private var rowHeight = 0
@@ -72,6 +73,7 @@ internal class KeyboardGrid(context: Context, private val press: (String) -> Uni
 
     fun display(rows: List<List<TypingKey>>, skin: KeyboardSkin, dark: Boolean, rowHeightDp: Int,
                 vibrate: Boolean, preview: Boolean) {
+        val sameHaptics = this.vibrate == vibrate
         this.vibrate = vibrate
         this.preview = preview
         val sameSkin = google == (skin == KeyboardSkin.GOOGLE)
@@ -83,7 +85,9 @@ internal class KeyboardGrid(context: Context, private val press: (String) -> Uni
             else -> samsungLight
         }
         val height = (rowHeightDp * dp).roundToInt()
-        if (sameSkin && this.rows == rows && palette === colors && rowHeight == height) return
+        if (sameSkin && sameHaptics && this.rows == rows && palette === colors && rowHeight == height &&
+            displayLocale == UiPrefs.language) return
+        displayLocale = UiPrefs.language
         // Auto-capitalisation may change during continuous deletion or cursor movement.
         val continuous = held?.takeIf { it.repeats() || draggingSpace }?.key?.code
         if (continuous == null) cancelTouches()
@@ -178,14 +182,25 @@ internal class KeyboardGrid(context: Context, private val press: (String) -> Uni
         init {
             isSoundEffectsEnabled = false
             setOnClickListener { press(key.code) }
+            setOnLongClickListener {
+                val command = key.holdCommand ?: return@setOnLongClickListener false
+                press(command)
+                true
+            }
         }
 
         fun bind(next: TypingKey) {
             key = next
             val spacer = next.code == "#spacer"
             isClickable = !spacer
+            isLongClickable = next.holdCommand != null
+            isHapticFeedbackEnabled = vibrate
             importantForAccessibility = if (spacer) IMPORTANT_FOR_ACCESSIBILITY_NO else IMPORTANT_FOR_ACCESSIBILITY_YES
-            contentDescription = if (spacer) null else next.description
+            contentDescription = when {
+                spacer -> null
+                next.code == "#back" && UiPrefs.language == "en" -> "Backspace"
+                else -> tr(next.description)
+            }
             isSelected = next.active
             invalidate()
         }
@@ -201,23 +216,31 @@ internal class KeyboardGrid(context: Context, private val press: (String) -> Uni
             super.onInitializeAccessibilityNodeInfo(info)
             when (key.code) {
                 "#space" -> {
-                    info.addAction(AccessibilityNodeInfo.AccessibilityAction(ALT_ACTION, "انتخاب زبان"))
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction(ALT_ACTION, tr("انتخاب زبان")))
                     if (!google) {
-                        info.addAction(AccessibilityNodeInfo.AccessibilityAction(ALT_ACTION + 1, "زبان بعدی"))
-                        info.addAction(AccessibilityNodeInfo.AccessibilityAction(ALT_ACTION + 2, "زبان قبلی"))
+                        info.addAction(AccessibilityNodeInfo.AccessibilityAction(ALT_ACTION + 1, tr("زبان بعدی")))
+                        info.addAction(AccessibilityNodeInfo.AccessibilityAction(ALT_ACTION + 2, tr("زبان قبلی")))
                     }
                 }
-                "#language" -> info.addAction(AccessibilityNodeInfo.AccessibilityAction(ALT_ACTION, "انتخاب صفحه‌کلید"))
+                "#language" -> info.addAction(AccessibilityNodeInfo.AccessibilityAction(ALT_ACTION, tr("انتخاب صفحه‌کلید")))
                 else -> key.alternatives.forEachIndexed { index, value ->
-                    info.addAction(AccessibilityNodeInfo.AccessibilityAction(ALT_ACTION + index, when (value) {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction(ALT_ACTION + index, tr(when (value) {
                         "#emoji" -> "شکلک‌ها"
                         "#numbers" -> "صفحهٔ اعداد"
                         "#options" -> "تنظیمات"
                         "#sideRight" -> "حالت تک‌دستی"
                         else -> value
-                    }))
+                    })))
                 }
             }
+            val shortcut = when (key.holdCommand) {
+                "#numbers" -> "صفحهٔ اعداد"
+                "#all" -> "انتخاب همه"
+                "#copyAll" -> "کپی کل متن"
+                "#paste" -> "چسباندن"
+                else -> return
+            }
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_LONG_CLICK, tr(shortcut)))
         }
 
         override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
@@ -278,6 +301,17 @@ internal class KeyboardGrid(context: Context, private val press: (String) -> Uni
             val size = min(23f * dp, min(maxWidth, h * .7f))
             if ((function || code == ZWNJ) && icon(canvas, key, cx, cy, size, ink)) return
             val hint = key.hint
+            key.holdCommand?.let { command ->
+                // Offset the digit gently away from the hint. Keep the two distinct
+                // on a narrow phone, in one-handed mode and on a short landscape row.
+                val side = minOf(dp * 12f, maxWidth * .45f, h * .42f)
+                val iconX = cx + (maxWidth - side) * .49f
+                val iconY = cy - (h - side) * .43f
+                drawShortcut(canvas, command, iconX, iconY, side, palette.secondary)
+                caption(canvas, key.label, cx - side * .25f, cy + side * .28f,
+                    min(19.5f * dp, h * .6f), maxWidth * .59f, ink)
+                return
+            }
             // Telephone digits have a whole group of letters instead of one corner hint.
             if (hint.isNotEmpty() && code.length == 1 && code[0].isDigit() && maxWidth > dp * 48f) {
                 caption(canvas, key.label, cx, cy - h * .14f, min(20f * dp, h * .54f), maxWidth, ink)
@@ -308,7 +342,7 @@ internal class KeyboardGrid(context: Context, private val press: (String) -> Uni
                 caption(canvas, "‹", inset + 12 * dp, cy, 17 * dp, 12 * dp, ink)
                 caption(canvas, "›", width - inset - 12 * dp, cy, 17 * dp, 12 * dp, ink)
             }
-            caption(canvas, key.label, cx, cy + if (showHint) dp * (if (centered) 5f else 1.8f) else 0f,
+            caption(canvas, if (function) tr(key.label) else key.label, cx, cy + if (showHint) dp * (if (centered) 5f else 1.8f) else 0f,
                 min(textSize * dp, h * if (showHint) .65f else .74f),
                 maxWidth - if (arrows) 36f * dp else 0f, ink)
         }
@@ -328,6 +362,40 @@ internal class KeyboardGrid(context: Context, private val press: (String) -> Uni
             text.getTextBounds(value, 0, value.length, inkBounds)
             canvas.drawText(value, x, y - inkBounds.exactCenterY(), text)
         } else canvas.drawText(value, x, y - (text.ascent() + text.descent()) * .5f, text)
+    }
+
+    private fun drawShortcut(canvas: Canvas, command: String, x: Float, y: Float, size: Float, color: Int) {
+        if (size <= 0f) return
+        canvas.save()
+        canvas.translate(x - size / 2, y - size / 2)
+        canvas.scale(size / 24f, size / 24f)
+        line.color = color
+        fill.color = color
+        line.strokeWidth = 2.2f
+        when (command) {
+            "#numbers" -> for (i in 5..19 step 7) for (j in 5..19 step 7)
+                canvas.drawCircle(i.toFloat(), j.toFloat(), 2.2f, fill)
+            "#all" -> {
+                repeat(4) {
+                    canvas.drawLine(3f, 3f, 8f, 3f, line)
+                    canvas.drawLine(3f, 3f, 3f, 8f, line)
+                    canvas.rotate(90f, 12f, 12f)
+                }
+                canvas.drawRect(7f, 7f, 17f, 17f, fill)
+            }
+            "#copyAll" -> {
+                canvas.drawRoundRect(8f, 7f, 21f, 22f, 2f, 2f, line)
+                canvas.drawLine(3f, 17f, 3f, 3f, line)
+                canvas.drawLine(3f, 3f, 15f, 3f, line)
+            }
+            "#paste" -> {
+                canvas.drawRoundRect(4f, 5f, 20f, 22f, 2f, 2f, line)
+                canvas.drawRoundRect(8f, 1f, 16f, 8f, 2f, 2f, fill)
+                canvas.drawLine(8f, 12f, 16f, 12f, line)
+                canvas.drawLine(8f, 16f, 14f, 16f, line)
+            }
+        }
+        canvas.restore()
     }
 
     private fun icon(canvas: Canvas, key: TypingKey, x: Float, y: Float, size: Float, ink: Int): Boolean {
@@ -446,6 +514,11 @@ internal class KeyboardGrid(context: Context, private val press: (String) -> Uni
                     buzz()
                     press(if (key.code == "#space") "#languages" else "#picker")
                 }
+                key.holdCommand != null -> {
+                    // Finish the gesture first so lifting does not type a digit into the new selection.
+                    cancelTouches()
+                    cell.performLongClick()
+                }
                 key.alternatives.isNotEmpty() -> {
                     bubble.show(cell, key.alternatives)
                     buzz()
@@ -502,7 +575,7 @@ internal class KeyboardGrid(context: Context, private val press: (String) -> Uni
             trace.add((x - lettersLeft) / keyWidth, (y - lettersTop) / keyHeight)
         }
         if (preview && !key.code.isCommand() && key.code != ZWNJ) bubble.show(cell)
-        if (cell.repeats() || key.alternatives.isNotEmpty() || key.code == "#language" || key.code == "#space") {
+        if (cell.repeats() || key.holdCommand != null || key.alternatives.isNotEmpty() || key.code == "#language" || key.code == "#space") {
             postDelayed(hold, if (cell.repeats()) 380L else ViewConfiguration.getLongPressTimeout().toLong())
         }
         if (cell.repeats()) press(key.code)
@@ -655,7 +728,7 @@ internal class KeyboardGrid(context: Context, private val press: (String) -> Uni
         super.dispatchDraw(canvas)
         if (cursorMode) {
             canvas.drawColor(0xc0000000.toInt())
-            caption(canvas, "↔  حرکت مکان‌نما  ↕", width / 2f, height / 2f, 17f * dp, width * .88f, 0xffffffff.toInt())
+            caption(canvas, tr("↔  حرکت مکان‌نما  ↕"), width / 2f, height / 2f, 17f * dp, width * .88f, 0xffffffff.toInt())
         }
         if (gliding()) {
             // Taper the tail instead of obscuring every letter in a long swipe.

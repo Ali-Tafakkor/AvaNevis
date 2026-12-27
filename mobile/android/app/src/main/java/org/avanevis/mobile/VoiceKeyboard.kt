@@ -257,7 +257,8 @@ class VoiceKeyboard : InputMethodService() {
             KeyboardPanel.EDIT -> KeyboardPanels.edit(extend, field.privateEditor)
             KeyboardPanel.LANGUAGES -> KeyboardPanels.languages(language)
             else -> KeyboardLayout.rows(language, options.skin, page, shift, options.numbers,
-                options.flag("nativeDigits") && !field.ascii, field.type, field.enterLabel)
+                options.flag("nativeDigits") && !field.ascii, field.type, field.enterLabel,
+                allowEditing = !field.privateEditor && capture == null)
         }
         grid.highContrast = options.flag("contrast")
         grid.glideEnabled = field.suggest && capture == null && panel == KeyboardPanel.KEYS &&
@@ -288,7 +289,7 @@ class VoiceKeyboard : InputMethodService() {
         bar.visibility = View.VISIBLE
         val title = message.ifEmpty {
             when (panel) {
-                KeyboardPanel.VOICE -> "آوانویس · " + language.label
+                KeyboardPanel.VOICE -> trf("آوانویس · {0}", tr(language.label))
                 KeyboardPanel.EDIT -> "ویرایش متن"
                 KeyboardPanel.LANGUAGES -> "زبان تایپ و گفتار"
                 else -> ""
@@ -296,7 +297,7 @@ class VoiceKeyboard : InputMethodService() {
         }
         showingWords = panel == KeyboardPanel.KEYS && title.isEmpty() && typing.candidates.isNotEmpty()
         bar.render(options.skin, options.dark(resources.configuration), panel, field, showingWords, title)
-        root.microphone = bar.microphone
+        root.microphone = if (panel == KeyboardPanel.VOICE && voiceRow.isShown) mic else bar.microphone
         root.directStart = field.voice && voiceActive() && microphoneGranted()
         if (showingWords) bar.showWords(typing.candidates)
     }
@@ -500,12 +501,12 @@ class VoiceKeyboard : InputMethodService() {
             }
             return
         }
-        if (field.secret || (field.privateEditor && code in listOf("#paste", "#cut", "#copy"))) return
+        if (code in listOf("#paste", "#copyAll", "#all", "#copy", "#cut")) {
+            if (!typing.editText(input, field, code, locked())) tell("این فرمان در این برنامه در دسترس نیست.")
+            return
+        }
+        if (field.secret) return
         val action = when (code) {
-            "#paste" -> android.R.id.paste
-            "#copy" -> android.R.id.copy
-            "#cut" -> android.R.id.cut
-            "#all" -> android.R.id.selectAll
             "#undo" -> android.R.id.undo
             "#redo" -> android.R.id.redo
             else -> return
@@ -536,7 +537,7 @@ class VoiceKeyboard : InputMethodService() {
                 .putExtra(Intent.EXTRA_PROCESS_TEXT, text)
                 .putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
         } else Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
-        val chooser = Intent.createChooser(intent, if (translate) "انتخاب برنامهٔ ترجمه" else "اشتراک‌گذاری متن")
+        val chooser = Intent.createChooser(intent, tr(if (translate) "انتخاب برنامهٔ ترجمه" else "اشتراک‌گذاری متن"))
         runCatching { startActivity(chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             .onFailure { tell("برنامهٔ سازگار پیدا نشد.") }
     }
@@ -608,20 +609,29 @@ class VoiceKeyboard : InputMethodService() {
         root.resetGesture()
         hideQuestion()
         question.visibility = View.VISIBLE
+        question.layoutDirection = UiPrefs.direction
+        val width = (column.width - column.paddingLeft - column.paddingRight).takeIf { it > 0 }
+            ?: resources.displayMetrics.widthPixels
+        val stack = width < style.dp(420) && (width < style.dp(300) || tr(label).length > 32)
+        question.orientation = if (stack) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         val original = currentInputConnection
         val ink = if (options.dark(resources.configuration)) 0xfff0f3f5.toInt() else 0xff212833.toInt()
         question.addView(style.text(label, 13, ink).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             setPadding(style.dp(5), style.dp(4), style.dp(6), style.dp(4))
-        }, LinearLayout.LayoutParams(0, -2, 1f))
+        }, if (stack) LinearLayout.LayoutParams(-1, -2) else LinearLayout.LayoutParams(0, -2, 1f))
+        val actions = if (stack) style.row().also {
+            question.addView(it, LinearLayout.LayoutParams(-1, -2))
+        } else question
         fun choice(title: String, confirm: Boolean, action: () -> Unit) {
-            question.addView(style.button(title, if (confirm) ButtonStyle.PRIMARY else ButtonStyle.SECONDARY) {
+            actions.addView(style.button(title, if (confirm) ButtonStyle.PRIMARY else ButtonStyle.SECONDARY) {
                 hideQuestion()
                 if (activeView && !locked() && original === currentInputConnection) {
                     renderBar()
                     action()
                 }
-            }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = style.dp(4) })
+            }, LinearLayout.LayoutParams(if (stack) 0 else -2, -2, if (stack) 1f else 0f)
+                .apply { marginStart = style.dp(4) })
         }
         choice(yes, true, accept)
         choice("بازگشت", false, decline)
@@ -633,7 +643,8 @@ class VoiceKeyboard : InputMethodService() {
             question.visibility == View.VISIBLE || !voiceActive()) return
         val owner = currentInputEditorInfo?.packageName?.takeIf { it.isNotBlank() } ?: return
         if (store.pendingFor(owner) == null) return
-        val questionText = if (store.pendingIsFull()) "گفتار اصلاح شد. کل متن درج شود؟" else "ادامهٔ گفتار این برنامه درج شود؟"
+        val questionText = if (store.pendingIsFull()) "گفتار اصلاح شد. کل متن درج شود؟"
+            else "صفحه قفل شد، اما گفتار ادامه داشت. آیا درج شود؟"
         ask(questionText, "درج", store::forgetPending) {
             if (owner == currentInputEditorInfo?.packageName && !field.privateEditor) {
                 store.pendingFor(owner)?.let { currentInputConnection?.commitText(it, 1) }
@@ -648,46 +659,34 @@ class VoiceKeyboard : InputMethodService() {
         val model = AvaModel(this)
         if (!model.selected.supports(language)) return tell("برای عربی، مدل آوا را در تنظیمات انتخاب کنید.")
         if (!model.ready(language)) {
-            android.widget.Toast.makeText(this, "مدل " + model.selected.label + " برای زبان " + language.label + " را دریافت کنید.",
+            android.widget.Toast.makeText(this, trf("مدل {0} برای زبان {1} را دریافت کنید.", tr(model.selected.label), tr(language.label)),
                 android.widget.Toast.LENGTH_LONG).show()
             return settings(SETUP)
         }
         val input = currentInputConnection ?: return
         val background = KeyboardCaptureService.canNotify(this) && voicePreferences.getBoolean("backgroundVoice", true)
-        val notice = if (background) "archiveLocked070" else "archiveNotice070"
+        val archive = options.flag("archiveDictation")
+        val notice = when {
+            archive -> if (background) "archiveLocked070" else "archiveNotice070"
+            background -> "temporaryLocked"
+            else -> "temporaryNotice"
+        }
         if (!field.privateEditor && !voicePreferences.getBoolean(notice, false)) {
-            val label = "صدا و گفتار با نام برنامه روی گوشی ذخیره می‌شود." +
-                if (background) " هنگام قفل، ضبط تا ۱۰ ثانیه سکوت ادامه دارد." else " هنگام قفل ضبط پایان می‌یابد."
+            val label = tr(if (archive) "صدا و گفتار با نام برنامه روی گوشی ذخیره می‌شود."
+                else "صدا و گفتار در تاریخچه ذخیره نمی‌شود.") + " " +
+                tr(if (background) "هنگام قفل، ضبط تا ۱۰ ثانیه سکوت ادامه دارد." else "هنگام قفل ضبط پایان می‌یابد.")
             return ask(label, "شروع") {
                 voicePreferences.edit().putBoolean(notice, true).apply()
                 toggle()
             }
         }
-        val session = if (field.privateEditor) null else try {
-            KeyboardSession.create(this, currentInputEditorInfo?.packageName.orEmpty(), background)
-        } catch (_: Exception) {
-            return tell("فضای ذخیرهٔ صدا در دسترس نیست.")
-        }
+        val session = if (field.privateEditor) null else
+            KeyboardSession.create(this, currentInputEditorInfo?.packageName.orEmpty(), background, archive)
         val job = LiveCapture(session?.file?.nameWithoutExtension ?: "ime", null).apply { keyboard = session }
         capture = job
         editor = input
         preview = ""
         draft = KeyboardDictation()
-        val selected = input.getSelectedText(0)
-        if (selected != null && selected.length > 32_000) {
-            clearDraft()
-            return tell("پیش از گفتار، انتخاب متن بلند را بردارید.")
-        }
-        initialSelection = selected?.toString().orEmpty()
-        root.removeCallbacks(clearMessage)
-        message = ""
-        typing.reset()
-        if (panel != KeyboardPanel.VOICE && panel != KeyboardPanel.KEYS) open(KeyboardPanel.KEYS)
-        else {
-            grid.glideEnabled = false
-            voiceRow.visibility = View.GONE
-            renderBar()
-        }
         val started = store.dictate(job, update = { text ->
             if (current(job) && text.isNotBlank()) {
                 compose(input, draft.recognize(text))
@@ -709,8 +708,25 @@ class VoiceKeyboard : InputMethodService() {
             }
             if (session?.detached == true) offerPending()
         }, target = language)
-        if (started) KeyboardCaptureService.keepAlive(this, job)
-        else abandon("میکروفون یا مدل مشغول است.")
+        if (!started) return abandon("میکروفون یا مدل مشغول است.")
+        // The target editor may block on IPC. Capture already owns the microphone request
+        // before asking for the selected text and rebuilding the keys.
+        val selected = input.getSelectedText(0)
+        if (selected != null && selected.length > 32_000) {
+            abandon(discard = true)
+            return tell("پیش از گفتار، انتخاب متن بلند را بردارید.")
+        }
+        initialSelection = selected?.toString().orEmpty()
+        KeyboardCaptureService.keepAlive(this, job)
+        root.removeCallbacks(clearMessage)
+        message = ""
+        typing.reset()
+        if (panel != KeyboardPanel.VOICE && panel != KeyboardPanel.KEYS) open(KeyboardPanel.KEYS)
+        else {
+            drawKeys()
+            voiceRow.visibility = View.GONE
+            renderBar()
+        }
     }
 
     private fun clearDraft() {
@@ -787,6 +803,9 @@ class VoiceKeyboard : InputMethodService() {
         if (!::grid.isInitialized) return
         abandon()
         activeView = true
+        mic.text = tr("شروع گفتار")
+        (voiceRow.getChildAt(1) as Button).text = tr("حروف")
+        voiceRow.layoutDirection = UiPrefs.direction
         field = KeyboardField(info?.inputType ?: 0, info?.imeOptions ?: 0, locked())
         clips.observe(!field.privateEditor)
         language = if (field.ascii) Language.ENGLISH else options.language

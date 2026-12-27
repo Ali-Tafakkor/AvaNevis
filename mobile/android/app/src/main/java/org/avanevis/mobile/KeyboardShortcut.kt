@@ -83,7 +83,7 @@ class KeyboardShortcut : AccessibilityService() {
             setOnClickListener {
                 if (!voiceActive() || getSystemService(KeyguardManager::class.java).isKeyguardLocked) return@setOnClickListener
                 if (runCatching { softKeyboardController.switchToInputMethod(voiceId()) }.getOrDefault(false)) hide()
-                else Toast.makeText(context, "تایپ صوتی را از فهرست صفحه‌کلیدها انتخاب کنید.", Toast.LENGTH_SHORT).show()
+        else Toast.makeText(context, tr("تایپ صوتی را از فهرست صفحه‌کلیدها انتخاب کنید."), Toast.LENGTH_SHORT).show()
             }
         }
         var down = 0f

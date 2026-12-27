@@ -19,6 +19,21 @@ internal class KeyboardTyping(private val lexicon: KeyboardLexicon, private val 
     private var beforePreview: List<String>? = null
     private var canEndSentence = false
 
+    // Let the host editor perform the operation. In particular copy-all must not
+    // read a truncated prefix into the IME or replace a selection with clipboard data.
+    fun editText(input: InputConnection, field: KeyboardField, code: String, locked: Boolean): Boolean {
+        if (field.privateEditor || locked) return false
+        fun action(id: Int) = input.performContextMenuAction(id)
+        return when (code) {
+            "#copyAll" -> action(android.R.id.selectAll) && action(android.R.id.copy)
+            "#all" -> action(android.R.id.selectAll)
+            "#copy" -> action(android.R.id.copy)
+            "#cut" -> action(android.R.id.cut)
+            "#paste" -> action(android.R.id.paste)
+            else -> false
+        }
+    }
+
     fun reset(at: Int = -1) {
         word = ""
         beforePreview = null

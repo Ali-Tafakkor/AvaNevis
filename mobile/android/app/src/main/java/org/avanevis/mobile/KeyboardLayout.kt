@@ -13,6 +13,7 @@ internal data class TypingKey(
     val description: String = label,
     val active: Boolean = false,
     val operatorIndex: Int = -1,
+    val holdCommand: String? = null,
 )
 
 internal enum class KeyPage { LETTERS, SYMBOLS, MORE, NUMBERS, PHONE, DATE }
@@ -36,7 +37,7 @@ internal object KeyboardLayout {
         Language.ARABIC -> arabicLetters
     }
 
-    private val back = TypingKey("#back", "⌫", 1.5f, description = "پاک کردن")
+    private val back = TypingKey("#back", "⌫", 1.5f, description = "پس‌بر")
     private val languageKey = TypingKey("#language", "◎", description = "تغییر زبان")
     private val spacer = TypingKey("#spacer", "", .5f)
     private val hide = TypingKey("#hide", "⌄", description = "بستن صفحه‌کلید")
@@ -63,7 +64,8 @@ internal object KeyboardLayout {
     )
 
     fun rows(language: Language, skin: KeyboardSkin, page: KeyPage, shift: Int,
-        numberRow: Boolean, nativeDigits: Boolean, inputType: Int, enterLabel: String): List<List<TypingKey>> {
+        numberRow: Boolean, nativeDigits: Boolean, inputType: Int, enterLabel: String,
+        allowEditing: Boolean = true): List<List<TypingKey>> {
         val enter = TypingKey("#enter", enterLabel, 1.5f,
             description = if (enterLabel == "↵") "خط جدید" else enterLabel)
         val digits = when {
@@ -75,12 +77,13 @@ internal object KeyboardLayout {
         if (page == KeyPage.NUMBERS || page == KeyPage.PHONE || page == KeyPage.DATE) {
             return keypad(page, language, digits, inputType, enter, skin)
         }
+        val editing = allowEditing && canDictate(inputType)
         return buildList {
             if (page == KeyPage.LETTERS) {
-                if (numberRow) add(digitRow(language, digits))
+                if (numberRow) add(digitRow(language, digits, editing))
                 addAll(letters(language, skin, shift, if (numberRow) "" else digits))
             } else {
-                addAll(symbols(language, skin, page, digits))
+                addAll(symbols(language, skin, page, digits, editing))
             }
             add(bottom(language, skin, page, inputType, digits, enter))
         }
@@ -139,20 +142,29 @@ internal object KeyboardLayout {
         )
     }
 
-    private fun digitRow(language: Language, digits: String) = digits.mapIndexed { index, c ->
+    private fun digitRow(language: Language, digits: String, editing: Boolean) = digits.mapIndexed { index, c ->
         val other = if (digits != ASCII) ASCII else when (language) {
             Language.PERSIAN -> PERSIAN
             Language.ARABIC -> ARABIC
             Language.ENGLISH -> "¹²³⁴⁵⁶⁷⁸⁹⁰"
         }
-        TypingKey(c.toString(), alternatives = listOf(other[index].toString()))
+        // Position follows the physical row independently of the displayed digit script.
+        val shortcut = when (ASCII[index]) {
+            '1' -> "#numbers"
+            '7' -> if (editing) "#all" else null
+            '8' -> if (editing) "#copyAll" else null
+            '9' -> if (editing) "#paste" else null
+            else -> null
+        }
+        TypingKey(c.toString(), alternatives = listOf(other[index].toString()), holdCommand = shortcut)
     }
 
     private fun symbolRow(chars: String) = chars.map { c ->
         TypingKey(c.toString(), alternatives = alternatives[c].orEmpty().map { it.toString() })
     }
 
-    private fun symbols(language: Language, skin: KeyboardSkin, page: KeyPage, digits: String): List<List<TypingKey>> {
+    private fun symbols(language: Language, skin: KeyboardSkin, page: KeyPage, digits: String,
+        editing: Boolean): List<List<TypingKey>> {
         val first = page == KeyPage.SYMBOLS
         val google = skin == KeyboardSkin.GOOGLE
         val latin = language == Language.ENGLISH
@@ -164,10 +176,10 @@ internal object KeyboardLayout {
             val top = if (first) samsungShortcuts[0] else "\u0060~\\|{}€£¥$"
             val middle = if (!first) "°•○●□■♤♡◇♧" else if (latin) "!@#$%^&*()" else "!@#﷼٪^&*()"
             val tail = if (!first) "☆▪¤《》¡¿" else if (latin) samsungShortcuts[2] else "-'\":؛،؟"
-            return listOf(digitRow(language, if (first) digits else ASCII), symbolRow(top),
+            return listOf(digitRow(language, if (first) digits else ASCII, editing), symbolRow(top),
                 symbolRow(middle), listOf(switch) + symbolRow(tail) + back)
         }
-        val top = if (first) digitRow(language, digits) else symbolRow("~\u0060|•√π÷×§∆")
+        val top = if (first) digitRow(language, digits, editing) else symbolRow("~\u0060|•√π÷×§∆")
         val middle = if (!first) "£¥$¢^°={}\\" else if (latin) "@#$%&-*+()" else "@#﷼_&-+()،"
         val tail = if (!first) { if (latin) "_<>[]©®" else "٪©®™✓[]" }
             else if (latin) "!\"':;?/" else "/«»:؛!؟"

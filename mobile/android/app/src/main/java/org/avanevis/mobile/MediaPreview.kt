@@ -22,6 +22,7 @@ internal class MediaPreview(
     context: Context,
     private val source: Uri,
     private val style: MobileStyle,
+    private val audioName: String,
 ) : LinearLayout(context), SurfaceHolder.Callback {
     private val audio = context.getSystemService(AudioManager::class.java)
     private val attributes = AudioAttributes.Builder()
@@ -42,10 +43,22 @@ internal class MediaPreview(
         addView(video, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
         minimumHeight = style.dp(150)
     }
-    private val play: Button = style.button("پخش فایل اصلی", ButtonStyle.SECONDARY, MobileIcon.PLAY) { toggle() }
+    private val play: Button = style.button("", ButtonStyle.SECONDARY) { toggle() }.apply {
+        setPadding(0, 0, 0, 0)
+    }
+    private fun playbackAction(label: String, playing: Boolean = false) {
+        play.contentDescription = tr(label)
+        play.background = android.graphics.drawable.RippleDrawable(
+            ColorStateList.valueOf(0x33b8cec6),
+            android.graphics.drawable.LayerDrawable(arrayOf(
+                style.shape(MobileColors.deepGreen, 15, MobileColors.border),
+                style.glyph(if (playing) MobileIcon.PAUSE else MobileIcon.PLAY, MobileColors.mint, 23)
+            )).apply { setLayerGravity(1, Gravity.CENTER) }, style.shape(android.graphics.Color.WHITE, 15)
+        )
+    }
     private val timeline = SeekBar(context).apply {
         visibility = View.GONE
-        contentDescription = "موقعیت پخش"
+        contentDescription = tr("موقعیت پخش")
         layoutDirection = View.LAYOUT_DIRECTION_LTR
         progressTintList = ColorStateList.valueOf(MobileColors.mint)
         thumbTintList = ColorStateList.valueOf(MobileColors.mint)
@@ -79,12 +92,20 @@ internal class MediaPreview(
 
     init {
         orientation = VERTICAL
-        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        layoutDirection = UiPrefs.direction
         background = style.shape(MobileColors.panel, 22, MobileColors.border)
         setPadding(style.dp(13), style.dp(10), style.dp(13), style.dp(10))
         video.holder.addCallback(this)
         addView(videoFrame, LayoutParams(LayoutParams.MATCH_PARENT, style.dp(180)))
-        addView(play, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        val row = style.row()
+        playbackAction("پخش فایل اصلی")
+        row.addView(play, LayoutParams(style.dp(54), style.dp(48)))
+        row.addView(style.text(audioName, 14, emphasis = true, literal = true).apply {
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+        }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = style.dp(12) })
+        addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(timeline, LayoutParams(LayoutParams.MATCH_PARENT, style.dp(42)))
         addView(playerStatus, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         playerStatus.visibility = View.GONE
@@ -102,7 +123,7 @@ internal class MediaPreview(
 
     private fun load() {
         play.isEnabled = false
-        play.text = "در حال آماده‌سازی پخش"
+        playbackAction("در حال آماده‌سازی پخش")
         try {
             val next = MediaPlayer()
             player = next
@@ -119,7 +140,7 @@ internal class MediaPreview(
                 timeline.progress = target.toInt()
                 showTime(target.toInt(), duration)
                 if (current.videoWidth > 0 && current.videoHeight > 0) configureVideo(current)
-                if (hasWindowFocus()) startPlayback(current) else play.text = "پخش فایل اصلی"
+                if (hasWindowFocus()) startPlayback(current) else playbackAction("پخش فایل اصلی")
             }
             next.setOnCompletionListener {
                 pausePlayback()
@@ -150,9 +171,9 @@ internal class MediaPreview(
 
     private fun startPlayback(current: MediaPlayer) {
         if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            playerStatus.text = "صدا فعلاً در دسترس نیست."
+            playerStatus.text = tr("صدا فعلاً در دسترس نیست.")
             playerStatus.visibility = View.VISIBLE
-            play.text = "پخش فایل اصلی"
+            playbackAction("پخش فایل اصلی")
             return
         }
         val started = runCatching { current.start() }.isSuccess
@@ -160,7 +181,7 @@ internal class MediaPreview(
             showError()
             return
         }
-        play.text = "مکث پخش"
+        playbackAction("مکث پخش", true)
         removeCallbacks(tick)
         post(tick)
     }
@@ -182,7 +203,7 @@ internal class MediaPreview(
     fun pausePlayback() {
         if (ready) {
             runCatching { player?.let { if (it.isPlaying) it.pause() } }
-            play.text = "پخش فایل اصلی"
+            playbackAction("پخش فایل اصلی")
         }
         removeCallbacks(tick)
         audio.abandonAudioFocusRequest(focus)
@@ -198,7 +219,7 @@ internal class MediaPreview(
     private fun time(value: Int): String {
         val seconds = value / 1000
         val raw = String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
-        return raw.map { if (it in '0'..'9') '۰' + (it - '0') else it }.joinToString("")
+        return uiNumber(raw)
     }
 
     private fun showError() {
@@ -206,10 +227,10 @@ internal class MediaPreview(
         videoFrame.visibility = View.GONE
         timeline.visibility = View.GONE
         play.isEnabled = true
-        play.text = "تلاش دوباره برای پخش"
+        playbackAction("تلاش دوباره برای پخش")
         playerStatus.textDirection = View.TEXT_DIRECTION_RTL
         playerStatus.visibility = View.VISIBLE
-        playerStatus.text = "پخش فایل اصلی در دسترس نیست."
+        playerStatus.text = tr("پخش فایل اصلی در دسترس نیست.")
     }
 
     private fun releasePlayer() {

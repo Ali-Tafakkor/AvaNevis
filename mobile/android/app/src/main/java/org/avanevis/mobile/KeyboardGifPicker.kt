@@ -123,7 +123,7 @@ class KeyboardGifPicker : Activity() {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 try {
-                    startActivity(Intent.createChooser(share, "اشتراک‌گذاری GIF"))
+                startActivity(Intent.createChooser(share, tr("اشتراک‌گذاری GIF")))
                 } catch (_: RuntimeException) {
                     message(this, "اشتراک‌گذاری این تصویر ممکن نشد.")
                 }
@@ -161,7 +161,7 @@ class KeyboardGifPicker : Activity() {
         private val expire = Runnable { clear() }
 
         private fun message(context: Context, value: String) =
-            Toast.makeText(context.applicationContext, value, Toast.LENGTH_LONG).show()
+            Toast.makeText(context.applicationContext, tr(value), Toast.LENGTH_LONG).show()
 
         private fun accepts(info: EditorInfo) =
             info.contentMimeTypes?.any { ClipDescription.compareMimeTypes(MIME, it) } == true

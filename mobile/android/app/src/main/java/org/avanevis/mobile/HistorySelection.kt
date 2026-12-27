@@ -23,7 +23,7 @@ internal class HistorySelection(
     private val rows = linkedMapOf<String, CheckBox>()
     private var changingGroup = false
     val all = CheckBox(action.context).apply {
-        text = "انتخاب همه"
+        text = tr("انتخاب همه")
         textSize = 14f
         typeface = style.face(true)
         setTextColor(MobileColors.mint)

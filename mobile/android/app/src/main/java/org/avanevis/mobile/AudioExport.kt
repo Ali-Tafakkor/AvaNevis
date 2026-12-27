@@ -24,8 +24,7 @@ internal object AudioExport {
     private val invalid = Regex("[\\\\/:*?\"<>|\\p{Cntrl}\\u202A-\\u202E\\u2066-\\u2069]")
 
     fun fileName(title: String, extension: String): String {
-        val stem = title.replace(invalid, "_").trim().trim('.')
-            .replace(Regex("(?i)\\.(mp3|wav|m4a)$"), "").trim().trim('.')
+        val stem = ResultNames.stem(title.replace(invalid, "_").trim().trim('.')).trim().trim('.')
         // Android file systems limit a path component in bytes, not Kotlin characters.
         var end = minOf(stem.length, 110)
         while (end > 0 && (stem[end - 1].isHighSurrogate() || stem.substring(0, end).toByteArray().size > 230)) end--

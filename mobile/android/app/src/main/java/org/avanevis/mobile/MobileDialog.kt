@@ -31,7 +31,7 @@ internal class MobileDialog(
 
     init {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
-        setTitle(title)
+        setTitle(tr(title))
         setCanceledOnTouchOutside(false)
         card.setPadding(style.dp(19), style.dp(17), style.dp(19), style.dp(14))
         card.isFocusableInTouchMode = true
@@ -72,7 +72,7 @@ internal class MobileDialog(
             setDimAmount(.70f)
             setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
-            decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
+            decorView.layoutDirection = UiPrefs.direction
         }
         card.requestFocus()
     }
@@ -127,7 +127,7 @@ internal class MobileDialog(
             minWidth = style.dp(48)
             minHeight = style.dp(48)
             buttonTintList = ColorStateList.valueOf(MobileColors.mint)
-            contentDescription = listOfNotNull(label, detail, description).joinToString("، ")
+            contentDescription = listOfNotNull(tr(label), detail, description?.let(::tr)).joinToString("، ")
             setOnCheckedChangeListener { _, checked -> onChange(checked) }
         }
         val labels = style.column().apply {

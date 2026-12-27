@@ -30,21 +30,22 @@ class KeyboardCaptureService : Service() {
         }
         try {
             val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(NotificationChannel(CHANNEL, "تایپ صوتی کیبورد", NotificationManager.IMPORTANCE_LOW))
+            manager.createNotificationChannel(NotificationChannel(CHANNEL, tr("تایپ صوتی کیبورد"), NotificationManager.IMPORTANCE_LOW))
             val current = job?.takeIf { it.id == intent?.getStringExtra("id") && it.keyboard?.allowLocked == true }
+            val archive = current?.keyboard?.archive == true
             val open = PendingIntent.getActivity(this, ID, Intent(this, MainActivity::class.java)
-                .setAction(HISTORY).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                .setAction(if (archive) HISTORY else null).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE)
             val save = PendingIntent.getService(this, ID, Intent(this, KeyboardCaptureService::class.java)
                 .setAction(SAVE).setData(Uri.parse("avanevis://finish-keyboard/${current?.id}")),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
             val notification = Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("آوانویس · تایپ صوتی کیبورد")
-                .setContentText("هنگام قفل پس از ۱۰ ثانیه سکوت ذخیره می‌شود.")
+                .setContentTitle(tr("آوانویس · تایپ صوتی کیبورد"))
+                .setContentText(tr("هنگام قفل، ضبط پس از ۱۰ ثانیه سکوت پایان می‌یابد."))
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
-                .addAction(Notification.Action.Builder(null, "پایان و ذخیره", save).build())
+                .addAction(Notification.Action.Builder(null, tr(if (archive) "پایان و ذخیره" else "پایان گفتار"), save).build())
                 .apply { if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE) }
                 .build()
             if (Build.VERSION.SDK_INT >= 30) startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
@@ -96,7 +97,7 @@ class KeyboardCaptureService : Service() {
             return manager.areNotificationsEnabled() && manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
         }
         private fun unavailable(context: Context) {
-            android.widget.Toast.makeText(context, "ضبط هنگام قفل در دسترس نیست. با خروج، گفتار ذخیره می‌شود.",
+            android.widget.Toast.makeText(context, tr("ضبط هنگام قفل در دسترس نیست. با خروج، ضبط پایان می‌یابد."),
                 android.widget.Toast.LENGTH_LONG).show()
         }
         internal fun keepAlive(context: Context, job: LiveCapture) {
