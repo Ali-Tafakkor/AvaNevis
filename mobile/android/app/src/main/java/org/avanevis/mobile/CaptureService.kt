@@ -54,7 +54,7 @@ class CaptureService : Service() {
             val initial = if (system) "آماده‌سازی ضبط صدای سیستم" else "آماده‌سازی میکروفون"
             promote(initial, system, includeMic)
             if (store.captureId != null) {
-                store.reportCaptureFailure(system)
+                store.reportCaptureFailure(system, "busy")
                 shutdown()
                 return START_NOT_STICKY
             }
@@ -83,10 +83,10 @@ class CaptureService : Service() {
                 detach = store.addListener(::refresh)
                 refresh()
             }
-        } catch (_: RuntimeException) {
+        } catch (error: RuntimeException) {
             finishCapture(interrupted = system)
             shutdown()
-            store.reportCaptureFailure(system)
+            store.reportCaptureFailure(system, if (error is SecurityException) "permission_denied" else "capture_error")
         }
         return START_NOT_STICKY
     }

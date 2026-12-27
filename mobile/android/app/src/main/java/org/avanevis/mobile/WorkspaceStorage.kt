@@ -63,6 +63,7 @@ internal class WorkspaceStorage(context: Context) {
             put("partial", item.partial)
             put("createdAt", item.createdAt)
             put("language", item.language.code)
+            put("modelLabel", item.modelLabel)
             put("originalTitle", item.originalTitle)
             put("elapsedMillis", item.elapsedMillis)
             put("recordingSource", item.recordingSource?.toString())
@@ -120,6 +121,7 @@ internal class WorkspaceStorage(context: Context) {
             obj.optLong("createdAt"), parseLanguage(obj.optString("language")) ?: Language.PERSIAN,
             original, obj.elapsed(), source, obj.kind() ?: legacyKind(source, original), obj.millis("durationMillis"),
             Conversation.read(obj.optJSONObject("conversation")),
+            obj.optional("modelLabel") ?: "آوا",
         )
     }
 
@@ -127,7 +129,10 @@ internal class WorkspaceStorage(context: Context) {
         val id = obj.optional("id") ?: return null
         val source = obj.source("source") ?: return null
         val kind = obj.kind()?.takeIf { it != InputKind.FILE } ?: return null
-        val localFormat = if (kind == InputKind.SYSTEM) InputKind.LIVE else kind
+        val localFormat = when (kind) {
+            InputKind.SYSTEM, InputKind.KEYBOARD -> InputKind.LIVE
+            else -> kind
+        }
         if (legacyKind(source, "") != localFormat) return null
         return SavedRecording(id, source, kind, obj.optString("audioTitle", kind.label),
             obj.optString("textTitle", kind.label), obj.optLong("createdAt"), obj.millis("durationMillis"))

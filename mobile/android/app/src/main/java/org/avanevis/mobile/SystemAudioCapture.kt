@@ -14,7 +14,10 @@ import java.io.IOException
 enum class PlaybackSignal(val label: String) {
     WAITING("در انتظار صدای سیستم"),
     RECEIVING("صدای سیستم دریافت می‌شود"),
-    QUIET("صدای قابل‌ضبطی از سیستم دریافت نمی‌شود"),
+    QUIET("از پخش فعلی صدای قابل‌ضبطی دریافت نمی‌شود"),
+    NO_FRAMES("اندروید هنوز داده‌ای از صدای سیستم نداده است");
+
+    val needsAttention get() = this == QUIET || this == NO_FRAMES
 }
 
 enum class CaptureMicrophone(val label: String) {
@@ -33,12 +36,51 @@ internal class SystemAudioSession(includeMicrophone: Boolean) {
         private set
 
     var heardPlayback = false
+        private set
+    var receivedPlaybackFrames = false
+        private set
+    private var began = 0L
+    private var receivedSinceStart = false
+    private var lastPlayback: Long? = null
     var heardMicrophone = false
     val hasAudio: Boolean get() = heardPlayback || heardMicrophone
+
+    fun startPlayback(now: Long) {
+        began = now
+        receivedSinceStart = false
+        lastPlayback = null
+    }
+
+    fun observePlayback(data: ShortArray, offset: Int, count: Int, now: Long) {
+        receivedPlaybackFrames = true
+        receivedSinceStart = true
+        // Playback is digital PCM. Allow quiet samples without counting near-zero noise as signal.
+        if (hasSignal(data, offset, count, threshold = 8)) {
+            heardPlayback = true
+            lastPlayback = now
+        }
+    }
+
+    fun playbackSignal(now: Long): PlaybackSignal {
+        val last = lastPlayback
+        return when {
+            last != null && now - last < 3_000L -> PlaybackSignal.RECEIVING
+            now - began < 3_000L -> PlaybackSignal.WAITING
+            receivedSinceStart -> PlaybackSignal.QUIET
+            else -> PlaybackSignal.NO_FRAMES
+        }
+    }
 
     fun disableMicrophone() {
         includeMicrophone = false
     }
+}
+
+private fun hasSignal(data: ShortArray, offset: Int, count: Int, threshold: Int): Boolean {
+    for (index in offset until offset + count) {
+        if (data[index] > threshold || data[index] < -threshold) return true
+    }
+    return false
 }
 
 internal fun mixMicrophone(playback: ShortArray, offset: Int, microphone: ShortArray, count: Int) {
@@ -73,14 +115,13 @@ internal class SystemAudioInput(
     private var microphoneState = CaptureMicrophone.OFF
     private var lastMicCheck = 0L
     private var began = 0L
-    private var lastPlayback = 0L
     private var status: SystemAudioStatus? = null
     override val hasAudio: Boolean get() = session.hasAudio
 
     override fun start() {
         playback.startChecked()
         began = SystemClock.elapsedRealtime()
-        lastPlayback = -1L
+        session.startPlayback(began)
         lastMicCheck = began - MIC_CHECK_INTERVAL
         if (session.includeMicrophone) {
             microphone = openMicrophone()
@@ -116,10 +157,7 @@ internal class SystemAudioInput(
         }
         val count = playback.read(buffer, offset, minOf(buffer.size - offset, microphoneSamples.size), AudioRecord.READ_NON_BLOCKING)
         if (count > 0) {
-            if (hasSignal(buffer, offset, count)) {
-                session.heardPlayback = true
-                lastPlayback = now
-            }
+            session.observePlayback(buffer, offset, count, now)
             readMicrophone(buffer, offset, count, now)
         }
         publish(now)
@@ -143,25 +181,13 @@ internal class SystemAudioInput(
             releaseMicrophone()
             microphoneState = CaptureMicrophone.UNAVAILABLE
         } else if (session.includeMicrophone && read > 0 && microphoneState == CaptureMicrophone.AVAILABLE) {
-            if (hasSignal(microphoneSamples, 0, read)) session.heardMicrophone = true
+            if (hasSignal(microphoneSamples, 0, read, threshold = 48)) session.heardMicrophone = true
             mixMicrophone(buffer, offset, microphoneSamples, read)
         }
     }
 
-    private fun hasSignal(data: ShortArray, offset: Int, count: Int): Boolean {
-        for (index in offset until offset + count) {
-            if (data[index] > SILENCE_THRESHOLD || data[index] < -SILENCE_THRESHOLD) return true
-        }
-        return false
-    }
-
     private fun publish(now: Long) {
-        val signal = when {
-            lastPlayback >= 0L && now - lastPlayback < QUIET_INTERVAL -> PlaybackSignal.RECEIVING
-            now - began < QUIET_INTERVAL -> PlaybackSignal.WAITING
-            else -> PlaybackSignal.QUIET
-        }
-        val next = SystemAudioStatus(signal, microphoneState)
+        val next = SystemAudioStatus(session.playbackSignal(now), microphoneState)
         if (status != next) {
             status = next
             update(next)
@@ -185,8 +211,6 @@ internal class SystemAudioInput(
     }
 
     private companion object {
-        const val QUIET_INTERVAL = 8_000L
         const val MIC_CHECK_INTERVAL = 250L
-        const val SILENCE_THRESHOLD = 48
     }
 }

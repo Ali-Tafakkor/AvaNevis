@@ -1,5 +1,11 @@
 <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+    android:settingsActivity="org.avanevis.mobile.KeyboardSetup"
     android:supportsSwitchingToNextInputMethod="true">
-    <subtype android:label="@string/voice_name" android:imeSubtypeMode="voice"
+    <subtype android:label="@string/ime_fa" android:imeSubtypeMode="keyboard"
         android:imeSubtypeLocale="fa_IR" android:languageTag="fa-IR" />
+    <subtype android:label="@string/ime_en" android:imeSubtypeMode="keyboard" android:isAsciiCapable="true"
+        android:imeSubtypeLocale="en_US" android:languageTag="en-US"
+        android:imeSubtypeExtraValue="AsciiCapable,EnabledWhenDefaultIsNotAsciiCapable" />
+    <subtype android:label="@string/ime_ar" android:imeSubtypeMode="keyboard"
+        android:imeSubtypeLocale="ar" android:languageTag="ar" />
 </input-method>

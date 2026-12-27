@@ -43,6 +43,13 @@
             </intent-filter>
         </activity>
 
+        <activity-alias android:name=".KeyboardSetup" android:targetActivity=".MainActivity"
+            android:label="@string/voice_name" android:exported="true" />
+        <activity android:name=".KeyboardGifPicker" android:exported="false"
+            android:excludeFromRecents="true" android:taskAffinity="org.avanevis.mobile.gifpicker"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <service android:name=".KeyboardCaptureService" android:exported="false"
+            android:foregroundServiceType="microphone" />
         <service android:name=".CaptureService" android:exported="false"
             android:foregroundServiceType="microphone|mediaProjection" />
         <service android:name=".VoiceKeyboard" android:exported="true"

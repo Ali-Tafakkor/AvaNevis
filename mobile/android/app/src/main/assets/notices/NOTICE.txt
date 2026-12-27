@@ -10,9 +10,26 @@ https://github.com/dkaraush/tinyasr/tree/9511b37225efa610c9b7c7740d735c81f3fd03a
 Model weights are pinned to:
 https://github.com/dkaraush/tinyasr/tree/fd5849b95a9bc7512f0c834158451aae219191fe
 
+The optional Shenava Rizeh v1.6 speech model by Reza Sayar (Reza2kn)
+uses the same TinyASR engine. GPL-3.0-or-later. Original model, credits,
+training and conversion source:
+https://huggingface.co/Reza2kn/Shenava-Rizeh-v1.6/tree/ba40e475ebb59484ef5ffbfdd7cb030848525e34
+The mobile model ZIP renames shenava-rizeh-v1.6.tzf to en-fa.tzf without
+changing the weights. No KenLM package is included.
+The TinyASR base model used YODAS v3 (ESPnet, CC BY 3.0).
+https://huggingface.co/datasets/espnet/yodas3
+https://creativecommons.org/licenses/by/3.0/
+Both voice models use Silero VAD v5 (MIT), by the Silero Team.
+https://github.com/snakers4/silero-vad/tree/v5.0
+The licenses are in GPL-3.0.txt and MIT-Silero.txt.
+
 The Vazirmatn font is licensed under the SIL Open Font License 1.1.
 Font source: https://github.com/rastikerdar/vazirmatn
 The font copyright and license are reproduced in OFL-Vazirmatn.txt.
+
+The local Persian, English and Arabic keyboard word lists are adapted from
+wordfreq. Data attribution, modifications and the Creative Commons BY-SA 4.0
+license for these word lists are included in CC-BY-SA-wordfreq.txt.
 
 MP3 encoding uses the separately linked Shine 3.1.1 library.
 Source: https://github.com/toots/shine/tree/3.1.1

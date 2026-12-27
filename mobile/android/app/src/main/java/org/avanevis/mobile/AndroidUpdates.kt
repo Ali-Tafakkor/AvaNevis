@@ -13,20 +13,33 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.InputStream
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.security.MessageDigest
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
+import javax.net.ssl.SSLException
 
 internal data class AndroidRelease(val version: String, val url: String, val size: Long, val sha256: String) {
     fun json() = JSONObject().put("version", version).put("url", url).put("size", size).put("sha256", sha256)
 }
+
+internal class UpdateCheckFailure(
+    val code: String,
+    val httpStatus: Int? = null,
+    val retryAtMillis: Long? = null,
+    val retryable: Boolean = false,
+) : IOException(code)
 
 internal object AndroidReleases {
     private const val BASE = "https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/"
@@ -81,21 +94,47 @@ internal object AndroidReleases {
 
     data class Check(val unchanged: Boolean, val release: AndroidRelease?, val etag: String?)
 
-    fun check(current: String, etag: String?): Check {
-        val connection = connect(URL(RELEASES))
+    fun check(current: String, etag: String?, connection: HttpURLConnection = connect(URL(RELEASES))): Check {
         try {
             connection.setRequestProperty("Accept", "application/vnd.github+json")
             if (etag != null) connection.setRequestProperty("If-None-Match", etag)
-            return when (connection.responseCode) {
+            return when (val status = connection.responseCode) {
                 304 -> Check(true, null, etag)
                 200 -> Check(false, newest(current, JSONArray(connection.inputStream.bufferedReader().use { it.readText() })),
                     connection.getHeaderField("ETag"))
-                403, 429 -> throw IOException("GitHub rate limit or unavailable")
-                else -> throw IOException("GitHub update check failed")
+                else -> throw responseFailure(connection, status, System.currentTimeMillis())
             }
+        } catch (failure: UpdateCheckFailure) {
+            throw failure
+        } catch (_: SocketTimeoutException) {
+            throw UpdateCheckFailure("timeout", retryable = true)
+        } catch (_: SSLException) {
+            throw UpdateCheckFailure("network")
+        } catch (_: IOException) {
+            throw UpdateCheckFailure("network", retryable = true)
+        } catch (_: JSONException) {
+            throw UpdateCheckFailure("invalid_response", httpStatus = 200)
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun responseFailure(connection: HttpURLConnection, status: Int, now: Long): UpdateCheckFailure {
+        val retryAfter = connection.getHeaderField("Retry-After")?.trim()?.let { value ->
+            val seconds = value.toLongOrNull()?.takeIf { it in 0..(Long.MAX_VALUE - now) / 1000 }
+            if (seconds != null) now + seconds * 1000
+            else runCatching { ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() }
+                .getOrNull()
+        }
+        val exhausted = connection.getHeaderField("X-RateLimit-Remaining") == "0"
+        val reset = if (exhausted) connection.getHeaderField("X-RateLimit-Reset")?.toLongOrNull()
+            ?.takeIf { it in 1..Long.MAX_VALUE / 1000 }?.times(1000) else null
+        val rateLimited = status == 429 || (status == 403 && (exhausted || retryAfter != null))
+        val serverRetryAt = maxOf(retryAfter ?: 0L, reset ?: 0L).takeIf { it > now }
+        // A 403 without rate-limit headers can also be a secondary rate limit.
+        val retryAt = serverRetryAt ?: (now + 60_000L).takeIf { status == 403 || status == 429 }
+        return UpdateCheckFailure(if (rateLimited) "rate_limit" else "http_status", status, retryAt,
+            retryable = retryAt == null && (status == 408 || status in 500..599))
     }
 
     fun download(release: AndroidRelease, output: File, progress: (Int) -> Unit) {
@@ -160,6 +199,7 @@ internal class AndroidUpdates private constructor(private val context: Context) 
     val version: String = installed.versionName.orEmpty()
     private val listeners = linkedSetOf<() -> Unit>()
     private var confirmation: Intent? = null
+    private var nextAutomaticCheck = 0L
     var state = State(AndroidReleases.restore(preferences.getString("release", null), version), Stage.IDLE)
         private set
 
@@ -183,26 +223,50 @@ internal class AndroidUpdates private constructor(private val context: Context) 
         listeners.toList().forEach { it() }
     }
 
-    fun check() {
+    fun check(automatic: Boolean = false) {
         if (state.checking || state.stage in listOf(Stage.DOWNLOAD, Stage.INSTALL)) return
+        if (System.currentTimeMillis() < preferences.getLong("checkRetryAt", 0L)) {
+            if (!automatic) update(state.copy(message = "بررسی نسخه موقتاً در دسترس نیست. کمی بعد دوباره تلاش کنید."))
+            return
+        }
+        if (automatic && SystemClock.elapsedRealtime() < nextAutomaticCheck) return
         update(state.copy(checking = true, message = null))
+        val diagnostics = AppStore.get(context).diagnostics
         worker.execute {
+            val etag = preferences.getString("etag", null).takeIf { preferences.getString("checkedVersion", null) == version }
             val response = runCatching {
-                AndroidReleases.check(version, preferences.getString("etag", null).takeIf {
-                    preferences.getString("checkedVersion", null) == version
-                })
+                try {
+                    AndroidReleases.check(version, etag)
+                } catch (failure: UpdateCheckFailure) {
+                    if (!failure.retryable) throw failure
+                    diagnostics.event("update", "failed", "request", error = failure.code, httpStatus = failure.httpStatus)
+                    SystemClock.sleep(1_500L)
+                    AndroidReleases.check(version, etag)
+                }
             }
             main.post {
-                AppStore.get(context).diagnostics.event("update", if (response.isSuccess) "completed" else "failed", "update")
                 response.fold(onSuccess = { checked ->
+                    diagnostics.event("update", "completed", "update")
+                    nextAutomaticCheck = SystemClock.elapsedRealtime() + 5 * 60_000L
                     val release = if (checked.unchanged) state.release else checked.release
                     preferences.edit().putString("etag", checked.etag).putString("checkedVersion", version)
-                        .putString("release", release?.json()?.toString()).apply()
+                        .putString("release", release?.json()?.toString()).remove("checkRetryAt").apply()
                     val stage = if (release != null && isDownloaded(release)) Stage.READY else Stage.IDLE
                     if (release == null) worker.execute { apk.delete(); partial.delete() }
                     update(State(release, stage, message = if (release == null) "نسخهٔ تازه‌ای پیدا نشد." else null))
-                }, onFailure = {
-                    update(state.copy(checking = false, message = "بررسی گیت‌هاب انجام نشد. اتصال اینترنت را بررسی کنید."))
+                }, onFailure = { error ->
+                    val failure = error as? UpdateCheckFailure
+                    diagnostics.event("update", "failed", "update", error = failure?.code ?: "unexpected_error",
+                        httpStatus = failure?.httpStatus)
+                    nextAutomaticCheck = SystemClock.elapsedRealtime() + 30_000L
+                    failure?.retryAtMillis?.let { preferences.edit().putLong("checkRetryAt", it).apply() }
+                    val message = when (failure?.code) {
+                        "rate_limit" -> "گیت‌هاب درخواست‌ها را موقتاً محدود کرده است. کمی بعد بررسی کنید."
+                        "timeout" -> "پاسخ گیت‌هاب به‌موقع نرسید. دوباره تلاش کنید."
+                        "network" -> "اتصال به گیت‌هاب برقرار نشد. اتصال اینترنت را بررسی کنید."
+                        else -> "دریافت اطلاعات نسخه از گیت‌هاب انجام نشد. دوباره تلاش کنید."
+                    }
+                    update(state.copy(checking = false, message = message))
                 })
             }
         }

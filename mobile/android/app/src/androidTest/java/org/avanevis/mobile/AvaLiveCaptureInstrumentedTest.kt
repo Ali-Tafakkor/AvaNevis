@@ -40,6 +40,38 @@ class AvaLiveCaptureInstrumentedTest {
     }
 
     @Test
+    fun dictationDrainsShortUtteranceWhileModelLoads() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val model = AvaModel(context)
+        val language = Language.ENGLISH
+        if (!model.ready(language)) {
+            val offline = File(context.cacheDir, "qa-model.zip").takeIf(File::isFile)?.let(Uri::fromFile)
+            model.install(language, { false }, offline) {}
+        }
+        var closed = false
+        var stopped = false
+        lateinit var job: LiveCapture
+        job = LiveCapture("ime-test-short", null) {
+            object : LiveInput {
+                override fun start() = Unit
+                override fun stop() { stopped = true }
+                override fun close() { closed = true }
+                override fun read(buffer: ShortArray, offset: Int): Int {
+                    if (offset > 0) return 0
+                    buffer[0] = 5000
+                    job.action = LiveCapture.Action.SAVE
+                    return 2400
+                }
+            }
+        }
+        val result = job.run(context, model, language) {}
+        assertTrue(stopped && closed && !result.interrupted)
+        assertEquals(2400L, result.samples)
+        assertEquals(result.samples, job.samplesRead)
+        assertEquals(5000, job.peak)
+    }
+
+    @Test
     fun dictationRecognizesSpeechWithoutCreatingARecordingOrHistoryEntry() {
         val instrument = InstrumentationRegistry.getInstrumentation()
         val context = instrument.targetContext
@@ -97,6 +129,27 @@ class AvaLiveCaptureInstrumentedTest {
         mixMicrophone(playback, offset = 1, microphone = mic, count = 3)
 
         assertTrue(playback.contentEquals(shortArrayOf(123, Short.MAX_VALUE, Short.MIN_VALUE, 700, 1_234, 567)))
+    }
+
+    @Test
+    fun playbackDistinguishesMissingFramesSilenceAndQuietAudioAcrossResume() {
+        val session = SystemAudioSession(includeMicrophone = false)
+        session.startPlayback(1_000L)
+        assertEquals(PlaybackSignal.WAITING, session.playbackSignal(3_999L))
+        assertEquals(PlaybackSignal.NO_FRAMES, session.playbackSignal(4_000L))
+        assertTrue(!session.receivedPlaybackFrames)
+
+        session.observePlayback(shortArrayOf(100, 0, 0), offset = 1, count = 2, now = 4_010L)
+        assertEquals(PlaybackSignal.QUIET, session.playbackSignal(4_010L))
+        assertTrue(session.receivedPlaybackFrames && !session.hasAudio)
+
+        session.observePlayback(shortArrayOf(0, -16), offset = 0, count = 2, now = 4_020L)
+        assertEquals(PlaybackSignal.RECEIVING, session.playbackSignal(4_020L))
+        assertEquals(PlaybackSignal.QUIET, session.playbackSignal(7_020L))
+        session.startPlayback(8_000L)
+        assertEquals(PlaybackSignal.WAITING, session.playbackSignal(8_000L))
+        assertEquals(PlaybackSignal.NO_FRAMES, session.playbackSignal(11_000L))
+        assertTrue(session.heardPlayback && session.hasAudio)
     }
 
     @Test
