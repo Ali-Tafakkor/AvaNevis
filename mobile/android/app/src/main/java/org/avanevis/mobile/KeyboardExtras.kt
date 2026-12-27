@@ -65,7 +65,11 @@ internal class KeyboardExtras(
         hide()
     }
 
-    fun show(panel: KeyboardPanel, options: KeyboardOptions, field: KeyboardField, dark: Boolean) {
+    private var typingLanguage = Language.PERSIAN
+
+    fun show(panel: KeyboardPanel, options: KeyboardOptions, field: KeyboardField, dark: Boolean,
+             language: Language = options.language) {
+        typingLanguage = language
         this.options = options
         editor = field
         google = options.skin == KeyboardSkin.GOOGLE
@@ -272,7 +276,7 @@ internal class KeyboardExtras(
     private enum class Kind { EMOJI, MIX, TEXT }
 
     private fun symbolTabs(kind: Kind) = strip().apply {
-        val letters = when (options.language) {
+        val letters = when (typingLanguage) {
             Language.ENGLISH -> "ABC"
             Language.PERSIAN -> "اب‌پ"
             Language.ARABIC -> "أبج"
@@ -640,7 +644,7 @@ internal class KeyboardExtras(
         if (inline) header.addView(scroller, LayoutParams(0, -1, 1.8f))
         else addView(scroller, LayoutParams(-1, toolbar))
 
-        var language = options.language
+        var language = typingLanguage
         var shift = 0
         lateinit var keys: KeyboardGrid
         fun next(direction: Int): Language {

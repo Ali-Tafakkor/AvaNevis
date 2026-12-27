@@ -1161,6 +1161,38 @@ class MainActivity : Activity() {
         }
         add(speech)
         gap(12)
+        val clipboard = style.card()
+        with(clipboard) {
+            addView(style.text("کلیپ‌بورد", 17, emphasis = true))
+            addView(switchRow("تاریخچهٔ کلیپ‌بورد", options.flag(CLIP_HISTORY)) {
+                options.setFlag(CLIP_HISTORY, it)
+            }, LinearLayout.LayoutParams(MATCH, WRAP))
+            addView(style.text(CLIP_NOTICE, 13, MobileColors.muted))
+            with(style) { space(8) }
+            addView(View(this@MainActivity).apply { setBackgroundColor(MobileColors.border) },
+                LinearLayout.LayoutParams(MATCH, style.dp(1)))
+            val active = voicePreferences.getLong(SCREENSHOT_SINCE, 0) > 0 && canReadScreenshots()
+            addView(switchRow(SCREENSHOT_TITLE, active).apply {
+                setOnClickListener {
+                    if (!isChecked || canReadScreenshots()) {
+                        enableScreenshots(isChecked)
+                    } else {
+                        isChecked = false
+                        requestPermissions(screenshotPermissions(), SCREENSHOT_PERMISSION)
+                    }
+                }
+            }, LinearLayout.LayoutParams(MATCH, WRAP))
+            addView(style.text(SCREENSHOT_NOTICE, 13, MobileColors.muted))
+            if (!canReadScreenshots() && voicePreferences.getBoolean("askedPhotos", false)) {
+                addView(style.button("دسترسی عکس‌ها در تنظیمات گوشی", ButtonStyle.PLAIN) {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                    }.onFailure { toast("دسترسی به عکس‌ها را از تنظیمات گوشی فعال کنید.") }
+                })
+            }
+        }
+        add(clipboard)
+        gap(12)
         val typing = style.card()
         with(typing) {
             addView(style.text("شخصی‌سازی کیبورد", 17, emphasis = true))
@@ -2128,11 +2160,9 @@ class MainActivity : Activity() {
         val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         val dialog = popup("تازه‌های آوانویس", MobileIcon.HISTORY)
         val cards = listOf(
-            Triple(MobileIcon.EDIT, "نام‌گذاری صدا و متن", "نام صدا را بنویسید تا نام متن هم پر شود. اگر نام متن را جداگانه تغییر دهید، دیگر همراه نام صدا تغییر نمی‌کند."),
-            Triple(MobileIcon.MIC, "تایپ صوتی کیبورد", "هنگام آماده شدن مدل، گفتار در صف می‌ماند. با زدن پایان، تبدیل تا آخرین بخش صدا ادامه دارد."),
-            Triple(MobileIcon.HISTORY, "دیکته و حریم خصوصی", "ذخیرهٔ صدا و متن را در تنظیمات کیبورد روشن یا خاموش کنید."),
-            Triple(MobileIcon.EDIT, "میانبرهای ردیف اعداد", "کلید را نگه دارید. ۱ برای صفحهٔ اعداد، ۷ برای انتخاب همه، ۸ برای کپی همه و ۹ برای چسباندن."),
-            Triple(MobileIcon.SETTINGS, "نمایش و زبان", "در تنظیمات، تم روشن، تیره یا خودکار و زبان فارسی، انگلیسی یا عربی را انتخاب کنید."),
+            Triple(MobileIcon.HISTORY, "تاریخچهٔ کلیپ‌بورد", "در تنظیمات کیبورد، تاریخچه را روشن کنید تا متن‌ها تا حذف دستی یا راه‌اندازی دوباره گوشی بمانند."),
+            Triple(MobileIcon.FILE, SCREENSHOT_TITLE, "پیشنهاد اسکرین‌شات را در تنظیمات کیبورد روشن کنید. در برنامه‌های سازگار روی جاگذاری بزنید یا با × آن را رد کنید."),
+            Triple(MobileIcon.SETTINGS, "زبان هر برنامه", "کیبورد در هر برنامه با آخرین زبان تایپ همان برنامه باز می‌شود."),
         )
         dialog.body.addView(style.status(trf("نسخهٔ {0}", fa(version))), LinearLayout.LayoutParams(WRAP, WRAP))
         with(style) { dialog.body.space(10) }
@@ -2425,6 +2455,13 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode == SCREENSHOT_PERMISSION) {
+            voicePreferences.edit().putBoolean("askedPhotos", true).apply()
+            enableScreenshots(canReadScreenshots())
+            if (!canReadScreenshots()) toast("برای پیشنهاد اسکرین‌شات‌های جدید، دسترسی به همه عکس‌ها را انتخاب کنید.")
+            if (page == Page.KEYBOARD) render()
+            return
+        }
         if (requestCode == RECORD_AUDIO || requestCode == RECORD_LIVE) {
             if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
                 requestRecording(requestCode == RECORD_LIVE)
@@ -2631,5 +2668,6 @@ class MainActivity : Activity() {
         const val SYSTEM_AUDIO_CONSENT = 232
         const val VOICE_PERMISSION = 233
         const val PICK_SPEAKER_MODEL = 234
+        const val SCREENSHOT_PERMISSION = 235
     }
 }

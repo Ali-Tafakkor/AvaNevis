@@ -41,6 +41,13 @@ internal fun canDictate(type: Int): Boolean {
 class VoiceKeyboard : InputMethodService() {
     private val store by lazy { AppStore.get(this) }
     private val options by lazy { KeyboardOptions(this) }
+    private val clipMonitor by lazy {
+        KeyboardClipMonitor(this) { if (::clips.isInitialized) clips.clipboardChanged() }
+    }
+    private val screenshots by lazy {
+        KeyboardScreenshot(this) { if (activeView) renderBar() }
+    }
+    private var platformSubtype: String? = null
     private val lexicon by lazy { KeyboardLexicon(this) }
     private val typing by lazy { KeyboardTyping(lexicon, options) }
     private val loader = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -77,6 +84,14 @@ class VoiceKeyboard : InputMethodService() {
         if (activeView) renderBar()
     }
     private val preferencesChanged = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == SCREENSHOT_SINCE && activeView && !field.privateEditor) {
+            screenshots.start()
+            renderBar()
+        }
+        if (key == CLIP_HISTORY) {
+            clipMonitor.observe(options.flag(CLIP_HISTORY))
+            if (::clips.isInitialized) clips.clipboardChanged()
+        }
         if (key == VOICE_ACTIVE && !voiceActive()) {
             store.forgetPending()
             store.keyboardCapture?.let { store.finishKeyboard(it, partial = true) }
@@ -89,6 +104,7 @@ class VoiceKeyboard : InputMethodService() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != Intent.ACTION_SCREEN_OFF) return
             KeyboardGifPicker.clear()
+            screenshots.stop()
             if (::clips.isInitialized) { clips.clearSession(); extras.clearSession() }
             abandon(screenOff = true)
             typing.reset()
@@ -102,6 +118,7 @@ class VoiceKeyboard : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         voicePreferences.registerOnSharedPreferenceChangeListener(preferencesChanged)
+        clipMonitor.observe(options.flag(CLIP_HISTORY))
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenOff, filter, RECEIVER_NOT_EXPORTED)
         else registerReceiver(screenOff, filter)
@@ -243,7 +260,7 @@ class VoiceKeyboard : InputMethodService() {
         if (panel != KeyboardPanel.CLIPS) clips.hide()
         if (extrasOpen) {
             size(extras, panelHeight)
-            extras.show(panel, options, field, dark)
+            extras.show(panel, options, field, dark, language)
         }
         if (panel == KeyboardPanel.CLIPS) {
             size(clips, panelHeight)
@@ -295,8 +312,15 @@ class VoiceKeyboard : InputMethodService() {
                 else -> ""
             }
         }
-        showingWords = panel == KeyboardPanel.KEYS && title.isEmpty() && typing.candidates.isNotEmpty()
-        bar.render(options.skin, options.dark(resources.configuration), panel, field, showingWords, title)
+        val shot = screenshots.offer?.takeIf { activeView && !field.privateEditor && !locked() && message.isEmpty() }
+        showingWords = shot == null && panel == KeyboardPanel.KEYS && title.isEmpty() && typing.candidates.isNotEmpty()
+        bar.render(options.skin, options.dark(resources.configuration), panel, field, showingWords,
+            if (shot != null && panel == KeyboardPanel.VOICE) "" else title, shot, language) { paste ->
+            val info = currentInputEditorInfo
+            val input = currentInputConnection
+            if (shot != null && info != null && input != null && activeView && !locked() && !field.privateEditor &&
+                capture == null && question.visibility != View.VISIBLE) screenshots.act(shot, paste, info, input)
+        }
         root.microphone = if (panel == KeyboardPanel.VOICE && voiceRow.isShown) mic else bar.microphone
         root.directStart = field.voice && voiceActive() && microphoneGranted()
         if (showingWords) bar.showWords(typing.candidates)
@@ -336,7 +360,7 @@ class VoiceKeyboard : InputMethodService() {
             return
         }
         language = next
-        if (!field.ascii && !field.privateEditor && next in options.enabledLanguages) options.language = next
+        options.rememberLanguage(currentInputEditorInfo?.packageName, field, next)
         shift = initialShift()
         warm()
         open(KeyboardPanel.KEYS)
@@ -364,6 +388,7 @@ class VoiceKeyboard : InputMethodService() {
         if (!activeView || !grid.glideEnabled || !field.suggest || capture != null) return
         val input = currentInputConnection ?: return
         if (!typing.glide(input, path, language, shift)) return tell("واژه تشخیص داده نشد.")
+        options.rememberLanguage(currentInputEditorInfo?.packageName, field, language)
         if (shift == 1) { shift = 0; drawKeys() }
         words()
     }
@@ -381,6 +406,7 @@ class VoiceKeyboard : InputMethodService() {
         if (options.flag("sound")) getSystemService(android.media.AudioManager::class.java)
             .playSoundEffect(android.media.AudioManager.FX_KEYPRESS_STANDARD)
         if (code.length <= 1 || !code.startsWith('#')) {
+            options.rememberLanguage(currentInputEditorInfo?.packageName, field, language)
             if (field.raw && code.length == 1) sendKeyChar(code[0])
             else typing.insert(input, code, language, field)
             if (shift == 1 && (code.firstOrNull()?.isLetter() == true || language != Language.ENGLISH)) { shift = 0; drawKeys() }
@@ -789,12 +815,16 @@ class VoiceKeyboard : InputMethodService() {
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         clearEditor()
         super.onStartInput(attribute, restarting)
+        clipMonitor.privateEditor = KeyboardField(attribute?.inputType ?: 0, attribute?.imeOptions ?: 0, locked()).privateEditor
     }
 
     override fun onCurrentInputMethodSubtypeChanged(subtype: android.view.inputmethod.InputMethodSubtype?) {
         super.onCurrentInputMethodSubtypeChanged(subtype)
-        if (!activeView || capture != null || field.ascii || field.page != KeyPage.LETTERS) return
         val code = subtype?.languageTag?.substringBefore('-') ?: return
+        // Android may announce the unchanged system subtype each time a window opens.
+        val changed = platformSubtype != null && platformSubtype != code
+        platformSubtype = code
+        if (!changed || !activeView || capture != null || field.ascii || field.page != KeyPage.LETTERS) return
         options.enabledLanguages.firstOrNull { it.code == code && it != language }?.let(::setLanguage)
     }
 
@@ -807,8 +837,13 @@ class VoiceKeyboard : InputMethodService() {
         (voiceRow.getChildAt(1) as Button).text = tr("حروف")
         voiceRow.layoutDirection = UiPrefs.direction
         field = KeyboardField(info?.inputType ?: 0, info?.imeOptions ?: 0, locked())
+        if (field.privateEditor) screenshots.stop() else screenshots.start()
+        clipMonitor.privateEditor = field.privateEditor
         clips.observe(!field.privateEditor)
-        language = if (field.ascii) Language.ENGLISH else options.language
+        clipMonitor.capture()
+        language = options.languageFor(info?.packageName, field)
+        platformSubtype = getSystemService(InputMethodManager::class.java).currentInputMethodSubtype
+            ?.languageTag?.substringBefore('-')
         shift = initialShift()
         lastShift = 0L
         open(if (options.voiceOnly && field.voice) KeyboardPanel.VOICE else KeyboardPanel.KEYS)
@@ -841,6 +876,9 @@ class VoiceKeyboard : InputMethodService() {
 
     private fun clearEditor() {
         activeView = false
+        val hadScreenshot = screenshots.offer != null
+        screenshots.stop()
+        if (hadScreenshot && ::bar.isInitialized) bar.removeAllViews()
         abandon()
         typing.reset()
         if (::grid.isInitialized) {
@@ -865,6 +903,7 @@ class VoiceKeyboard : InputMethodService() {
 
     override fun onFinishInput() {
         clearEditor()
+        clipMonitor.privateEditor = false
         super.onFinishInput()
     }
 
@@ -875,6 +914,8 @@ class VoiceKeyboard : InputMethodService() {
 
     override fun onDestroy() {
         clearEditor()
+        clipMonitor.observe(false)
+        screenshots.close()
         loader.shutdownNow()
         if (::clips.isInitialized) { clips.clearSession(); extras.clearSession() }
         KeyboardGifPicker.clear()

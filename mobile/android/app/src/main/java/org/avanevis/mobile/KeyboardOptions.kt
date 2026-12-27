@@ -15,6 +15,25 @@ internal class KeyboardOptions(context: Context) {
         get() = Language.entries.firstOrNull { it.code == saved.getString("language", "fa") } ?: Language.PERSIAN
         set(value) = saved.edit().putString("language", value.code).apply()
 
+    private fun appKey(owner: String?) = owner?.takeIf { it.isNotBlank() }?.let { "typingLanguage:$it" }
+
+    fun languageFor(owner: String?, field: KeyboardField): Language {
+        if (field.ascii) return Language.ENGLISH
+        val enabled = enabledLanguages
+        if (!field.privateEditor && field.page == KeyPage.LETTERS) {
+            val remembered = appKey(owner)?.let { saved.getString(it, null) }
+            enabled.firstOrNull { it.code == remembered }?.let { return it }
+        }
+        return language.takeIf { it in enabled } ?: enabled.first()
+    }
+
+    fun rememberLanguage(owner: String?, field: KeyboardField, next: Language) {
+        if (field.privateEditor || field.ascii || field.page != KeyPage.LETTERS) return
+        val key = appKey(owner) ?: return
+        if (saved.getString(key, null) == next.code || next !in enabledLanguages) return
+        saved.edit().putString(key, next.code).apply()
+    }
+
     var theme: Int
         get() = saved.getInt("theme", 0).coerceIn(0, 2)
         set(value) = saved.edit().putInt("theme", value).apply()

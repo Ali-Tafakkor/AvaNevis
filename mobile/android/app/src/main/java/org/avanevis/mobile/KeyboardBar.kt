@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 
@@ -107,8 +108,48 @@ internal class KeyboardBar(context: Context, private val style: MobileStyle, pri
         textDirection = TEXT_DIRECTION_FIRST_STRONG
     }
 
+    private fun screenshot(item: ScreenshotOffer, language: Language, choose: (Boolean) -> Unit) {
+        val (paste, dismiss) = when (language) {
+            Language.ENGLISH -> "Paste" to "Dismiss screenshot"
+            Language.ARABIC -> "لصق" to "تجاهل لقطة الشاشة"
+            Language.PERSIAN -> "جاگذاری" to "رد اسکرین‌شات"
+        }
+        val close = caption(22).apply {
+            text = "×"
+            contentDescription = dismiss
+            background = style.touch(0, 20)
+            setOnClickListener { choose(false) }
+        }
+        addView(close, LayoutParams(0, -1, 1f))
+        val center = LinearLayout(context).apply {
+            gravity = Gravity.CENTER
+            isBaselineAligned = false
+        }
+        val chip = LinearLayout(context).apply {
+            gravity = Gravity.CENTER
+            layoutDirection = LAYOUT_DIRECTION_LTR
+            setPadding(style.dp(7), 0, style.dp(11), 0)
+            background = style.touch(bubble, 20, accent)
+            contentDescription = paste
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+            setOnClickListener { choose(true) }
+            addView(ImageView(context).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setImageBitmap(item.preview)
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LayoutParams(style.dp(21), style.dp(26)))
+            addView(caption(14).apply {
+                text = paste
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LayoutParams(-2, -1).apply { marginStart = style.dp(7) })
+        }
+        center.addView(chip, LayoutParams(-2, -1).apply { setMargins(0, style.dp(3), 0, style.dp(3)) })
+        addView(center, LayoutParams(0, -1, 3.6f))
+    }
+
     fun render(skin: KeyboardSkin, dark: Boolean, panel: KeyboardPanel, field: KeyboardField, candidates: Boolean,
-               message: String) {
+               message: String, shot: ScreenshotOffer? = null, language: Language = Language.PERSIAN,
+               chooseShot: (Boolean) -> Unit = {}) {
         removeAllViews()
         microphone = null
         candidateViews = emptyList()
@@ -128,6 +169,13 @@ internal class KeyboardBar(context: Context, private val style: MobileStyle, pri
             addView(notice, LayoutParams(0, -1, weight))
         }
         when {
+            shot != null && !field.privateEditor && message.isEmpty() &&
+                    (panel == KeyboardPanel.KEYS || panel == KeyboardPanel.VOICE) -> {
+                screenshot(shot, language, chooseShot)
+                tool("#clips", "کلیپ‌بورد")
+                if (panel == KeyboardPanel.VOICE) tool("#keys", "بازگشت به حروف", MobileIcon.BACK)
+                else mic()
+            }
             panel == KeyboardPanel.VOICE -> {
                 tool("#previous", "کیبورد قبلی", MobileIcon.BACK)
                 info(4.5f)

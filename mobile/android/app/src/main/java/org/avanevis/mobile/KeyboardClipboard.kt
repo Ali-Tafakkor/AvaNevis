@@ -9,7 +9,6 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.os.PowerManager
-import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -25,49 +24,12 @@ import android.widget.Toast
 internal fun safeClipText(clip: ClipData?): String? {
     if (clip == null || clip.itemCount == 0 ||
         clip.description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true) return null
-    return shortClipText(clip.getItemAt(0).text)
+    val item = clip.getItemAt(0)
+    if (item.uri != null || item.intent != null) return null
+    return plainClipText(item.text)
 }
 
-private fun shortClipText(text: CharSequence?): String? =
-    text?.takeIf { it.length in 1..4096 && it.isNotBlank() }?.toString()
-
-/** Bounded, memory-only. Timestamps use elapsedRealtime, including time spent asleep. */
-internal class KeyboardClipStore {
-    private val saved = LinkedHashMap<String, Long>()
-    val pinned = linkedSetOf<String>()
-    val recent get() = saved.keys.toList().asReversed()
-    val deadline get() = saved.values.firstOrNull()?.plus(LIFETIME)
-
-    fun remember(text: String, now: Long) {
-        if (text in pinned || shortClipText(text) == null) return
-        saved.remove(text)
-        saved[text] = now
-        if (saved.size > 24) saved.remove(saved.keys.first())
-    }
-
-    fun expire(now: Long): Boolean = saved.entries.removeAll { now - it.value >= LIFETIME }
-
-    fun pin(values: Set<String>): Boolean {
-        if ((pinned + values).size > 12 || values.any { shortClipText(it) == null }) return false
-        pinned.addAll(values)
-        values.forEach { saved.remove(it) }
-        return true
-    }
-
-    fun delete(values: Set<String>) {
-        pinned.removeAll(values)
-        saved.keys.removeAll(values)
-    }
-
-    fun clearHistory() = saved.clear()
-
-    fun clear() {
-        pinned.clear()
-        clearHistory()
-    }
-
-    companion object { const val LIFETIME = 3_600_000L }
-}
+private fun plainClipText(text: CharSequence?) = text?.takeIf { it.isNotBlank() }?.toString()
 
 @SuppressLint("ViewConstructor") // Created directly by the input service.
 internal class KeyboardClipboard(
@@ -77,15 +39,15 @@ internal class KeyboardClipboard(
     var selectedText: (() -> CharSequence?)? = null
     private enum class Mode { BROWSE, EDIT, PIN, DELETE, CONSENT }
     private enum class Icon { KEYBOARD, BACK, PIN, ADD, DELETE, EDIT, HISTORY, CHECK, ERASE, CLOSE, COPY }
-    private val store = KeyboardClipStore()
+    private var store = ClipPage()
+    private var page = 0
+    private var request = 0L
     private val clipboard by lazy { context.getSystemService(ClipboardManager::class.java) }
     private val preferences = KeyboardOptions(context)
-    private var history = preferences.flag("clipboardHistory")
+    private val history get() = preferences.flag(CLIP_HISTORY)
     private var allowed = false
-    private var listening = false
     private var current: String? = null
     private var currentStamp = 0L
-    private var dismissedStamp = -1L
     private val selected = linkedSetOf<String>()
     private var mode = Mode.BROWSE
     private var google = false
@@ -99,21 +61,6 @@ internal class KeyboardClipboard(
     private val content = LinearLayout(context)
     private val body = FrameLayout(context)
     private fun dp(value: Int) = style.dp(value)
-
-    private val expiry = Runnable {
-        if (store.expire(SystemClock.elapsedRealtime()) && visibility == VISIBLE) {
-            if (current !in store.pinned && current !in store.recent) current = null
-            render()
-        }
-        scheduleExpiry()
-    }
-
-    private val changed = ClipboardManager.OnPrimaryClipChangedListener {
-        if (listening && history && canRead()) {
-            readCurrent()
-            if (visibility == VISIBLE) render()
-        }
-    }
 
     init {
         orientation = VERTICAL
@@ -134,27 +81,14 @@ internal class KeyboardClipboard(
         context.getSystemService(PowerManager::class.java).isInteractive &&
         !context.getSystemService(KeyguardManager::class.java).isDeviceLocked
 
-    /** Called only for a visible, non-private editor. Does not read the initial clipboard. */
     fun observe(on: Boolean) {
         allowed = on
         if (!on) hide()
-        syncObserver()
-    }
-
-    private fun syncObserver() {
-        val wanted = allowed && history && isAttachedToWindow
-        if (listening == wanted) return
-        if (wanted) {
-            listening = runCatching { clipboard.addPrimaryClipChangedListener(changed) }.isSuccess
-        } else {
-            listening = false
-            runCatching { clipboard.removePrimaryClipChangedListener(changed) }
-        }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        syncObserver()
+        if (visibility == VISIBLE) post { reload() }
     }
 
     override fun onDetachedFromWindow() {
@@ -164,9 +98,6 @@ internal class KeyboardClipboard(
 
     fun clearSession() {
         observe(false)
-        removeCallbacks(expiry)
-        store.clear()
-        dismissedStamp = -1L
     }
 
     fun show(skin: KeyboardSkin, dark: Boolean) {
@@ -182,8 +113,8 @@ internal class KeyboardClipboard(
         if (visibility != VISIBLE) {
             visibility = VISIBLE
             mode = Mode.BROWSE
-            store.expire(SystemClock.elapsedRealtime())
-            readCurrent()
+            page = 0
+            reload()
             scroll.scrollTo(0, 0)
         }
         render()
@@ -192,6 +123,8 @@ internal class KeyboardClipboard(
     fun hide() {
         if (visibility == GONE) return
         visibility = GONE
+        request++
+        store = ClipPage()
         selected.clear()
         current = null
         currentStamp = 0L
@@ -199,25 +132,42 @@ internal class KeyboardClipboard(
         content.removeAllViews()
     }
 
-    private fun scheduleExpiry() {
-        removeCallbacks(expiry)
-        store.deadline?.let { postDelayed(expiry, (it - SystemClock.elapsedRealtime()).coerceAtLeast(1L)) }
+    fun clipboardChanged() {
+        if (visibility == VISIBLE) {
+            page = 0
+            reload()
+        }
     }
 
-    private fun readCurrent(force: Boolean = false): String? {
-        if (!canRead()) return null
-        val clip = runCatching { clipboard.primaryClip }.getOrNull()
+    private fun primary() = if (canRead()) newEnough(runCatching { clipboard.primaryClip }.getOrNull()) else null
+
+    private fun reload(edit: (KeyboardClipStore) -> Boolean = { true }) {
+        if (visibility != VISIBLE || !canRead()) return
+        val ticket = ++request
+        val clip = primary()
         val stamp = clip?.description?.timestamp ?: 0L
-        val text = if (!force && stamp > 0 && stamp == dismissedStamp) null else safeClipText(clip)
-        if (visibility == VISIBLE) {
-            current = text
-            currentStamp = stamp
+        val text = safeClipText(clip)
+        val enabled = history
+        val index = page
+        KeyboardClipHistory.run(context, failed = {
+            post { if (request == ticket && canRead()) hint("دسترسی به تاریخچه ممکن نشد.") }
+        }) { db ->
+            val applied = edit(db)
+            val shown = text?.takeUnless { db.dismissed(stamp) }
+            if (enabled && shown != null) db.remember(shown, stamp)
+            var cursor = index
+            var data = db.page(cursor)
+            while (cursor > 0 && data.recent.isEmpty()) data = db.page(--cursor)
+            post {
+                if (ticket != request || !canRead() || visibility != VISIBLE) return@post
+                if (!applied) hint("حداکثر ۱۲ سنجاق در دسترس است.")
+                page = cursor
+                store = data
+                current = shown
+                currentStamp = stamp
+                render()
+            }
         }
-        if (text != null && history) {
-            if (text !in store.recent || force) store.remember(text, SystemClock.elapsedRealtime())
-            scheduleExpiry()
-        }
-        return text
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -232,56 +182,43 @@ internal class KeyboardClipboard(
     }
 
     private fun toggleHistory(enable: Boolean) {
-        history = enable
-        preferences.setFlag("clipboardHistory", enable)
-        syncObserver()
-        if (enable) readCurrent() else {
-            store.clearHistory()
-            removeCallbacks(expiry)
-        }
+        preferences.setFlag(CLIP_HISTORY, enable)
         changeMode(Mode.BROWSE)
+        clipboardChanged()
     }
 
     private fun hint(value: String) = Toast.makeText(context, tr(value), Toast.LENGTH_SHORT).show()
 
     private fun addPin() {
         if (!canRead()) return
-        val text = shortClipText(selectedText?.invoke()) ?: readCurrent(force = true)
-        when {
-            text == null -> hint("در کادر مقصد متنی انتخاب کنید یا یک متن کوتاه و غیرحساس کپی کنید.")
-            !store.pin(setOf(text)) -> hint("حداکثر ۱۲ سنجاق در دسترس است.")
-            else -> {
-                dismissedStamp = -1
-                changeMode(Mode.BROWSE)
-                scroll.scrollTo(0, 0)
-            }
-        }
+        val text = plainClipText(selectedText?.invoke()) ?: safeClipText(primary())
+            ?: return hint("در کادر مقصد متنی انتخاب کنید یا یک متن کوتاه و غیرحساس کپی کنید.")
+        changeMode(Mode.BROWSE)
+        page = 0
+        reload { it.pin(setOf(text)) }
+        scroll.scrollTo(0, 0)
     }
 
     private fun applyChanges(delete: Boolean) {
-        if (selected.isEmpty()) return
-        if (delete) {
-            if (current in selected) {
-                current = null
-                dismissedStamp = currentStamp
-            }
-            store.delete(selected)
-        } else if (selected.all { it in store.pinned }) {
-            store.delete(selected)
-            if (history) selected.forEach { store.remember(it, SystemClock.elapsedRealtime()) }
-        } else if (!store.pin(selected)) {
-            hint("حداکثر ۱۲ سنجاق در دسترس است.")
-            return
-        }
-        scheduleExpiry()
+        if (selected.isEmpty() || !canRead()) return
+        val values = selected.toSet()
+        val stamp = currentStamp.takeIf { current in values }
+        val unpin = values.all { it in store.pinned }
         changeMode(Mode.BROWSE)
+        reload { db ->
+            when {
+                delete -> { db.delete(values, stamp); true }
+                unpin -> { db.unpin(values); true }
+                else -> db.pin(values)
+            }
+        }
     }
 
     private fun render() {
         if (visibility != VISIBLE) return
         layoutDirection = UiPrefs.direction
-        val pinned = store.pinned.toList().asReversed()
-        val others = (listOfNotNull(current) + store.recent).distinct().filterNot { it in store.pinned }
+        val pinned = store.pinned
+        val others = (listOfNotNull(current.takeIf { page == 0 }) + store.recent).distinct().filterNot { it in store.pinned }
         selected.retainAll((pinned + others).toSet())
         header.removeAllViews()
         content.removeAllViews()
@@ -328,7 +265,7 @@ internal class KeyboardClipboard(
                 }
                 if (count > 0 && mode != Mode.PIN) tool(Icon.DELETE, "حذف موارد انتخابی از کیبورد", true) { applyChanges(true) }
                 if (mode == Mode.DELETE && others.isNotEmpty()) {
-                    tool(Icon.CHECK, "انتخاب همهٔ متن‌های اخیر", selected.containsAll(others)) {
+                    tool(Icon.CHECK, "انتخاب متن‌های این صفحه", selected.containsAll(others)) {
                         if (selected.containsAll(others)) selected.removeAll(others.toSet()) else selected.addAll(others)
                         render()
                     }
@@ -337,7 +274,7 @@ internal class KeyboardClipboard(
         }
         content.setPadding(dp(5), 0, dp(5), dp(if (browsing) 42 else 5))
         if (consent) {
-            message("وقتی کیبورد باز است، حداکثر ۲۴ متن کپی‌شده تا یک ساعت در حافظهٔ گوشی می‌ماند. متن‌های علامت‌خورده به‌عنوان حساس ذخیره نمی‌شوند. با خاموش شدن صفحه، سنجاق‌ها هم پاک می‌شوند.")
+            message(CLIP_NOTICE)
             content.addView(style.text("روشن کردن تاریخچه", 14, accent, true).apply {
                 background = style.touch(shade, 15)
                 gravity = Gravity.CENTER
@@ -414,7 +351,30 @@ internal class KeyboardClipboard(
             }) }
             content.addView(line, LayoutParams(-1, -2))
         }
-        if (browsing && !empty && !history) message("برای نگهداری متن، آن را لمس کنید و نگه دارید.")
+        if (browsing && (page > 0 || store.more)) {
+            val pages = style.row()
+            fun link(label: String, delta: Int) {
+                pages.addView(style.text(label, 14, accent, true).apply {
+                    background = style.touch(shade, 15)
+                    gravity = Gravity.CENTER
+                    setOnClickListener {
+                        page = (page + delta).coerceAtLeast(0)
+                        reload()
+                        scroll.scrollTo(0, 0)
+                    }
+                }, LayoutParams(0, dp(44), 1f).apply { setMargins(dp(3), dp(4), dp(3), 0) })
+            }
+            if (page > 0) link("متن‌های جدیدتر", -1)
+            if (store.more) link("متن‌های قدیمی‌تر", 1)
+            content.addView(pages)
+        }
+        if (browsing && !history) {
+            content.addView(style.text("روشن کردن تاریخچه", 14, accent, true).apply {
+                gravity = Gravity.CENTER
+                background = style.touch(shade, 15)
+                setOnClickListener { changeMode(Mode.CONSENT) }
+            }, LayoutParams(-1, dp(44)).apply { topMargin = dp(6) })
+        }
         if (browsing) {
             val erase = Control(Icon.ERASE, "پاک کردن حرف", false) { press("#back") }
             erase.background = style.touch(if (dark) 0xff36383c.toInt() else 0xffd7e2ee.toInt(), 21)
