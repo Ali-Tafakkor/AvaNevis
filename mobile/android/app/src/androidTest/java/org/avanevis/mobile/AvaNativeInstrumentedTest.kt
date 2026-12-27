@@ -39,7 +39,15 @@ class AvaNativeInstrumentedTest {
                 assertTrue("History tab did not respond", tab("تاریخچه").performClick())
                 assertTrue("History screen did not open", showsText("تاریخچه"))
                 assertTrue("Settings tab did not respond", tab("تنظیمات").performClick())
-                assertTrue("Settings screen did not show automatic tuning", showsText("تنظیم خودکار"))
+                assertTrue("Missing theme selector", showsText("تم برنامه"))
+                assertTrue("Missing interface language selector", showsText("زبان برنامه"))
+                assertTrue("Missing keyboard settings", showsText("کیبورد آوانویس"))
+                val models = descendants(root).filterIsInstance<TextView>().first {
+                    it.text.toString() == "مدل‌ها و زبان گفتار"
+                }
+                val row = generateSequence<View>(models) { it.parent as? View }.first { it.isClickable }
+                assertTrue("Speech settings did not respond", row.performClick())
+                assertTrue("Speech settings did not show automatic tuning", showsText("تنظیم خودکار"))
             } finally {
                 activity.finish()
             }
