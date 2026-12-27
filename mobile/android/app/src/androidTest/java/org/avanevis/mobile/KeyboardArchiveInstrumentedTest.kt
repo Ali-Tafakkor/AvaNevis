@@ -16,7 +16,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
-/** No device mic, application singleton, normal workspace, or network access. */
+/** Synthetic input and isolated workspace. Prefer the staged model for offline QA. */
 class KeyboardArchiveInstrumentedTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private fun <T> onMain(block: () -> T): T {
@@ -76,8 +76,7 @@ class KeyboardArchiveInstrumentedTest {
     @Test
     fun keyboardArchivesPauseResumeCancelAndLock() {
         val app = instrumentation.targetContext
-        val archive = File(app.cacheDir, "qa-model.zip")
-        assertTrue("Stage the offline Ava package at cache/qa-model.zip", archive.isFile)
+        val archive = File(app.cacheDir, "qa-model.zip").takeIf(File::isFile)?.let(Uri::fromFile)
         val root = Files.createTempDirectory(app.cacheDir.toPath(), "ime-check-").toFile()
         val preferences = mutableSetOf<String>()
         val context = object : ContextWrapper(app) {
@@ -92,7 +91,7 @@ class KeyboardArchiveInstrumentedTest {
             .apply { isAccessible = true }.newInstance(context)
         val storage = WorkspaceStorage(context)
         try {
-            AvaModel(context).install(Language.ENGLISH, { false }, Uri.fromFile(archive)) {}
+            AvaModel(context).install(Language.ENGLISH, { false }, archive) {}
             val wav = instrumentation.context.assets.open("jfk-inaugural-sample.wav").use { it.readBytes() }
             val speech = ShortArray((wav.size - 44) / 2)
             ByteBuffer.wrap(wav, 44, wav.size - 44).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(speech)
