@@ -13,8 +13,8 @@ android {
         applicationId = "org.avanevis.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.7.0"
+        versionCode = 16
+        versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
