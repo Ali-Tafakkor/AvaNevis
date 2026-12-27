@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">آوانویس</string>
+    <string name="launcher_name">آوانویس 1.0.0</string>
+    <string name="voice_name">کیبورد آوانویس</string>
+    <string name="ime_fa">فارسی</string>
+    <string name="ime_en">English</string>
+    <string name="ime_ar">العربية</string>
+    <string name="shortcut_name">میانبر تایپ صوتی آوانویس</string>
+    <string name="shortcut_description">آیکون میکروفون کنار صفحه‌کلید نمایش داده می‌شود. میانبر جای صفحه‌کلید را از اندروید می‌گیرد و با لمس آیکون به تایپ صوتی آوانویس می‌رود. محتوای پنجره‌ها را نمی‌خواند.</string>
+</resources>
