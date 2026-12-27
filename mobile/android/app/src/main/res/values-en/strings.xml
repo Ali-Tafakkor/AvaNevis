@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="launcher_name">AvaNevis 1.0.0</string>
+    <string name="app_name">AvaNevis</string>
+    <string name="voice_name">AvaNevis Keyboard</string>
+    <string name="ime_fa">Persian</string>
+    <string name="ime_en">English</string>
+    <string name="ime_ar">Arabic</string>
+    <string name="shortcut_name">AvaNevis voice typing shortcut</string>
+    <string name="shortcut_description">A microphone icon appears beside the keyboard. This shortcut gets the keyboard position from Android and switches to AvaNevis voice typing when tapped. It doesn’t read window content.</string>
+</resources>
