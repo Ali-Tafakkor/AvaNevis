@@ -379,12 +379,13 @@ class ModelSetupTests(unittest.TestCase):
             "github_split": (size, 9, hashlib.sha256(source).hexdigest()),
         }
         parts = {f"{name}.001": source[:9], f"{name}.002": source[9:]}
-        assets = {key: {"size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
-                  for key, data in parts.items()}
+        split["pinned_parts"] = tuple(hashlib.sha256(data).hexdigest() for data in parts.values())
         requested = []
 
         def serve(request):
             part = request.url.path.rsplit("/", 1)[-1]
+            self.assertEqual(request.url.host, "github.com")
+            self.assertEqual(request.url.path, "/Ali-Tafakkor/AvaNevis-Downloads/releases/download/models/" + part)
             self.assertNotIn("Authorization", request.headers)
             requested.append(part)
             self.assertEqual(request.headers["Range"], "bytes=2-")
@@ -396,11 +397,72 @@ class ModelSetupTests(unittest.TestCase):
             (stage / f".{name}.001.part").write_bytes(parts[f"{name}.001"])
             (stage / f".{name}.002.part").write_bytes(parts[f"{name}.002"][:2])
             setup = ModelSetup({}, lambda *_: None)
-            joined = setup.download_github_split(client, split, stage, assets)
+            joined = setup.download_github(client, split, stage)
             self.assertEqual(joined.read_bytes(), source)
             self.assertEqual(requested, [f"{name}.002"])
             self.assertEqual(list(stage.iterdir()), [joined])
             setup.worker.shutdown(wait=True)
+
+    def test_direct_split_without_github_api_replaces_only_a_corrupt_cached_part(self):
+        body = b"ABCDEFGHI"
+        parts = (body[:4], body[4:8], body[8:])
+        split = {
+            "archive": "Model.zip", "files": {"model.bin": (1, "")},
+            "github_split": (len(body), 4, hashlib.sha256(body).hexdigest()),
+            "pinned_parts": tuple(hashlib.sha256(part).hexdigest() for part in parts),
+        }
+        setup = ModelSetup({}, lambda *_: None)
+        self.addCleanup(setup.worker.shutdown)
+        requested = []
+
+        def serve(request):
+            self.assertNotIn("Authorization", request.headers)
+            self.assertNotIn("Range", request.headers)
+            self.assertEqual(request.url.host, "github.com")
+            self.assertTrue(request.url.path.endswith("/Model.zip.002"))
+            requested.append(request.url)
+            return httpx.Response(200, stream=httpx.ByteStream(parts[1]))
+
+        with tempfile.TemporaryDirectory() as temporary, httpx.Client(transport=httpx.MockTransport(serve)) as client:
+            stage = Path(temporary)
+            for index, content in enumerate(parts, 1):
+                (stage / f".Model.zip.{index:03}.part").write_bytes(content if index != 2 else b"XXXX")
+            joined = setup.download_github(client, split, stage)
+            self.assertEqual(joined.read_bytes(), body)
+            self.assertEqual(setup.download_github(client, split, stage), joined)
+            self.assertEqual(len(requested), 1)
+
+    def test_direct_split_checks_part_list_and_rejects_bad_part_or_joined_digest(self):
+        published = CATALOG["givia-v5"]
+        size, width, _ = published["github_split"]
+        self.assertEqual(len(published["pinned_parts"]), len(range(0, size, width)))
+        self.assertEqual(len(set(published["pinned_parts"])), 25)
+        for value in published["pinned_parts"]:
+            self.assertRegex(value, r"^[0-9a-f]{64}$")
+        source = b"data"
+        correct = hashlib.sha256(source).hexdigest()
+        wrong = "0" * 64
+        setup = ModelSetup({}, lambda *_: None)
+        self.addCleanup(setup.worker.shutdown)
+        for pins, combined, count in [((), correct, 0), (("x",), correct, 0), ((wrong,), correct, 1),
+                                      ((correct,), wrong, 1)]:
+            calls = []
+
+            def serve(request):
+                self.assertEqual(request.url.host, "github.com")
+                calls.append(request.url)
+                return httpx.Response(200, stream=httpx.ByteStream(source))
+
+            with self.subTest(pins=pins), tempfile.TemporaryDirectory() as directory, \
+                    httpx.Client(transport=httpx.MockTransport(serve)) as client:
+                stage = Path(directory)
+                info = {"archive": "Model.zip", "files": {}, "github_split": (4, 4, combined), "pinned_parts": pins}
+                with self.assertRaises(SetupError):
+                    setup.download_github(client, info, stage)
+                self.assertEqual(len(calls), count)
+                self.assertFalse(any(stage.glob(".github-*.zip.part")))
+                if pins == (wrong,):
+                    self.assertFalse((stage / ".Model.zip.001.part").exists())
 
 
 if __name__ == "__main__":

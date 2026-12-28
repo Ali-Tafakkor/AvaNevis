@@ -96,6 +96,35 @@ CATALOG = {
     GIVIA_V5_PACKAGE: {
         "archive": "Givia-Persian-Turbo-v5-CT2-Windows.zip",
         "github_split": (825396823, 32 * BLOCK, "dca3cde5adaba71be2865f6c06bf50869d04ace40e2b62768760b7a9a74c9359"),
+        # Published parts .001 through .025 in order. Validate each part and
+        # the joined ZIP without depending on anonymous GitHub API quota.
+        "pinned_parts": (
+            "7e15041dfda5311bad3c50e5151fabf83dd5142bb6e37cc21569f874d6d208aa",
+            "98d021a9209f09f8ddb29c4c32ac99ec227846b080105535bea092003de22c32",
+            "c012cf42576c76dd306aa9ccb4a65452850c25bfdf92ab524c4fd686c50c4379",
+            "3b55744fb220d9ef55e827fad71979056cb1ac8bd4f5af84f1b0920f865d9fff",
+            "aad8072a3e43e0eebd7da721271a89c3fea24937ada073838e68e8b3ff1bcc21",
+            "bf1db60ff917c59da254c075aa2bd8620edbe4db751ccdd8acee5cbd5906443c",
+            "c9b523ff59ba084b2c5e67a990aae5ffea9896759b5a8f5d52c109c4f69feea0",
+            "d0f008eca13d05046c6c20bc54dc587d2d248305f3eaaf3096bce8edb3fa8cce",
+            "496bf0aee271975492cc95e6d2971eea4ee894f9becda7471eec66d1f017f785",
+            "e7ed45c2e19573dddc26ef3395c8126ce9510ca6babde8ff17ae789e80ec55fc",
+            "8802308720a77a438ab840cbeec2f064853160bf656018e886fbbebe9556d465",
+            "d61d4ce973ec5c1cc56603b695f22bebd9def9471668658d37da941f5457de75",
+            "45659c59d9fc4a8b4b1640c53d9435108eca069cbfe611c787b7a37073b23b8a",
+            "0aa061e776a672cf28fadc4afe665f96f9a71b06f67fce751e6d67aa8f7c5374",
+            "b9229512c8ee8c5315f8e4c767c4c8023b8ee0e1e3977ceefbb70c3ebc70c654",
+            "9e9847128ec3d1bd9db9be5b1444786e243b480e20202eca611b4750a693c4fe",
+            "17478fa51478f0d5585d457f3fc9ac89cd5eb5fa7361da06201f9e7a26d4b324",
+            "4ea406def9d405ac58dbe324efdfd6dedb541e420b5dd0df1376289625cfb0e1",
+            "e1f9433371e8828ad9ee1813849190308910ae342b40b1bed6749a63db5b7211",
+            "0e77e436da5375131722a5a9c253d2ea623b8b6989a41561123f62b3e195d205",
+            "27cb44c2815a7eab414f2aada9b08fd0816a994694c4638fbbb8f814e3e73c7a",
+            "c73545cfbcad45707529c2ec4b6f57a92256fd42a3a6c2989890793942f57365",
+            "a855df582bb3e32efcfd38928ef865ee978a0b2086256b1384a94928530b0e62",
+            "0952b1bee82ed165bf5bac62d50b7dc859262b4bc6bde950d77b79bc82a7d9d6",
+            "854c046bde65d882393117dd210cdb150ccb3cfd574473795fa94a9c9e282972",
+        ),
         "url": None,
         "source": "https://huggingface.co/givia/whisper-large-v3-turbo-persian/tree/3cec3f6a877694a08c3b0b53f3a04bba940c2e0a",
         "original_name": "whisper-large-v3-turbo-persian v5",
@@ -722,6 +751,8 @@ class ModelSetup:
         # A known ZIP needs no API round-trip or token. Never let a change to the
         # release metadata replace the reviewed archive digest or resume key.
         self.check_transfer()
+        if "github_split" in info:
+            return self.download_github_split(client, info, staging)
         if pinned := info.get("pinned_github"):
             asset_id, size, pinned_digest = pinned
         else:
@@ -738,8 +769,6 @@ class ModelSetup:
             self.check_transfer()
             assets = {item["name"]: item for item in release.json().get("assets", [])
                       if item.get("state") == "uploaded"}
-            if "github_split" in info:
-                return self.download_github_split(client, info, staging, assets)
             asset = assets.get(info["archive"])
             if asset is None:
                 raise SourceUnavailable("فعلاً این امکان موجود نیست.")
@@ -779,18 +808,18 @@ class ModelSetup:
             raise SetupError("چک‌سام بستهٔ کامل مدل مطابقت ندارد.")
         return archive
 
-    def download_github_split(self, client, info, staging, assets):
+    def download_github_split(self, client, info, staging):
         size, chunk_size, digest = info["github_split"]
+        checksums = info.get("pinned_parts", ())
+        offsets = range(0, size, chunk_size)
+        if len(checksums) != len(offsets) or not all(re.fullmatch(r"[a-f0-9]{64}", s) for s in checksums):
+            raise SetupError("فهرست بررسی بخش‌های بستهٔ مدل کامل نیست.")
         archive = staging / f".github-{digest[:12]}.zip.part"
         parts = []
-        for index, offset in enumerate(range(0, size, chunk_size), 1):
+        for index, (offset, checksum) in enumerate(zip(offsets, checksums, strict=True), 1):
             name = f"{info['archive']}.{index:03}"
             part_size = min(chunk_size, size - offset)
-            asset = assets.get(name, {})
-            checksum = re.fullmatch(r"sha256:([a-f0-9]{64})", str(asset.get("digest")))
-            if asset.get("size") != part_size or not checksum:
-                raise SourceUnavailable("بستهٔ کامل مدل هنوز در گیت‌هاب در دسترس نیست.")
-            parts.append((name, staging / f".{name}.part", part_size, checksum[1]))
+            parts.append((name, staging / f".{name}.part", part_size, checksum))
         if not verify_file(archive, size, digest):
             archive.unlink(missing_ok=True)
             cached = sum(min(path.stat().st_size, length) for _, path, length, _ in parts if path.is_file())
@@ -808,6 +837,9 @@ class ModelSetup:
             for name, path, length, checksum in parts:
                 self.check_transfer()
                 if not verify_file(path, length, checksum):
+                    if path.is_file() and path.stat().st_size >= length:
+                        # A full but corrupt cached part cannot be resumed.
+                        path.unlink()
                     url = GITHUB_MODEL_ASSETS + name
                     download(client, url, path, length, report, self.check_transfer, check_response=check_github_response,
                              on_retry=self.retry_notice)
