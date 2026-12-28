@@ -1,0 +1,162 @@
+"""Regression checks for interrupted recordings, queue persistence, and history recovery."""
+import json
+import tempfile
+import unittest
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
+from xml.etree import ElementTree
+
+import app
+import runtime_support as runtime
+
+
+class DesktopResilienceTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.client = app.app.test_client()
+        self.enterContext(patch.multiple(
+            app, PRODUCT_HOME=str(self.home), ISOLATE_INFERENCE=True,
+            USER_ROOT=self.home, JOBS_DIR=self.home, VIEW_FILE=self.home / "workspace.json",
+            jobs={}, stopping=False, uploads_active=0, reports=runtime.Reports(self.home, self.home, "3.0.0"),
+        ))
+        self.enterContext(patch.object(app, "model_is_available", return_value=True))
+        self.enterContext(patch.object(app.model_setup, "status", return_value={"state": "idle"}))
+        self.submit = self.enterContext(patch.object(app.executor, "submit"))
+        self.content = b"audio that must survive"
+
+    def upload(self):
+        response = self.client.post("/api/batches", data={
+            "files": (BytesIO(self.content), "جلسه.wav"), "model": "nava-ct2", "language": "fa",
+        })
+        self.assertEqual(response.status_code, 202)
+        return response.json["jobs"][0]["id"]
+
+    def reload(self):
+        app.jobs.clear()
+        app.load_saved_jobs()
+
+    def test_interrupted_live_retry_reads_recorded_file_instead_of_reopening_microphone(self):
+        key = self.upload()
+        stream = runtime.LiveAudio()
+        stream.finished.set()
+        app.update_job(key, status="interrupted", live_recording=True, live_input=stream,
+                       transcript="پیش از وقفه", finished_at=app.utc_now(), file_size=0)
+        seen = []
+
+        def consume(payload, *args, **kwargs):
+            seen.append(payload["action"])
+            yield {"kind": "loaded"}
+            yield {"kind": "audio", "duration": 3.0}
+            yield {"kind": "segment", "text": "نتیجه", "start": 0.0, "end": 3.0}
+            yield {"kind": "done", "duration": 3.0}
+
+        result = self.client.post(f"/api/jobs/{key}/retry")
+        self.assertEqual(result.status_code, 202)
+        self.assertEqual(self.client.get("/api/system").json["transcription_active"], True)
+        with patch.object(runtime, "worker_events", side_effect=consume):
+            app.run_transcription(key)
+        self.assertEqual(seen, ["convert"])
+        self.assertEqual(app.job_media(app.jobs[key]).read_bytes(), self.content)
+        self.assertEqual(app.jobs[key]["file_size"], len(self.content))
+        self.assertTrue(app.jobs[key]["live_recording"])
+        self.assertEqual(self.client.post(f"/api/live/{key}/cancel").status_code, 404)
+        self.assertEqual(len(self.client.get("/api/history").json), 2)
+
+    def test_crash_in_middle_of_utf8_character_recovers_all_complete_lines(self):
+        key = self.upload()
+        line = json.dumps(dict(text="سطر سالم", start=0, end=2), ensure_ascii=False).encode()
+        app.checkpoint_file(key).write_bytes(line + b'\n{"text":"\xd8')
+        self.reload()
+        self.assertEqual(app.jobs[key]["transcript"], "سطر سالم")
+        self.assertTrue(app.jobs[key]["history_saved_at"])
+        self.assertTrue(app.can_retry_job(app.jobs[key]))
+        self.reload()
+        self.assertEqual(app.jobs[key]["transcript"], "سطر سالم")
+
+    def test_bad_checkpoint_record_does_not_hide_the_entire_job(self):
+        key = self.upload()
+        app.checkpoint_file(key).write_bytes(
+            b'{"start":0,"end":2,"text":"kept"}\n{"start":1,"end":null,"text":[]}\n')
+        self.reload()
+        self.assertEqual(app.jobs[key]["transcript"], "kept")
+        self.assertEqual(app.jobs[key]["status"], "interrupted")
+
+    def test_failed_history_save_during_queue_deletion_keeps_media_for_retry(self):
+        key = self.upload()
+        app.update_job(key, status="completed", transcript="متن مهم", finished_at=app.utc_now())
+        batch = app.jobs[key]["batch_id"]
+        media = app.job_media(app.jobs[key])
+        with patch.object(app, "persist_job", side_effect=OSError("disk full")):
+            self.assertEqual(self.client.delete(f"/api/batches/{batch}").status_code, 500)
+        self.assertEqual(media.read_bytes(), self.content)
+        self.reload()
+        self.assertEqual(app.jobs[key]["batch_id"], batch)
+        self.assertEqual(self.client.delete(f"/api/batches/{batch}").status_code, 204)
+        self.assertFalse(media.exists())
+        self.reload()
+        self.assertNotIn("batch_id", app.jobs[key])
+        self.assertEqual(app.jobs[key]["transcript"], "متن مهم")
+
+    def test_locked_recording_does_not_detach_queue_item_after_restart(self):
+        key = self.upload()
+        app.update_job(key, status="completed", transcript="نگهداری", finished_at=app.utc_now())
+        batch = app.jobs[key]["batch_id"]
+        media = app.job_media(app.jobs[key])
+        original = Path.unlink
+
+        def locked(path, *args, **kwargs):
+            if path == media:
+                raise PermissionError("locked for playback")
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "unlink", locked):
+            self.assertEqual(self.client.delete(f"/api/batches/{batch}").status_code, 500)
+        self.reload()
+        self.assertEqual(app.jobs[key]["batch_id"], batch)
+        self.assertEqual(media.read_bytes(), self.content)
+
+    def test_workspace_io_error_does_not_strand_accepted_batch_or_retry(self):
+        with patch.object(app, "remember_view", side_effect=OSError("read only view")):
+            key = self.upload()
+            app.update_job(key, status="interrupted", finished_at=app.utc_now())
+            self.assertEqual(self.client.post(f"/api/jobs/{key}/retry").status_code, 202)
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(app.jobs[key]["status"], "queued")
+
+    def test_retry_cannot_overwrite_a_previous_partial_archive(self):
+        key = self.upload()
+        when = app.utc_now()
+        for content in ("قسمت اول", "قسمت بعد"):
+            app.update_job(key, status="interrupted", transcript=content, finished_at=when)
+            self.assertEqual(self.client.post(f"/api/jobs/{key}/retry").status_code, 202)
+        self.reload()
+        self.assertEqual({job["transcript"] for job in app.jobs.values() if job.get("history_saved_at")},
+                         {"قسمت اول", "قسمت بعد"})
+
+    def test_silent_live_recording_distinguishes_saved_audio_from_recognized_text(self):
+        key = self.upload()
+        app.update_job(key, live_recording=True, status="completed", history_saved_at=app.utc_now(), transcript="")
+        self.assertIs(app.pending_result_title()["has_text"], False)
+        self.assertEqual(len(self.client.get("/api/history").json), 1)
+        self.assertTrue(app.job_media(app.jobs[key]).exists())
+
+    def test_worker_persistence_failure_does_not_block_queue_or_drop_checkpoint(self):
+        key = self.upload()
+        app.checkpoint_file(key).write_text('{"start":0,"end":1,"text":"safe"}\n', encoding="utf-8")
+        with patch.object(app, "persist_job", side_effect=OSError("disk full")):
+            app.run_jobs([key])
+        self.assertFalse(app.job_is_active(app.jobs[key]))
+        self.assertTrue(app.can_retry_job(app.jobs[key]))
+        self.assertTrue(app.checkpoint_file(key).exists())
+        self.reload()
+        self.assertEqual(app.jobs[key]["transcript"], "safe")
+
+    def test_english_recording_has_a_left_aligned_word_document(self):
+        job = dict(original_name="test.wav", requested_language="en", transcript="Version 3.0 is ready.")
+        with ZipFile(BytesIO(app.docx_for(job))) as archive:
+            root = ElementTree.fromstring(archive.read("word/document.xml"))
+        ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        ppr = root.find(f".//{ns}pPr")
+        self.assertIsNone(ppr.find(ns+"bidi"))
+        self.assertEqual(ppr.find(ns+"jc").get(ns+"val"), "left")

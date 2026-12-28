@@ -1,0 +1,238 @@
+from contextlib import nullcontext
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import av
+import inference_worker as worker
+import numpy as np
+
+from cuda_projection import CudaProjection
+from gpu_projection import GpuError
+from inference_worker import audio_decode_threads, audio_windows
+from tinyasr_native import NativeTinyASR
+
+
+class FakeCudaDriver:
+    """Driver API stub, intentionally not a mapping, like ctypes.WinDLL."""
+
+    def __init__(self, *, capability=(7, 5), reject_binary=False):
+        self.capability = capability
+        self.reject_binary = reject_binary
+        self.modules = []
+        self.destroyed = False
+
+    def __getattr__(self, name):
+        def call(*args):
+            if name == "cuDeviceGetCount":
+                args[0]._obj.value = 1
+            elif name == "cuDeviceGetName":
+                args[0].value = b"NVIDIA GeForce RTX 2080 Ti"
+            elif name == "cuDeviceTotalMem_v2":
+                args[0]._obj.value = 11 * 1024**3
+            elif name == "cuDriverGetVersion":
+                args[0]._obj.value = 12080
+            elif name == "cuDeviceGetAttribute":
+                args[0]._obj.value = self.capability[0 if args[1] == 75 else 1]
+            elif name == "cuModuleLoadData":
+                self.modules.append(args[1])
+                if self.reject_binary and args[1] == b"cubin":
+                    return 218
+                args[0]._obj.value = 2
+            elif name in {"cuCtxCreate_v2", "cuModuleGetFunction"}:
+                args[0]._obj.value = 1
+            elif name == "cuCtxDestroy_v2":
+                self.destroyed = True
+            return 0
+        return call
+
+
+class DesktopRecoveryTests(unittest.TestCase):
+    def test_cuda_keeps_native_driver_and_diagnostics_separate(self):
+        for capability, reject_binary, expected in (
+            ((7, 5), False, "sm75"), ((7, 5), True, "ptx"), ((8, 6), False, "ptx"),
+        ):
+            with self.subTest(capability=capability, reject_binary=reject_binary), tempfile.TemporaryDirectory() as root:
+                ptx = Path(root) / "projection.ptx"
+                ptx.write_bytes(b"ptx")
+                ptx.with_name("projection-sm75.cubin").write_bytes(b"cubin")
+                dll = FakeCudaDriver(capability=capability, reject_binary=reject_binary)
+                with patch("cuda_projection.C.WinDLL", return_value=dll, create=True) as load, \
+                     patch.object(CudaProjection, "check_projection") as check:
+                    gpu = CudaProjection(ptx)
+                    try:
+                        self.assertIs(gpu.dll, dll)
+                        self.assertEqual(gpu.driver, {"cuda_api": 12080, "kernel": expected})
+                        self.assertEqual(gpu.adapter["vram_mib"], 11264)
+                        self.assertEqual(dll.modules[-1], expected == "sm75" and b"cubin" or b"ptx")
+                        check.assert_called_once()
+                        load.assert_called_once_with("nvcuda.dll", winmode=0x800)
+                    finally:
+                        gpu.close()
+                self.assertTrue(dll.destroyed)
+
+    def test_invalid_media_keeps_decoded_audio_and_still_reports_failure(self):
+        class DamagedContainer:
+            def decode(self, stream):
+                for index in range(3):
+                    frame = av.AudioFrame.from_ndarray(
+                        np.full((1, 1600), index / 10, dtype=np.float32), format="fltp", layout="mono")
+                    frame.sample_rate = 16000
+                    yield frame
+                raise av.error.InvalidDataError(1094995529, "damaged packet")
+
+        windows = audio_windows(DamagedContainer(), object())
+        offset, samples = next(windows)
+        self.assertEqual(offset, 0)
+        self.assertEqual(len(samples), 4800)
+        np.testing.assert_array_equal(samples[3200:], np.full(1600, 0.2, dtype=np.float32))
+        with self.assertRaises(av.error.InvalidDataError):
+            next(windows)
+
+    def test_aac_file_with_one_damaged_packet_preserves_both_sides(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "fixture.m4a"
+            with av.open(str(path), mode="w", format="mp4") as output:
+                stream = output.add_stream("aac", rate=16000)
+                stream.layout = "mono"
+                random = np.random.default_rng(42)
+                for _ in range(160):
+                    samples = (random.random((1, 1024), dtype=np.float32) - 0.5) * 0.1
+                    frame = av.AudioFrame.from_ndarray(samples, format="fltp", layout="mono")
+                    frame.sample_rate = 16000
+                    for packet in stream.encode(frame):
+                        output.mux(packet)
+                for packet in stream.encode(None):
+                    output.mux(packet)
+            with worker.open_local_media(path) as source:
+                packet = list(source.demux(source.streams.audio[0]))[80]
+                offset, size = packet.pos, packet.size
+            with path.open("r+b") as target:
+                target.seek(offset)
+                target.write(bytes(size))
+            with worker.open_local_media(path) as source, patch.object(worker, "emit") as events:
+                stream = source.streams.audio[0]
+                stream.codec_context.thread_count = 2
+                segments = []
+                with self.assertRaises(av.error.InvalidDataError):
+                    for t, block in worker.recoverable_audio_windows({"media": path}, source, stream, 60):
+                        segments.append((t, len(block) / 16000))
+                events.assert_called_once_with("recovery")
+                self.assertEqual(len(segments), 2)
+                self.assertGreater(segments[0][1], 4)
+                self.assertEqual(segments[0][1], segments[1][0])
+                self.assertGreater(segments[1][1], 4)
+
+    def test_format_change_does_not_stop_a_recording(self):
+        def frames():
+            for rate in [44100, 48000, 16000]:
+                frame = av.AudioFrame.from_ndarray(np.ones((1, rate), dtype=np.float32), format="fltp", layout="mono")
+                frame.sample_rate = rate
+                yield frame
+        self.assertEqual(sum(len(x) for _, x in audio_windows(None, None, frames=frames())), 48000)
+
+    def simulate_recovery(self, *, changed=False, corrupt=False):
+        def frame(value):
+            item = av.AudioFrame.from_ndarray(np.full((1, 1600), value, dtype=np.float32), format="fltp", layout="mono")
+            item.sample_rate = 16000
+            return item
+
+        def decode(stream):
+            yield frame(0.25)
+            raise av.error.InvalidDataError(1094995529, "damaged packet")
+
+        def demux(stream):
+            yield SimpleNamespace(is_corrupt=False, decode=lambda: [frame(0 if changed else 0.25)])
+            if corrupt:
+                yield SimpleNamespace(is_corrupt=True)
+            yield SimpleNamespace(is_corrupt=False, decode=lambda: [frame(0.75)])
+
+        alternate = SimpleNamespace(codec_context=SimpleNamespace(thread_count=2))
+        source = SimpleNamespace(streams=SimpleNamespace(audio=[alternate]), demux=demux)
+        with patch.object(worker, "emit") as event, patch.object(worker, "open_local_media", return_value=nullcontext(source)):
+            try:
+                yield from worker.recoverable_audio_windows({"media": "local"}, SimpleNamespace(decode=decode), None, 10)
+            finally:
+                event.assert_called_once_with("recovery")
+                self.assertEqual(alternate.codec_context.thread_count, 1)
+
+    def test_clean_retry_yields_only_new_audio(self):
+        self.assertEqual([(t, len(x), x[0]) for t, x in self.simulate_recovery()],
+                         [(0.0, 1600, 0.25), (0.1, 1600, 0.75)])
+
+    def test_gap_keeps_following_audio_and_reports_incomplete(self):
+        results = []
+        with self.assertRaises(av.error.InvalidDataError):
+            for t, x in self.simulate_recovery(corrupt=True):
+                results.append((t, len(x), x[0]))
+        self.assertEqual(results, [(0.0, 1600, 0.25), (0.1, 1600, 0.75)])
+
+    def test_changed_prefix_rejects_splice(self):
+        results = []
+        with self.assertRaisesRegex(ValueError, "changed"):
+            for t, x in self.simulate_recovery(changed=True):
+                results.append(t)
+        self.assertEqual(results, [0.0])
+
+    def test_media_retry_changes_decoder_threads_not_model_threads(self):
+        self.assertEqual(audio_decode_threads({"threads": 8}), 2)
+        self.assertEqual(audio_decode_threads({"threads": 8, "decode_threads": 1}), 1)
+        self.assertEqual(audio_decode_threads({"threads": 1}), 1)
+
+    def test_auto_gpu_requires_speed_and_matching_text(self):
+        # Preserve the measured RTX 2080 Ti behavior and the independent
+        # correctness guard: a faster accelerator must also match the CPU.
+        for gpu_ms, gpu_text, launches, remaining, setup_ms, decision in (
+            (599, "same", 3, 120, 0, "gpu_slower"),
+            (100, "different", 3, 120, 0, "probe_text_mismatch"),
+            (100, "same", 0, 120, 0, "no_large_projection"),
+            (100, "same", 3, 120, 100, "gpu_faster"),
+            # Faster on a sample but not enough savings to pay back the probe.
+            (100, "same", 3, 18, 100, "gpu_slower"),
+            (100, "same", 3, None, 100, "gpu_slower"),
+            (100, "same", 3, 60, 400, "gpu_slower"),
+        ):
+            with self.subTest(decision=decision):
+                model = NativeTinyASR.__new__(NativeTinyASR)
+                model.automatic = True
+                model.fell_back = False
+                model.probe_attempts = 0
+                model.gpu_setup_ms = setup_ms
+                model.statistics = {}
+                gpu = SimpleNamespace(launches=launches, projection_ns=100, transfer_bytes=100)
+                model.gpu = gpu
+                model.segments = Mock(side_effect=[[(0, 1, "same")], [(0, 1, gpu_text)]])
+                model.enable_gpu = Mock()
+                model.close_gpu = Mock(side_effect=lambda: setattr(model, "gpu", None))
+                with patch("tinyasr_native.time.perf_counter_ns", side_effect=[
+                    0, 329_000_000, 329_000_000, (329 + gpu_ms) * 1_000_000,
+                ]):
+                    model.prepare(np.ones(18 * 16000, dtype=np.float32), remaining_seconds=remaining)
+                self.assertEqual(model.statistics["decision"], decision)
+                self.assertEqual(model.statistics["probe_cpu_ms"], 329)
+                self.assertEqual(model.statistics["probe_gpu_ms"], gpu_ms)
+                self.assertEqual(gpu.launches, 0)
+                model.enable_gpu.assert_called_once()
+                if decision == "gpu_faster":
+                    self.assertIs(model.gpu, gpu)
+                    model.close_gpu.assert_not_called()
+                else:
+                    self.assertIsNone(model.gpu)
+                    model.close_gpu.assert_called_once()
+
+    def test_gpu_fallback_retains_reason_and_metrics(self):
+        model = NativeTinyASR.__new__(NativeTinyASR)
+        model.backend = "cuda"
+        model.fell_back = False
+        model.statistics = {"kernel": "sm75"}
+        model.gpu = SimpleNamespace(failure=GpuError("test", reason="gpu_error", status=999),
+                                    launches=4, projection_ns=3_000_000, transfer_bytes=1048576)
+        model.close_gpu = Mock(side_effect=lambda: setattr(model, "gpu", None))
+        model.check_projection()
+        self.assertEqual(model.device, "cpu_fallback")
+        self.assertEqual(model.metrics(), {"kernel": "sm75", "gpu_launches": 4, "gpu_projection_ms": 3,
+                                           "gpu_transfer_mib": 1, "gpu_reason": "gpu_error",
+                                           "driver_code": "000003E7"})
+        model.close_gpu.assert_called_once()

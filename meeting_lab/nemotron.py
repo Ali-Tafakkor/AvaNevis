@@ -61,7 +61,7 @@ def create_engine(weights, threads=4):
             raise ValueError("Invalid chunk size")
         cache = np.zeros((0,512),dtype='float32')
         history = np.zeros((0,8),dtype='float32')
-        speech = []
+        speech = np.empty((frames, 8), dtype=np.float32)
         for start in range(0,frames,step):
             end = min(frames, start+step+320)
             lo = max(0, start-2)
@@ -72,11 +72,12 @@ def create_engine(weights, threads=4):
                 'input_features':part[None,:,:], 'cached_embeds':cache[None,:,:],
                 'attention_mask':np.ones((1,size),dtype='int64')})
             assert logits.shape[1] == size*8, (logits.shape,embeds.shape,size)
-            current = logits[0,len(cache)*8:len(cache)*8+step]
-            speech.append(current)
+            stop = min(start + step, frames)
+            offset = len(cache) * 8
+            speech[start:stop] = logits[0, offset:offset+stop-start]
             if progress is not None:
-                progress(min(start+step, frames), frames)
-            if start+step >= frames:
+                progress(stop, frames)
+            if stop == frames:
                 break
             recent = embeds[0,-len(part)//8:][:step//8]
             previous = np.concatenate([cache,recent])
@@ -85,5 +86,5 @@ def create_engine(weights, threads=4):
             cutoff = len(previous)-40
             compressed, history = compress(previous[:cutoff],probs[:cutoff],silence)
             cache = np.concatenate([compressed,previous[cutoff:]])
-        return np.vstack(speech)[:frames]
+        return speech
     return run

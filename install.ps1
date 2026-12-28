@@ -34,7 +34,7 @@ if (-not (Test-Path -LiteralPath $Python) -or -not (Test-Path -LiteralPath (Join
 @("python313.zip", ".", "..", "..\.venv\Lib\site-packages") |
     Set-Content -LiteralPath (Join-Path $Runtime "python313._pth") -Encoding ASCII
 
-& $Python -c "import av, faster_whisper, flask, fpdf, httpx, huggingface_hub, pypdf, uharfbuzz, waitress, wasmtime"
+& $Python -B -c "import av, faster_whisper, flask, fpdf, httpx, huggingface_hub, pypdf, socksio, uharfbuzz, waitress, wasmtime"
 if ($LASTEXITCODE -eq 0) {
     & $Python -c "from sherpa_onnx import OfflineRecognizer"
 }

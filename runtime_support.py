@@ -6,6 +6,8 @@ import contextlib
 import ctypes
 import errno
 import json
+import logging
+import logging.handlers
 import os
 import queue
 import re
@@ -31,6 +33,7 @@ FEEDBACK_MAX_LENGTH = 500
 SHENAVA_MODEL_KEY = "shenava-koochik"
 SHENAVA_RIZEH_PACKAGE = "shenava-rizeh-v1.6"
 TINYASR_MODEL_KEY = "tinyasr-en-fa"
+TINYASR_PERSIAN_PACKAGE = "tinyasr-fa"
 TINYASR_ARABIC_PACKAGE = "tinyasr-ar"
 GIVIA_MODEL_KEY = "givia-persian-turbo"
 GIVIA_V5_PACKAGE = "givia-v5"
@@ -38,12 +41,15 @@ TARANEH_MODEL_KEY = "taraneh"
 NEMOTRON_MODEL_KEY = "nemotron"
 LOMBALO_MODEL_KEY = "lombalo"
 LIVE_MODELS = (SHENAVA_MODEL_KEY, NEMOTRON_MODEL_KEY, TINYASR_MODEL_KEY)
-TINYASR_LIVE_PACKAGES = {TINYASR_MODEL_KEY, SHENAVA_RIZEH_PACKAGE}
+TINYASR_LIVE_PACKAGES = {TINYASR_MODEL_KEY, TINYASR_PERSIAN_PACKAGE, SHENAVA_RIZEH_PACKAGE}
 TINYASR_MODELS = TINYASR_LIVE_PACKAGES | {LOMBALO_MODEL_KEY}
 UNPACKED_TINYASR_PACKAGES = {LOMBALO_MODEL_KEY, SHENAVA_RIZEH_PACKAGE}
 TINYASR_RUNTIME = Path(__file__).resolve().parent / "tinyasr-runtime"
 NATIVE_TINYASR_LIBRARY = {"linux": "libtinyasr.so", "darwin": "libtinyasr.dylib"}.get(sys.platform, "tinyasr.dll")
-COMPUTE_MODES = ("auto", "gpu", "cpu")
+# Only automatic selection is exposed to users. Accept old API values during
+# upgrades, but never let them force either an accelerator or a new setting.
+COMPUTE_MODES = ("auto",)
+LEGACY_COMPUTE_MODES = ("gpu", "cpu")
 WAVE_MODES = ("auto", "off")
 # Keep schema-1 reports compatible with the deployed intake's model allowlist.
 REPORT_MODELS = {"nava-ct2", GIVIA_MODEL_KEY, SHENAVA_MODEL_KEY}
@@ -172,13 +178,15 @@ def goya_runtime_limits(system: dict, *, manual=False) -> dict[str, int]:
     return limits
 
 
-def goya_profile(root: Path, system: dict) -> dict:
+def goya_profile(root: Path, system: dict, base=TINYASR_MODEL_KEY) -> dict:
     limits = goya_limits(system)
     automatic_limits = goya_runtime_limits(system)
     manual_limits = goya_runtime_limits(system, manual=True)
-    saved = read_json(root / "goya-performance.json")
+    saved = read_json(root / ("goya-persian-performance.json" if base == TINYASR_PERSIAN_PACKAGE else "goya-performance.json"))
     automatic = {"threads": min(4, automatic_limits["threads"], recommendation(system)),
                  "beam": max(1, automatic_limits["beam"] // 2)}
+    if base == TINYASR_PERSIAN_PACKAGE:
+        automatic["beam"] = min(4, automatic_limits["beam"])
     profile = {}
     for field, limit in limits.items():
         preference = saved.get(field)
@@ -224,6 +232,65 @@ def fault_location(error: Exception) -> dict:
     return {}
 
 
+def desktop_error_summary(error: BaseException) -> str:
+    """Keep enough information for triage without exception messages or paths."""
+    location = fault_location(error)
+    source = f" at {location['source']}:{location['line']}" if location else ""
+    # Avoid arbitrary names from third-party exception classes.
+    kind = next((base.__name__ for base in type(error).__mro__ if base.__module__ == "builtins"), "Exception")
+    return kind + source
+
+
+class DesktopLogFormatter(logging.Formatter):
+    """Only log known events. Never expand request URLs, job names or dependency output."""
+    events = {
+        "AvaNevis listening on %s": "local server started",
+        "Preferred localhost port %s unavailable; using a free port": "local port changed",
+        "Could not save workspace": "workspace save failed",
+        "Could not remove temporary upload %s": "temporary upload cleanup failed",
+        "Could not restore job from %s": "job restore failed",
+        "Model loading failed": "model load failed",
+        "Job %s completed in %.2f seconds": "job completed",
+        "Job %s failed": "job failed",
+        "%s: %s failed (%s), trying the next backend": "backend fallback",
+        "%s loaded using %s with %s CPU threads": "model loaded",
+        "Unexpected transcription error": "transcription failed",
+        "Diarization failed: phase=%s code=%s elapsed=%.3f": "diarization failed",
+        "Unexpected error while processing queued job %s": "queue processing failed",
+        "Could not save transcript to history for job %s": "history save failed",
+        "Could not archive transcript for job %s": "archive failed",
+        "Could not clean up rejected upload in %s": "rejected upload cleanup failed",
+        "Could not save edited transcript for job %s": "transcript edit failed",
+        "Could not save edited conversation for job %s": "conversation edit failed",
+        "Transcript export failed": "export failed",
+        "Could not discard partial model files": "model cleanup failed",
+        "Could not stage model package": "model staging failed",
+        "Model preparation failed from %s": "model preparation failed",
+        "Could not remove invalid GitHub archive": "archive cleanup failed",
+    }
+
+    def format(self, record):
+        source = record.filename if record.filename in REPORT_SOURCES else "dependency"
+        event = self.events.get(record.msg, "event") if isinstance(record.msg, str) else "event"
+        if event in {"model loaded", "backend fallback"} and isinstance(record.args, tuple) and len(record.args) >= 2:
+            model, backend = record.args[:2]
+            if model in MODELS and backend in {"cpu", "native", "cuda", "direct3d", "wasm"}:
+                event += f" {model} {backend}"
+        if record.exc_info and record.exc_info[1] is not None:
+            event += " " + desktop_error_summary(record.exc_info[1])
+        return f"{self.formatTime(record)} | {record.levelname} | {source}:{record.lineno} | {event}"
+
+
+def configure_desktop_logging(folder: Path) -> None:
+    handler = logging.handlers.RotatingFileHandler(
+        folder / "server.log", maxBytes=1024 * 1024, backupCount=2, encoding="utf-8"
+    )
+    handler.setFormatter(DesktopLogFormatter())
+    # Handler failures must not print a record's raw arguments to stderr.
+    logging.raiseExceptions = False
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+
+
 class ReportRejected(Exception):
     """The inbox received the request and rejected the full report."""
 
@@ -239,6 +306,8 @@ class Reports:
         self.lock = threading.RLock()
         self.journal = diagnostics.ReportJournal(self.folder / "reports.sqlite3")
         self.connectivity = (0.0, False)
+        self.desktop_platform = {"darwin": "macos", "linux": "linux", "win32": "windows"}.get(sys.platform)
+        self.accepts_platform = False
 
     def remember(self, group, data):
         types = {"conversions": "conversion", "activity": "activity"}
@@ -271,6 +340,10 @@ class Reports:
             active = read_json(self.folder / "active.json").get("diagnostic_conversion")
             if active:
                 details["active_conversion"] = active
+        # Freeze the platform with the report. Legacy receivers reject unknown
+        # fields, and a pending report must never change after user review.
+        if self.desktop_platform and (self.accepts_platform or not self.endpoint):
+            details["desktop_platform"] = self.desktop_platform
         if hardware:
             details["machine"] = diagnostics.machine_details()
         return diagnostics.sanitize(details, "details")
@@ -411,13 +484,17 @@ class Reports:
         import httpx
 
         available = False
+        accepts_platform = False
         try:
             endpoint = urlsplit(self.endpoint)
             response = httpx.get(f"{endpoint.scheme}://{endpoint.netloc}/v1/capabilities",
                                  timeout=3.0, follow_redirects=False)
-            available = response.status_code == 200 and 3 in response.json().get("report_schemas", ())
+            capabilities = response.json() if response.status_code == 200 else {}
+            available = 3 in capabilities.get("report_schemas", ())
+            accepts_platform = available and capabilities.get("desktop_platform") is True
         except (httpx.HTTPError, ValueError, TypeError, AttributeError):
             pass
+        self.accepts_platform = accepts_platform
         self.connectivity = (time.monotonic() + (30 if available else 12), available)
         return available
 
@@ -461,8 +538,9 @@ def effective_threads(root: Path, system: dict | None = None) -> int:
 
 
 def compute_mode(root: Path) -> str:
-    mode = read_json(root / "performance.json").get("compute")
-    return mode if mode in COMPUTE_MODES else "auto"
+    # Old profiles can keep their other performance settings. The old compute
+    # choice is intentionally ignored so even a saved GPU preference is safe.
+    return "auto"
 
 
 def wave_mode(root: Path) -> str:
@@ -483,9 +561,10 @@ def has_nvidia_driver() -> bool:
 def tinyasr_events(payload, stop, on_wait, mode, *, live=None):
     """Try compatible backends without replaying audio already consumed from a microphone."""
     backends = []
-    # The accelerator handles full-context projections. Use the CPU for low-latency
-    # live previews by default and honor an explicit preference for the GPU.
-    if (mode == "gpu" or (mode == "auto" and live is None)) and has_gpu_package():
+    # The full-context accelerator is eligible for files only, and always has
+    # to pass the automatic CPU comparison. A legacy GPU request is auto too.
+    # Live previews and models restricted to CPU never try a GPU backend.
+    if mode in ("auto", "gpu") and live is None and has_gpu_package():
         if has_nvidia_driver() and (TINYASR_RUNTIME / "projection.ptx").is_file():
             backends.append("cuda")
         backends.append("direct3d")
@@ -499,7 +578,7 @@ def tinyasr_events(payload, stop, on_wait, mode, *, live=None):
         loaded = False
         try:
             with contextlib.closing(worker_events(
-                {**payload, "backend": backend, "automatic": mode == "auto"}, stop, on_wait,
+                {**payload, "backend": backend, "automatic": backend in {"cuda", "direct3d"}}, stop, on_wait,
                 timeout=60 if backend in {"cuda", "direct3d"} else 600,
                 **({"live": live} if live is not None else {}),
             )) as events:

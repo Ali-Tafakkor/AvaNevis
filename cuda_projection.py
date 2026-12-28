@@ -17,7 +17,9 @@ class CudaProjection(GpuProjection):
         self.scratch = {}
         try:
             # Search only System32 for the driver installed by NVIDIA.
-            self.driver = C.WinDLL("nvcuda.dll", winmode=0x800)
+            # Keep the DLL handle separate from GpuProjection.driver, which
+            # contains serializable diagnostics (CUDA API version and kernel).
+            self.dll = C.WinDLL("nvcuda.dll", winmode=0x800)
             self.bind()
             self.init(0)
             count = C.c_int()
@@ -62,7 +64,7 @@ class CudaProjection(GpuProjection):
         addr, integer, size, ptr = C.c_void_p, C.c_int, C.c_size_t, GPU_POINTER
 
         def bind(name, *args):
-            function = getattr(self.driver, name)
+            function = getattr(self.dll, name)
             function.argtypes = args
             function.restype = C.c_int
 

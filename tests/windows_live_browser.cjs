@@ -39,6 +39,11 @@ async function verify() {
   });
   try {
     await page.goto(`${address}/open?key=${token}`);
+    if (await page.locator("#whats-new").isVisible()) await page.locator("#whats-new button[type=submit]").click();
+    await page.locator("#permissions-dialog").waitFor();
+    await page.locator("#permissions-probe").click();
+    await page.waitForFunction(async () => (await (await fetch("/api/permissions")).json()).microphone === "granted");
+    await page.locator("#permissions-done").click();
     await page.locator("#update-toast-open").click();
     assert.deepEqual(updateActions, ["check"]);
     await page.getByText("فهرست تغییرات آزمایشی", { exact: true }).waitFor();
@@ -68,7 +73,9 @@ async function verify() {
     await page.getByRole("button", { name: "ادامهٔ ضبط", exact: true }).click();
     await page.locator("#live-meter.has-signal").waitFor();
     await page.locator("#live-finish").click();
-    await page.getByText("صدا و متن در تاریخچه ذخیره شدند.").waitFor({ timeout: 35000 });
+    await page.locator("#result-name-dialog").waitFor({ timeout: 35000 });
+    await page.locator("#result-name-default").click();
+    await page.locator("#workspaces #result-card").waitFor();
 
     const history = await (await page.request.get(`${address}/api/history`)).json();
     assert.equal(history.length, 1);
@@ -80,6 +87,13 @@ async function verify() {
     assert.equal(wav.toString("ascii", 0, 4), "RIFF");
     assert.ok(wav.length > 32000);
 
+    await page.locator("#open-conversion").click();
+    await page.locator("#open-live").click();
+    if (await page.locator("#live-model-next").count()) {
+      await page.locator("#live-model").selectOption(model);
+      await page.locator("#live-model-next").click();
+    }
+    await page.locator("#live-device").waitFor();
     await page.locator("#live-start").click();
     await page.locator("#live-cancel").click();
     await page.getByRole("button", { name: "لغو ضبط", exact: true }).click();

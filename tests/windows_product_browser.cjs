@@ -73,11 +73,12 @@ async function verify() {
     await page.screenshot({ path: path.join(profile, "first-run.png"), fullPage: true });
     await modelButton.click();
     await drawer.waitFor();
-    const shenava = drawer.locator(".model-option").filter({ has: page.getByText("شیوا", { exact: true }) });
-    await shenava.locator("summary").click();
-    assert.equal(await shenava.locator('[data-source="online"]').isVisible(), true);
-    assert.equal(await shenava.locator('[data-source="github"]').isVisible(), true);
-    await shenava.locator("summary").click();
+    const rizeh = drawer.locator('[data-model="shenava-rizeh-v1.6"]');
+    const shenava = drawer.locator(".model-option").filter({ has: page.locator('[data-model="shenava-rizeh-v1.6"]') });
+    await shenava.locator(":scope > summary").click();
+    assert.equal(await rizeh.locator('[data-source="online"]').count(), 0);
+    assert.equal(await rizeh.locator('[data-source="github"]').isVisible(), true);
+    await shenava.locator(":scope > summary").click();
     const hardware = drawer.locator("summary").filter({ hasText: "تنظیمات سخت‌افزار" });
     await hardware.click();
     assert.equal((await page.locator("#models").textContent()).includes("AVX2"), false);
@@ -113,7 +114,7 @@ async function verify() {
       if (request.method() === "POST") {
         const action = new URL(request.url()).searchParams.get("action");
         const state = action === "pause" ? "paused" : action === "cancel" ? "cancelled" : "working";
-        simulatedDownload = { key: "nava-ct2", source: "online", state, action: null,
+        simulatedDownload = { key: "nava-ct2", source: "github", state, action: null,
           progress: 25, received: 400000000, total: 1600000000, message: "آزمون دریافت مدل" };
       }
       if (simulatedDownload) {
@@ -123,7 +124,7 @@ async function verify() {
       else await route.continue();
     });
     await modelButton.click();
-    await page.locator('[data-model="nava-ct2"]').getByRole("button", { name: "دانلود از هاگینگ‌فیس" }).click();
+    await page.locator('[data-model="nava-ct2"] [data-source="github"]').click();
     await page.locator("#setup-pause").waitFor();
     assert.match(await page.locator("#setup-percent").textContent(), /۲۵/);
     assert.match(await page.locator("#setup-bytes").textContent(), /۰٫۴ از ۱٫۶/);
@@ -137,11 +138,11 @@ async function verify() {
     await page.route(setupApi, async (route) => {
       const post = route.request().method() === "POST";
       await route.fulfill({ status: post ? 202 : 200, json: {
-        key: "nava-ct2", source: "online", state: "error", retryable: false, action: null,
+        key: "nava-ct2", source: "github", state: "error", retryable: false, action: null, diagnostic_phase: "transfer",
         progress: 0, received: 0, total: 0, message: "بستهٔ سازگار موجود نیست.",
       } });
     });
-    const download = page.locator('[data-model="nava-ct2"] [data-source="online"]');
+    const download = page.locator('[data-model="nava-ct2"] [data-source="github"]');
     await download.click();
     await page.locator("#setup-dismiss").click();
     await page.locator("#setup-status").waitFor({ state: "hidden" });

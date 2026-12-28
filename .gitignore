@@ -12,3 +12,30 @@ tmp/
 models--*/
 support/.wrangler/
 support/wrangler.toml
+
+# Local desktop profiles and credentials
+/.env
+/.env.*
+!/.env.example
+/endpoint
+/endpoint.tmp
+/desktop-pid
+/*.key
+/*.pfx
+/*.p12
+/*.log
+/*.sqlite3*
+
+# Local media and archives placed in the workspace for manual testing
+/*.wav
+/*.m4a
+/*.ogg
+/*.mp3
+/*.flac
+/*.mp4
+/*.webm
+/*.mkv
+/*.mov
+/*.rar
+/*.zip
+/*.7z

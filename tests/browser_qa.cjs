@@ -40,7 +40,7 @@ async function verifyTranscription(page, model) {
   assert.equal(job.detected_language, "fa");
   assert.equal(job.status, "completed");
   assert.match(job.transcript, /\p{Script=Arabic}/u);
-  assert.equal(await page.locator("#transcript").innerText(), job.transcript);
+  assert.equal(await page.locator("#transcript").inputValue(), job.transcript);
   assert.ok(job.segments.length > 0);
   let lastEnd = 0;
   for (const segment of job.segments) {
@@ -80,7 +80,7 @@ async function verifyBatch(page) {
   assert.deepEqual(batch.jobs.map((job) => job.original_name), order);
   await page.waitForURL(new RegExp(`batch=${batch.id}`));
   await page.reload();
-  await page.locator("#new-job").waitFor({ timeout: 180_000 });
+  await page.waitForFunction(n=>document.querySelectorAll('#batch-files [data-status="completed"]').length===n,order.length,{timeout:180_000});
   assert.deepEqual(await page.locator("#batch-files strong").allTextContents(), order);
 
   const reports = [];
@@ -93,7 +93,7 @@ async function verifyBatch(page) {
     await page.getByRole("button", { name: `مشاهدهٔ متن ${job.original_name}`, exact: true }).click();
     await page.locator("#result-card").waitFor();
     assert.equal(await page.locator("#result-title").innerText(), job.original_name);
-    assert.equal(await page.locator("#transcript").innerText(), job.transcript);
+    assert.equal(await page.locator("#transcript").inputValue(), job.transcript);
     await page.locator("#copy-button").click();
     await page.locator("#copy-feedback:not([hidden])").waitFor();
     assert.equal(await page.evaluate(() => window.copiedText), job.transcript);

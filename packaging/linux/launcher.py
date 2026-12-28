@@ -14,7 +14,7 @@ import time
 import webbrowser
 from pathlib import Path
 from urllib.error import URLError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 PROGRAM = Path(__file__).resolve().parent
@@ -31,8 +31,15 @@ def profile_dir():
     return base / NAME
 
 
+class LocalHealthRequest(HTTPRedirectHandler):
+    """Keep the launch header on the single loopback endpoint selected by the launcher."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def wait_for_endpoint(endpoint, *, process=None, expected=None):
-    opener = build_opener(ProxyHandler({}))
+    opener = build_opener(ProxyHandler({}), LocalHealthRequest())
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline and (process is None or process.poll() is None):
         try:
@@ -83,7 +90,14 @@ def launch(no_browser, profile=None):
             finally:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGTERM)
-                endpoint.unlink(missing_ok=True)
+                # Fallback if the supervisor was interrupted before cleanup.
+                # The profile lock is still held here.
+                try:
+                    _, session = endpoint.read_text(encoding="ascii").splitlines()
+                    if session == token:
+                        endpoint.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
 
 
 def main():

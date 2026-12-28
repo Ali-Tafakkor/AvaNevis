@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import tempfile
 import threading
@@ -11,10 +12,104 @@ from unittest.mock import patch
 import httpx
 
 from model_setup import BLOCK, CATALOG, ModelSetup, SetupError, download
-from runtime_support import TINYASR_MODEL_KEY
+from runtime_support import SHENAVA_RIZEH_PACKAGE, TINYASR_MODEL_KEY, TINYASR_PERSIAN_PACKAGE
 
 
 class ModelSetupTests(unittest.TestCase):
+    def test_only_verified_single_archives_expose_direct_downloads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            setup = ModelSetup({key: Path(temporary) / key for key in CATALOG}, lambda *_: None)
+            self.addCleanup(setup.worker.shutdown)
+            with patch.object(setup, "nearby", return_value=None):
+                catalog = setup.catalog()
+        direct = {key for key, entry in catalog.items() if entry["github_archive_url"]}
+        self.assertEqual(direct, {"nava-ct2", "givia-persian-turbo", "shenava-koochik",
+                                  "nemotron-diarization", SHENAVA_RIZEH_PACKAGE})
+        for key in direct:
+            self.assertEqual(catalog[key]["github_archive_url"],
+                             "https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/models/"
+                             + CATALOG[key]["archive"])
+        self.assertEqual({key for key, entry in catalog.items() if entry["online_backup"]},
+                         direct - {"nemotron-diarization"})
+        self.assertTrue(catalog["givia-v5"]["github"])
+        self.assertTrue(catalog["tinyasr-fa"]["online"])
+
+    def test_persian_base_accepts_only_verified_model_content(self):
+        key = TINYASR_PERSIAN_PACKAGE
+        weights = b"verified Persian weight fixture" * 10
+        official = gzip.compress(weights, mtime=0)
+        # A gzip container with an extra filename represents the GitHub copy.
+        buffer = BytesIO()
+        with gzip.GzipFile(filename="persian.tzf", fileobj=buffer, mode="wb", mtime=0) as writer:
+            writer.write(weights)
+        github = buffer.getvalue()
+        info = {**CATALOG[key], "files": {"fa.tzf.gz": (len(official), hashlib.sha256(official).hexdigest())}}
+        for valid in (True, False):
+            with self.subTest(valid=valid), tempfile.TemporaryDirectory() as temporary, patch.dict(
+                CATALOG, {key: info}
+            ), patch("model_setup.PERSIAN_GITHUB_SIZE", len(github)), patch(
+                "model_setup.PERSIAN_WEIGHT_SIZE", len(weights)
+            ), patch("model_setup.PERSIAN_WEIGHT_SHA256", hashlib.sha256(weights).hexdigest()):
+                requested = []
+                corrupted = bytearray(github)
+                corrupted[-5] ^= 1
+                def serve(request):
+                    requested.append(str(request.url))
+                    content = (github if valid else bytes(corrupted)) if "raw.githubusercontent.com" in str(request.url) else official
+                    return httpx.Response(200, stream=httpx.ByteStream(content))
+                target = Path(temporary) / key
+                setup = ModelSetup({key: target}, lambda *_: None)
+                with patch("model_setup.online_client", side_effect=lambda: httpx.Client(transport=httpx.MockTransport(serve))):
+                    setup.start(key, "online")
+                    setup.worker.shutdown(wait=True)
+                self.assertEqual(setup.status()["state"], "ready", setup.status())
+                self.assertEqual(gzip.decompress((target / "fa.tzf.gz").read_bytes()), weights)
+                self.assertIn("raw.githubusercontent.com", requested[0])
+                self.assertEqual(len(requested), 1 if valid else 2)
+
+    def test_persian_offline_and_legacy_accept_both_verified_containers(self):
+        key = TINYASR_PERSIAN_PACKAGE
+        weight = b"persian" * 100
+        original = gzip.compress(weight, mtime=0)
+        packaged = BytesIO()
+        with gzip.GzipFile(filename="fa.tzf", fileobj=packaged, mode="wb", mtime=0) as writer:
+            writer.write(weight)
+        github = packaged.getvalue()
+        self.assertNotEqual(len(github), len(original))
+        invalid = github[:-1] + bytes([github[-1] ^ 1])
+        catalog = {**CATALOG[key], "files": {"fa.tzf.gz": (len(original), hashlib.sha256(original).hexdigest())}}
+        self.enterContext(patch.dict(CATALOG, {key: catalog}))
+        self.enterContext(patch("model_setup.PERSIAN_GITHUB_SIZE", len(github)))
+        self.enterContext(patch("model_setup.PERSIAN_WEIGHT_SIZE", len(weight)))
+        self.enterContext(patch("model_setup.PERSIAN_WEIGHT_SHA256", hashlib.sha256(weight).hexdigest()))
+        for source in ("nearby", "legacy"):
+            for content in (original, github, invalid):
+                with self.subTest(source=source, valid=content != invalid), tempfile.TemporaryDirectory() as work:
+                    root = Path(work)
+                    target = root / "models" / key
+                    legacy = root / "legacy" / key
+                    legacy.mkdir(parents=True)
+                    (legacy / "fa.tzf.gz").write_bytes(content)
+                    with zipfile.ZipFile(root / catalog["archive"], "w") as archive:
+                        archive.writestr("fa.tzf.gz", content)
+                    verified = []
+                    setup = ModelSetup({key: target}, lambda _, model: verified.append(model), legacy.parent)
+                    staging = setup.staging_directory(key)
+                    staging.mkdir(parents=True)
+                    (staging / "fa.tzf.gz").write_bytes(original)
+                    with patch.dict("os.environ", {"WHISPER_OFFLINE_FOLDER": work}):
+                        setup.start(key, source)
+                        setup.worker.shutdown(wait=True)
+                    if content == invalid:
+                        self.assertEqual(setup.status()["state"], "error")
+                        self.assertFalse(target.exists())
+                        self.assertFalse(verified)
+                    else:
+                        self.assertEqual(setup.status()["state"], "ready", setup.status())
+                        self.assertEqual(verified, [key])
+                        self.assertEqual((target / "fa.tzf.gz").read_bytes(), content)
+                        self.assertEqual(setup.status()["progress"], 100)
+
     def test_tinyasr_downloads_pinned_upstream_files_without_a_release_archive(self):
         key = TINYASR_MODEL_KEY
         data = b"verified upstream fixture"
@@ -165,7 +260,8 @@ class ModelSetupTests(unittest.TestCase):
             if request.url.host == "api.github.com":
                 self.assertEqual(request.url.path, "/repos/Ali-Tafakkor/AvaNevis-Downloads/releases/tags/models")
                 return httpx.Response(200, json={"assets": [
-                    {"name": archive_name, "id": 123, "size": len(contents), "state": "uploaded"}
+                    {"name": archive_name, "id": 123, "size": len(contents), "state": "uploaded",
+                     "digest": "sha256:" + hashlib.sha256(contents).hexdigest()}
                 ]})
             if request.url.host == "github.com":
                 self.assertEqual(request.url.path, f"/Ali-Tafakkor/AvaNevis-Downloads/releases/download/models/{archive_name}")
@@ -184,7 +280,7 @@ class ModelSetupTests(unittest.TestCase):
             self.assertEqual((target / "model.bin").read_bytes(), model)
             self.assertEqual(list(target.glob("*.part")), [])
 
-    def test_pinned_github_archive_works_after_api_rate_limit(self):
+    def test_pinned_github_archive_resumes_without_api_or_credentials(self):
         body = b"pinned release archive"
         requested = []
         info = {
@@ -195,8 +291,7 @@ class ModelSetupTests(unittest.TestCase):
 
         def serve(request):
             requested.append(request.url.host)
-            if request.url.host == "api.github.com":
-                return httpx.Response(403, headers={"X-RateLimit-Remaining": "0"})
+            self.assertNotIn("Authorization", request.headers)
             self.assertEqual(request.headers["Range"], "bytes=4-")
             return httpx.Response(206, headers={"Content-Range": f"bytes 4-{len(body)-1}/{len(body)}"},
                                   stream=httpx.ByteStream(body[4:]))
@@ -208,13 +303,51 @@ class ModelSetupTests(unittest.TestCase):
             setup = ModelSetup({}, lambda *_: None)
             try:
                 self.assertEqual(setup.download_github(client, info, stage).read_bytes(), body)
-                self.assertEqual(requested, ["api.github.com", "github.com"])
+                self.assertEqual(requested, ["github.com"])
                 part.write_bytes(b"x" * len(body))
                 with self.assertRaises(SetupError):
                     setup.download_github(client, info, stage)
                 self.assertFalse(part.exists())
             finally:
                 setup.worker.shutdown(wait=True)
+
+    def test_shenava_rizeh_uses_our_verified_github_zip_and_validates_each_member(self):
+        key = SHENAVA_RIZEH_PACKAGE
+        url = "https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/models/Shenava-Rizeh-v1.6-TinyASR.zip"
+        self.assertEqual(CATALOG[key]["pinned_github"],
+                         (952282909, 31996663, "ceb783e0ceeb38a750a9d9630e159988886a63c7ca3a24ed18f725da8f2d8ac0"))
+        members = {"en-fa.tzf": b"rizeh", "silero_vad.onnx": b"vad"}
+        for damaged in (False, True):
+            buf = BytesIO()
+            with zipfile.ZipFile(buf, "w") as archive:
+                for name, body in members.items():
+                    archive.writestr(name, body if not damaged else b"x" * len(body))
+            content = buf.getvalue()
+            info = {**CATALOG[key], "files": {n: (len(b), hashlib.sha256(b).hexdigest()) for n, b in members.items()},
+                    "pinned_github": (42, len(content), hashlib.sha256(content).hexdigest())}
+            requested = []
+            def serve(request):
+                requested.append(str(request.url))
+                self.assertNotIn("Authorization", request.headers)
+                return httpx.Response(200, stream=httpx.ByteStream(content))
+            with self.subTest(damaged=damaged), tempfile.TemporaryDirectory() as tmp, patch.dict(
+                CATALOG, {key: info}
+            ), patch("model_setup.online_client", side_effect=lambda: httpx.Client(transport=httpx.MockTransport(serve))):
+                target = Path(tmp) / key
+                validated = []
+                setup = ModelSetup({key: target}, lambda folder, model: validated.append(model))
+                package = setup.catalog()[key]
+                self.assertEqual(package["github_archive_url"], url)
+                self.assertTrue(package["github"] and package["online"] and package["online_backup"])
+                setup.start(key, "github")
+                setup.worker.shutdown(wait=True)
+                self.assertEqual(requested, [url])
+                self.assertEqual(setup.status()["state"], "error" if damaged else "ready")
+                self.assertEqual(validated, [] if damaged else [key])
+                if damaged:
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertEqual({name: (target / name).read_bytes() for name in members}, members)
 
     def test_missing_packages_return_source_specific_feedback(self):
         for key, kind, fragment in (

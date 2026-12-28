@@ -71,7 +71,7 @@
     get("fault-guidance").hidden = !guidance;
     const scope = "گزارش شامل خطاهای ثبت‌شده، مشخصات فنی و فعالیت‌های اخیر است. فایل صوتی، نام فایل و متن تبدیل درج نمی‌شوند.";
     get("fault-consent").textContent = online ? `گزارش پس از تأیید شما به ${destination} ارسال می‌شود. ${scope}` : `${scope} ${unavailable}`;
-    get("fault-summary").textContent = `مشاهدهٔ گزارش و خطاها (${report.errors.length.toLocaleString("fa-IR")})`;
+    get("fault-summary").textContent = `مشاهدهٔ گزارش و خطاها (${(report.errors?.length ?? 0).toLocaleString("fa-IR")})`;
     get("fault-preview").textContent = JSON.stringify(report, null, 2);
     get("fault-preview").parentElement.open = false;
     get("fault-feedback").textContent = "";
@@ -164,6 +164,9 @@
     openInbox();
   };
 
+  document.querySelectorAll("[data-transfer-report]").forEach((button) => {
+    button.addEventListener("click", () => manualReport.click());
+  });
   manualReport.onclick = async () => {
     if (busy) return;
     busy = manualReport.disabled = true;
@@ -175,6 +178,8 @@
       openFault(info, drawer);
     } catch (error) {
       supportFeedback.textContent = error instanceof TypeError ? "ارتباط با برنامه برقرار نشد." : error.message;
+        window.openSettingsSection("support");
+        supportFeedback.scrollIntoView({ block: "nearest" });
     } finally {
       busy = manualReport.disabled = false;
     }

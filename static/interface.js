@@ -44,6 +44,7 @@
     confirmation.querySelector("#confirm-text").textContent = message;
     confirmation.querySelector("#confirm-submit").textContent = label;
     confirmation.addEventListener("close", () => resolve(confirmation.returnValue === "confirm"), { once: true });
-    confirmation.showModal();
+    try { confirmation.showModal(); }
+    catch { resolve(false); }
   });
 })();

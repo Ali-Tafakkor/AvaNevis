@@ -30,9 +30,20 @@ class Voices:
         profiles = {}
         for i, track in enumerate(activity.T):
             spans = sorted(runs(isolated & track), key=lambda ab: ab[0]-ab[1])
-            parts = [samples[(a+5)*160:(b-5)*160] for a,b in spans[:4] if b-a >= 55]
+            remaining = 64000
+            parts = []
+            for a, b in spans[:4]:
+                if b - a < 55:
+                    break
+                start = (a + 5) * 160
+                end = min((b - 5) * 160, start + remaining)
+                part = samples[start:end]
+                parts.append(part)
+                remaining -= len(part)
+                if not remaining:
+                    break
             if parts:
-                vec = self.encode(np.concatenate(parts)[:64000])
+                vec = self.encode(np.concatenate(parts))
                 if vec is not None:
                     profiles[i] = vec
         return profiles

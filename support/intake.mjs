@@ -126,7 +126,7 @@ export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path === "/v1/capabilities" && request.method === "GET") {
-      return Response.json({ report_schemas: [1, 2, 3], max_report_bytes: reportLimit },
+      return Response.json({ report_schemas: [1, 2, 3], max_report_bytes: reportLimit, desktop_platform: true },
         { headers: { "Cache-Control": "no-store" } });
     }
     if (path !== "/v1/reports" || request.method !== "POST") {

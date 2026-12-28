@@ -1,0 +1,133 @@
+"""Packaging checks use disposable directories. No download or installer is produced."""
+import hashlib
+import importlib.machinery
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+with patch.object(sys, "path", [str(ROOT / "packaging"), *sys.path]):
+    import desktop_payload as payload
+    import build_windows
+
+
+class DesktopPayloadTests(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def write(self, name, data=b""):
+        path = self.work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_platform_manifests_and_sourceless_imports(self):
+        for platform in ("linux", "macos", "windows"):
+            if platform == "windows" and not (ROOT / "cuda_projection.py").is_file():
+                continue  # Unix-only source archive.
+            with self.subTest(platform=platform):
+                folder = self.work / platform
+                payload.stage_application(ROOT, folder, platform)
+                self.assertFalse(list(folder.rglob("*.py")))
+                self.assertEqual((folder / "static/vendor").is_dir(), platform == "windows")
+                for name in ("eslimi-dark.webp", "eslimi-light.webp", "fonts/OFL-Vazirmatn.txt"):
+                    self.assertTrue((folder / "static" / name).is_file())
+                self.assertTrue((folder / "THIRD_PARTY_NOTICES.md").is_file())
+                self.assertTrue((folder / ("AvaNevis-LICENSE.txt" if platform == "windows" else "LICENSE")).is_file())
+                for source, output in payload.module_paths(platform):
+                    spec = importlib.machinery.PathFinder.find_spec(output.stem, [str((folder / output).parent)])
+                    self.assertIsInstance(spec.loader, importlib.machinery.SourcelessFileLoader)
+                    self.assertEqual(spec.loader.get_code(output.stem).co_filename, output.with_suffix(".py").as_posix())
+                self.assertEqual((folder / "launcher.pyc").exists(), platform != "windows")
+
+    def test_private_artifacts_rejected_before_bundling(self):
+        payload.stage_application(ROOT, self.work, "linux")
+        # No executable is built. Only exercise inventory checks for the native dependencies.
+        for name in ("support.json", "tinyasr-runtime/LICENSE", "tinyasr-runtime/SOURCE.txt",
+                     "tinyasr-runtime/tinyasr.wasm", "tinyasr-runtime/tinyasr-mt.wasm",
+                     "tinyasr-runtime/libtinyasr.so", "libraries/certifi/cacert.pem", "libraries/example.py",
+                     "libraries/example/.dylibs/library.dylib"):
+            self.write(name)
+        payload.verify_payload(self.work, "linux")
+        for name in ("app.py", "Launcher.cs", "static/debug.js", "templates/test.html", "static/app.js.map",
+                     "libraries/direct_url.json", "libraries/test.pdb", "libraries/app.py", "static/private.env", "support/log.txt",
+                     "static/fonts/personal.woff2", "libraries/.env", "libraries/.git/config"):
+            with self.subTest(name=name):
+                artifact = self.write(name)
+                with self.assertRaises(ValueError):
+                    payload.verify_payload(self.work, "linux")
+                artifact.unlink()
+                if artifact.parent.name == ".git":
+                    artifact.parent.rmdir()
+        (self.work / "static/eslimi-light.webp").unlink()
+        with self.assertRaisesRegex(ValueError, "Missing desktop"):
+            payload.verify_payload(self.work, "linux")
+
+    def test_allowlisted_files_cannot_reference_secrets_or_source_maps(self):
+        # Build invalid fixture strings here so the test source itself passes
+        # the same publication checks as the other first-party modules.
+        for content in (b"//# " + b"sourceMappingURL=app.js.map", b"/*# " + b"sourceMappingURL=data:application/json */",
+                        b"ghp_" + b"x"*36, b"-----BEGIN " + b"OPENSSH PRIVATE KEY-----",
+                        b"https://" + b"user:secret@example.com"):
+            with self.subTest(marker=content[:4]):
+                with self.assertRaises(ValueError) as error:
+                    payload.check_content(self.write("approved.js", content))
+                self.assertNotIn(content.decode("ascii"), str(error.exception))
+
+    def test_copy_only_named_files_without_traversal(self):
+        source = self.write("src/index.html", b"ok").parent
+        self.write("src/debug.html")
+        outside = self.write("secret.txt")
+        payload.copy_files(source, self.work / "out", ("index.html",))
+        self.assertEqual([p.name for p in (self.work / "out").iterdir()], ["index.html"])
+        for bad in (outside, "../secret.txt"):
+            with self.assertRaises(ValueError):
+                payload.checked_file(source, bad)
+
+    def test_rejects_embedded_local_build_paths_and_windows_secrets(self):
+        examples = {"app.pyc": str(ROOT / "app.py").encode(),
+                    "settings.js": (ROOT / "static").as_posix().encode(),
+                    "launcher.exe": ("github_pat_" + "b"*36).encode("utf-16le")}
+        for name, content in examples.items():
+            with self.subTest(name=name), self.assertRaises(ValueError) as error:
+                payload.check_content(self.write(name, content))
+            self.assertNotIn(str(ROOT), str(error.exception))
+            self.assertNotIn("b"*36, str(error.exception))
+
+    def test_unix_wheel_staging_skips_build_host_wrappers_only(self):
+        self.write("wheels/bin/hf", b"#!/temporary/build/location/python")
+        self.write("wheels/example/bin/helper")
+        self.write("wheels/example/__init__.py")
+        self.write("wheels/example.dist-info/LICENSE")
+        target = self.work / "libraries"
+        payload.stage_unix_libraries(self.work / "wheels", target)
+        self.assertFalse((target / "bin").exists())
+        self.assertTrue((target / "example/bin/helper").is_file())
+        self.assertTrue((target / "example/__init__.py").is_file())
+        self.assertTrue((target / "example.dist-info/LICENSE").is_file())
+        self.assertTrue((self.work / "wheels/bin/hf").is_file())
+
+    def test_windows_dependency_copy_omits_local_origin_and_maps(self):
+        filenames = ("package/init.py", "package-1.dist-info/LICENSE", "package-1.dist-info/direct_url.json",
+                     "package/dev.js.map", "package/app.pdb")
+        for name in filenames:
+            self.write(".venv/Lib/site-packages/" + name)
+        dist = SimpleNamespace(metadata={"Name": "package"}, version="1", requires=[], files=list(map(Path, filenames)))
+        target = self.work / "libraries"
+        with patch.object(build_windows, "ROOT", self.work), patch.object(build_windows.metadata, "distribution", return_value=dist):
+            build_windows.copy_dependencies(target)
+        self.assertEqual({p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()}, set(filenames[:2]))
+
+    def test_model_artifacts_include_only_archives_just_created(self):
+        self.write("models/nava/model.bin", b"test")
+        self.write("Nava-LICENSE.txt", b"license")
+        catalog = {
+            "nava-ct2": {"files": {"model.bin": (4, hashlib.sha256(b"test").hexdigest())},
+                         "archive": "test.zip", "source": "local", "license": "test"},
+            "unrelated": {"github": True, "archive": "other.zip"},
+        }
+        with patch.multiple(build_windows, ROOT=self.work, SOURCES=self.work, CATALOG=catalog, MODELS={"nava-ct2": "nava"}):
+            self.assertEqual(build_windows.package_models(self.work), [self.work / "test.zip"])

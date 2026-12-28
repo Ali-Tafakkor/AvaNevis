@@ -2,6 +2,7 @@
 
 import ctypes as C
 import json
+import math
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,7 +16,7 @@ class NativeTinyASR:
     MINIMUM_TERMS = {"direct3d": 24_000_000, "cuda": 8_000_000}
 
     def __init__(self, path: Path, threads: int, beam: int, language: str, *,
-                 unpacked: bool, backend: str, automatic: bool = False) -> None:
+                 unpacked: bool, backend: str, automatic: bool = False, dedicated=False) -> None:
         self.language = language.encode("ascii")
         self.beam = beam
         self.gpu = None
@@ -24,6 +25,7 @@ class NativeTinyASR:
         self.backend = backend
         self.automatic = automatic
         self.probe_attempts = 0
+        self.gpu_setup_ms = 0
         self.statistics = {}
         self.library = C.CDLL(str(RUNTIME_DIR / NATIVE_TINYASR_LIBRARY))
         addr, string, size, unsigned = C.c_void_p, C.c_char_p, C.c_size_t, C.c_uint
@@ -47,6 +49,7 @@ class NativeTinyASR:
                 projection = self.library.avanevis_set_projection
                 projection.restype = None
                 projection.argtypes = (PROJECTION, size)
+            gpu_started = time.perf_counter_ns()
             if backend == "cuda":
                 from cuda_projection import CudaProjection
 
@@ -56,10 +59,11 @@ class NativeTinyASR:
 
                 self.gpu = DirectCompute(RUNTIME_DIR / "projection.cso")
             if self.gpu:
+                self.gpu_setup_ms = (time.perf_counter_ns() - gpu_started) / 1_000_000
                 self.statistics.update(adapter=self.gpu.adapter, **self.gpu.driver)
                 if not automatic:
                     self.enable_gpu()
-            weights, vad = model_files(path, language, unpacked)
+            weights, vad = model_files(path, language, unpacked, dedicated)
             error = C.create_string_buffer(256)
             self.model = self.library.tinyasr_load(weights, len(weights), vad, len(vad), error, len(error))
             if not self.model:
@@ -78,7 +82,7 @@ class NativeTinyASR:
     def enable_gpu(self):
         self.library.avanevis_set_projection(self.gpu.callback, self.MINIMUM_TERMS[self.backend])
 
-    def prepare(self, audio):
+    def prepare(self, audio, *, remaining_seconds=None):
         """In automatic mode compare the same short piece of real speech."""
         if not self.gpu or not self.automatic or "decision" in self.statistics:
             return
@@ -113,7 +117,16 @@ class NativeTinyASR:
         launched = accelerator.launches > 0
         accelerator.launches = accelerator.projection_ns = accelerator.transfer_bytes = 0
         same_text = " ".join(part[2] for part in cpu) == " ".join(part[2] for part in accelerated)
-        if not launched or not same_text or gpu_ms * 1.10 >= cpu_ms:
+        # A faster kernel alone does not mean a faster file. Charge both
+        # comparisons and the GPU's setup to the predicted total; if duration
+        # is unknown, assume only the samples we have already decoded.
+        remaining = len(audio) / rate
+        if remaining_seconds is not None and math.isfinite(remaining_seconds):
+            remaining = max(remaining, remaining_seconds)
+        predicted_saving = (cpu_ms - gpu_ms) * remaining / (len(sample) / rate)
+        probe_cost = cpu_ms + gpu_ms + self.gpu_setup_ms
+        faster = gpu_ms * 1.10 < cpu_ms and predicted_saving > probe_cost
+        if not launched or not same_text or not faster:
             self.statistics["decision"] = (
                 "no_large_projection" if not launched else "probe_text_mismatch" if not same_text else "gpu_slower"
             )

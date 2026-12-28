@@ -1,10 +1,16 @@
-# آوانویس آزمایشی برای Ubuntu 24.04
+# آوانویس ۳٫۰٫۰ برای Ubuntu 24.04
+
+برای به‌روزرسانی مستقیم از نسخهٔ ۲٫۰٫۱، نام Pilot و محل نگهداری تاریخچه، تنظیمات و مدل‌ها حفظ شده‌اند. ابتدا از برنامه خارج شوید. برای نصب نسخهٔ تازه، پوشهٔ داده‌ها را پاک نکنید.
 
 بستهٔ `amd64` برای پردازنده‌های Intel و AMD است. پس از نصب، «آوانویس آزمایشی» را از فهرست برنامه‌ها باز کنید یا `avanevis-pilot` را اجرا کنید. رابط فارسی در مرورگر پیش‌فرض باز می‌شود و برنامه روی همان رایانه کار می‌کند.
 
 ```bash
-sudo apt install ./avanevis-pilot_2.0.1_amd64.deb
+sudo apt install ./avanevis-pilot_3.0.0_amd64.deb
 ```
+
+در «تنظیمات ← ظاهر برنامه» از میان حالت‌های «خودکار»، «روشن» و «تیره» انتخاب کنید. در حالت خودکار، برنامه از ترجیح رنگی اعلام‌شده توسط مرورگر پیروی می‌کند. برای پیدا کردن یک گزینه، نام آن را در «جست‌وجو در تنظیمات» بنویسید.
+
+پس از اتمام ضبط زنده، برای صدا و متن نام مشترک انتخاب کنید. هر صف و ضبط در «فایل‌های باز» زبانه جداگانه دارد. بستن زبانه به پردازش و فایل‌های ذخیره‌شده آسیبی نمی‌زند. برای باز کردن دوباره فایل یا صف به «تاریخچه» بروید.
 
 مدل‌ها از «تنظیمات» دریافت می‌شوند. پس از آماده‌شدن مدل، تبدیل آفلاین است. برای ضبط زندهٔ شیوا یا گویا، مدل را انتخاب کنید و اجازهٔ میکروفون را در مرورگر بدهید. گویا در این نسخه روی CPU کار می‌کند. صدا و نتیجهٔ نهایی در تاریخچه ذخیره می‌شوند.
 
@@ -16,8 +22,8 @@ sudo apt install ./avanevis-pilot_2.0.1_amd64.deb
 
 ```bash
 python3 -m venv .venv-linux
-.venv-linux/bin/python -m pip install packaging Pillow
+.venv-linux/bin/python -m pip install packaging Pillow httpx==0.28.1
 .venv-linux/bin/python packaging/linux/build.py --output dist/ubuntu-pilot
 ```
 
-[انتشار Ubuntu](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/linux-v2.0.1) · [سورس متناظر](https://github.com/Ali-Tafakkor/AvaNevis/tree/linux-v2.0.1) · [مجوزها](copyright)
+[انتشار Ubuntu](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/linux-v3.0.0) · [سورس متناظر](https://github.com/Ali-Tafakkor/AvaNevis/tree/linux-v3.0.0) · [مجوزها](copyright)

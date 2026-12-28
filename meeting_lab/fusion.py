@@ -14,7 +14,11 @@ def decode(audio, logits):
     """10 ms frames. Extend only the winning speaker near their own confident frames."""
     if not len(logits):
         return logits.astype(bool), logits, False
-    power = (audio[:len(logits)*160].reshape(-1,160)**2).mean(1)
+    frames = audio[:len(logits)*160].reshape(-1, 160)
+    power = np.empty(len(frames), dtype=frames[:1].mean(1).dtype)
+    # The worker may pass a memory map for a multi-hour recording.
+    for start in range(0, len(frames), 4096):
+        power[start:start+4096] = np.square(frames[start:start+4096]).mean(1)
     lo, hi = np.percentile(power, [10,90])
     noisy = bool(lo > max(hi*.003, 1e-8))
     strong = logits > (-.50 if noisy else -.15)
@@ -161,14 +165,90 @@ def align_words(words, result, second=None):
     return out
 
 
+def review_pairs(audio, result, voices):
+    """Bounded second opinion for the editor. Embeddings stay in the worker."""
+    tracks = result["active"]
+    totals = tracks.sum(axis=0)
+    active = np.flatnonzero(totals)
+    if len(active) < 2:
+        return []
+    solo = tracks.sum(axis=1) == 1
+    profiles = {}
+    # Use independent excerpts from opposite ends of the file, up to 16
+    # short extractions for an eight-person meeting regardless of its length.
+    for idx in active:
+        spans = [(a, b) for a, b in runs(tracks[:, idx] & solo) if b - a >= 90]
+        if not spans:
+            continue
+        mid = (len(spans)+1)//2
+        vectors = []
+        for pool in (spans[:mid], spans[mid:]):
+            if not pool:
+                continue
+            a, b = max(pool, key=lambda ab: ab[1]-ab[0])
+            start = max(a+5, (a+b)//2-150)
+            vector = voices.encode(audio[start*160:min(start+300, b-5)*160])
+            if vector is not None:
+                vectors.append(vector)
+        if vectors:
+            profiles[int(idx)] = np.stack(vectors)
+    possible = []
+    for i, j in itertools.combinations(profiles, 2):
+        # A short spill at a boundary may be a duplicate. Sustained
+        # simultaneous speech is evidence for two distinct people.
+        overlap = int((tracks[:, i] & tracks[:, j]).sum())
+        if overlap > min(35, .12*min(totals[i], totals[j])):
+            continue
+        comparisons = profiles[i] @ profiles[j].T
+        similarity = float(np.median(comparisons))
+        if similarity >= (.45 if comparisons.size > 1 else .50):
+            possible.append((similarity, i, j))
+    return [dict(first=i, second=j) for _, i, j in sorted(possible, reverse=True)[:4]]
+
+
+def review_attribution(aligned, result):
+    """Review weak boundaries without deleting any tracks, times or words."""
+    tracks = result["active"]
+    totals = tracks.sum(axis=0)
+    solo = tracks[tracks.sum(axis=1) == 1].sum(axis=0)
+    revised = []
+    for idx, word in enumerate(aligned):
+        original = word["speaker"]
+        replacement = None
+        if (original is not None and totals[original] <= 400 and solo[original] <= 75
+                and solo[original] <= .2 * totals[original]):
+            begin = max(0, round(word["start"] * 100))
+            end = max(begin + 1, round(word["end"] * 100))
+            span = tracks[begin:end]
+            covered = span[:, original]
+            for other in word["candidates"][1:]:
+                if (solo[other] >= 100 and totals[other] >= 2 * totals[original] and
+                        (span[:, other] & covered).sum() >= .7 * covered.sum()):
+                    replacement = other
+                    break
+        # A very brief blip inside one person's continuous utterance only.
+        if original is not None and totals[original] < 12 and 0 < idx < len(aligned) - 1:
+            left, right = aligned[idx-1], aligned[idx+1]
+            if (left["speaker"] is not None and left["speaker"] != original and
+                    left["speaker"] == right["speaker"] and right["start"] - left["end"] < .65):
+                replacement = left["speaker"]
+        if replacement is not None:
+            word = dict(word, speaker=replacement, detected=original, flags=[*word["flags"], "reassigned"])
+        revised.append(word)
+    return revised
+
+
 def group_words(words):
     groups = []
     for idx, word in enumerate(words):
         if (not groups or groups[-1]['speaker'] != word['speaker'] or
+                groups[-1].get("detected") != word.get("detected") or
                 word['start'] - groups[-1]['end'] > .85 or
                 word['end'] - groups[-1]['start'] > 12 or
                 bool(groups[-1]['flags']) != bool(word['flags'])):
             groups.append(dict(start=word['start'], speaker=word['speaker'], flags=[], indices=[]))
+            if "detected" in word:
+                groups[-1]["detected"] = word["detected"]
         g = groups[-1]
         g['end'] = word['end']
         g['indices'].append(idx)

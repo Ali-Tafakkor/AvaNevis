@@ -7,12 +7,14 @@
 #define InstallFolder "AvaNevis"
 #define ShortcutName "AvaNevis"
 #endif
-#define DesktopShortcut "AvaNevis"
+#define DesktopShortcut ShortcutName
 
 [Setup]
 AppId={#InstallId}
 AppName=AvaNevis
 AppVersion={#ProductVersion}
+VersionInfoVersion={#ProductVersion}.0
+VersionInfoProductVersion={#ProductVersion}.0
 AppPublisher=AvaNevis
 DefaultDirName={localappdata}\Programs\{#InstallFolder}
 UsePreviousAppDir=yes
@@ -164,6 +166,10 @@ begin
             FileExists(AddBackslash(ExpandConstant('{src}')) + 'Givia-Persian-Turbo-v5-CT2-Windows.zip') or
             FileExists(AddBackslash(ExpandConstant('{src}')) + 'Lombalo-Persian-Windows.zip') or
             FileExists(AddBackslash(ExpandConstant('{src}')) + 'Shenava-Koochik-v1.0-ONNX-Windows.zip') or
+            FileExists(AddBackslash(ExpandConstant('{src}')) + 'Shenava-Rizeh-v1.6-TinyASR.zip') or
+            FileExists(AddBackslash(ExpandConstant('{src}')) + 'AvaNevis-Diarization-Windows.zip') or
+            FileExists(AddBackslash(ExpandConstant('{src}')) + 'TinyASR-fa-Windows.zip') or
+            FileExists(AddBackslash(ExpandConstant('{src}')) + 'TinyASR-Ar-Windows.zip') or
             FileExists(AddBackslash(ExpandConstant('{src}')) + 'TinyASR-en-fa-Windows.zip');
 end;
 
@@ -215,9 +221,9 @@ end;
 
 function IsAvaNevisDesktopShortcut(const Name: String): Boolean;
 begin
-  Result := (CompareText(Name, '{#DesktopShortcut}') = 0) or (CompareText(Name, 'AvaNevis Pilot') = 0) or
+  Result := (CompareText(Name, 'AvaNevis') = 0) or (CompareText(Name, 'AvaNevis Pilot') = 0) or
     (Name = 'آوانویس') or (Name = 'ویسپر محلی') or
-    IsVersionedShortcut(Name, '{#DesktopShortcut}') or IsVersionedShortcut(Name, 'AvaNevis Pilot') or
+    IsVersionedShortcut(Name, 'AvaNevis') or IsVersionedShortcut(Name, 'AvaNevis Pilot') or
     IsVersionedShortcut(Name, 'آوانویس');
 end;
 
@@ -279,6 +285,8 @@ begin
     RemoveReplacedSource('windows_update');
     RemoveReplacedSource('product_start');
     DeleteFile(ExpandConstant('{app}\libraries\ctranslate2\cudnn64_9.dll'));
+    DeleteFile(ExpandConstant('{app}\libraries\sherpa_onnx-2.0.3.dist-info\direct_url.json'));
+    DeleteFile(ExpandConstant('{app}\libraries\sherpa_onnx_core-2.0.3.dist-info\direct_url.json'));
   end;
   Target := ExpandConstant('{app}\AvaNevis.exe');
   OldLauncher := ExpandConstant('{app}\WhisperLocal.exe');

@@ -21,7 +21,9 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "packaging"))
 from build_windows import stage_tinyasr
-from linux.build import MODULES, REPORT_URL, STATIC, build_native, copy_files
+from desktop_payload import (MODULES, STATIC, TEMPLATES, check_content, checked_file, stage_application,
+                             stage_unix_libraries, verify_payload)
+from linux.build import REPORT_URL, build_native
 
 
 MIN_MACOS = "14.0"
@@ -50,16 +52,12 @@ def stage_bundle(app, version, report_url=REPORT_URL):
     resources = contents / "Resources"
     launcher = contents / "MacOS" / "AvaNevis"
     launcher.parent.mkdir(parents=True)
-    copy_files(ROOT, resources, (*MODULES, "macos_update.py", "LICENSE", "THIRD_PARTY_NOTICES.md", "release_notes.json",
-                                 "support/diagnostics-schema.json"))
+    stage_application(ROOT, resources, "macos")
     (resources / "support.json").write_text(json.dumps({"report_url": report_url}), encoding="utf-8")
-    copy_files(ROOT / "static", resources / "static", STATIC)
-    copy_files(ROOT / "templates", resources / "templates", ("index.html", "models.html"))
-    copy_files(ROOT / "packaging", resources, ("product_start.py",))
-    shutil.copyfile(ROOT / "packaging" / "linux" / "launcher.py", resources / "launcher.py")
+    check_content(checked_file(HERE, "launcher.c"))
     subprocess.run(["clang", f"-mmacosx-version-min={MIN_MACOS}", "-Wall", "-Wextra", "-Werror", "-O2",
                     "-framework", "CoreFoundation", str(HERE / "launcher.c"), "-o", str(launcher)], check=True)
-    with Image.open(ROOT / "static" / "avanevis-icon.png") as icon:
+    with Image.open(resources / "static" / "avanevis-icon.png") as icon:
         icon.convert("RGBA").save(resources / "AvaNevis.icns")
     with (contents / "Info.plist").open("wb") as stream:
         plistlib.dump({
@@ -89,12 +87,16 @@ def install_python(work, resources, architecture):
     with tarfile.open(archive, "r:gz") as source:
         source.extractall(resources, filter="data")
     interpreter = resources / "python" / "bin" / "python3.13"
+    subprocess.run([str(interpreter), "-I", "-B", str(resources / "launcher.pyc"), "--help"],
+                   check=True, stdout=subprocess.DEVNULL)
+    wheels = work / "installed-wheels"
     subprocess.run([str(interpreter), "-I", "-B", "-m", "pip", "--isolated", "install", "--no-compile",
-                    "--only-binary=:all:", "--target", str(resources / "libraries"),
+                    "--only-binary=:all:", "--target", str(wheels),
                     "-r", str(ROOT / "requirements.txt")], check=True)
+    stage_unix_libraries(wheels, resources / "libraries")
     environment = dict(os.environ, PYTHONPATH=str(resources / "libraries"), PYTHONNOUSERSITE="1")
     subprocess.run([str(interpreter), "-B", "-s", "-c",
-                    "import av, ctranslate2, faster_whisper, fpdf, onnxruntime, sherpa_onnx, uharfbuzz, waitress, wasmtime"],
+                    "import av, ctranslate2, faster_whisper, fpdf, onnxruntime, sherpa_onnx, socksio, uharfbuzz, waitress, wasmtime"],
                    env=environment, cwd=resources, check=True)
 
 
@@ -143,6 +145,8 @@ def build(output):
     architecture = platform.machine()
     if sys.platform != "darwin" or architecture not in PYTHON_BUILDS:
         raise SystemExit("Build on macOS with Python running natively on Apple Silicon or Intel.")
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 13):
+        raise SystemExit("Build with CPython 3.13 to match the bundled runtime.")
     if tuple(map(int, platform.mac_ver()[0].split(".")[:2])) < (14, 0):
         raise SystemExit("Build on macOS 14 or newer.")
     version = json.loads((ROOT / "release_notes.json").read_text(encoding="utf-8-sig"))["version"]
@@ -159,9 +163,12 @@ def build(output):
         # Match the app's advertised deployment floor when linking on a newer runner.
         os.environ.setdefault("MACOSX_DEPLOYMENT_TARGET", MIN_MACOS)
         build_native(work / "tinyasr-source", resources / "tinyasr-runtime" / "libtinyasr.dylib")
+        verify_payload(resources, "macos")
         sign_for_testing(app)
         (stage / "Applications").symlink_to("/Applications", target_is_directory=True)
-        shutil.copyfile(HERE / "README.md", stage / "README-FA.md")
+        guide = checked_file(HERE, "README.md")
+        check_content(guide)
+        shutil.copyfile(guide, stage / "README-FA.md")
         candidate = work / image.name
         create_disk_image(work, stage, candidate, architecture)
         shutil.copyfile(candidate, image)

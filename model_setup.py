@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 from functools import lru_cache
 import logging
@@ -9,16 +10,19 @@ import shutil
 import threading
 import time
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
 import httpx
 
+from desktop_download import InvalidDownload, response_stream, retry, transfer
+
 from runtime_support import (
     GIVIA_MODEL_KEY, GIVIA_V5_PACKAGE, LOMBALO_MODEL_KEY, NEMOTRON_MODEL_KEY,
-    SHENAVA_MODEL_KEY, SHENAVA_RIZEH_PACKAGE, TARANEH_MODEL_KEY, TINYASR_ARABIC_PACKAGE, TINYASR_MODEL_KEY,
-    fault_code,
+    SHENAVA_MODEL_KEY, SHENAVA_RIZEH_PACKAGE, TARANEH_MODEL_KEY, TINYASR_ARABIC_PACKAGE, TINYASR_MODEL_KEY, TINYASR_PERSIAN_PACKAGE,
+    fault_code, read_json, write_json,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,7 +31,7 @@ BLOCK = 1024 * 1024
 HEADROOM = 256 * BLOCK
 DISPLAY_GB = 10**9
 GITHUB_DOWNLOAD_REPO = "Ali-Tafakkor/AvaNevis-Downloads"
-GITHUB_RELEASE = f"https://github.com/{GITHUB_DOWNLOAD_REPO}/releases/tag/models"
+GITHUB_MODEL_ASSETS = f"https://github.com/{GITHUB_DOWNLOAD_REPO}/releases/download/models/"
 DOWNLOAD_SOURCES = {"online", "github"}
 TINYASR_UPSTREAM = "https://github.com/dkaraush/tinyasr"
 # Preserve the pinned Gooya ZIP format for existing offline packages.
@@ -167,11 +171,11 @@ CATALOG = {
     },
     SHENAVA_RIZEH_PACKAGE: {
         "archive": "Shenava-Rizeh-v1.6-TinyASR.zip",
+        "pinned_github": (952282909, 31996663, "ceb783e0ceeb38a750a9d9630e159988886a63c7ca3a24ed18f725da8f2d8ac0"),
         "url": "https://huggingface.co/Reza2kn/Shenava-Rizeh-v1.6/resolve/ba40e475ebb59484ef5ffbfdd7cb030848525e34/",
         "source": "https://huggingface.co/Reza2kn/Shenava-Rizeh-v1.6/tree/ba40e475ebb59484ef5ffbfdd7cb030848525e34",
         "original_name": "Shenava Rizeh v1.6",
-        "github": False,
-        "license": "GPL-3.0",
+        "license": "GPL-3.0-or-later",
         "upstream_paths": {"en-fa.tzf": "shenava-rizeh-v1.6.tzf"},
         "files": {
             "en-fa.tzf": (34619127, "df181fd7664592c013d0b8346f41331be16c50ddc7ddea8c38bbc3abe9965fc1"),
@@ -202,6 +206,24 @@ CATALOG = {
     },
 }
 goya_package = CATALOG[TINYASR_MODEL_KEY]
+# Both distributors publish the same intended Persian weight. GitHub's gzip
+# container differs from Telegram's HF artifact; only accept the exact tested
+# decompressed bytes, with a bounded read, before installing either container.
+PERSIAN_GITHUB_REVISION = "39021c5372df3d311c9968583c60331e03ab097b"
+PERSIAN_GITHUB_SIZE = 35815700
+PERSIAN_WEIGHT_SIZE = 40114515
+PERSIAN_WEIGHT_SHA256 = "a80a02ad9ebf8d07b44ab748f7117a76406dab060b4db24d919095e4aab18d8e"
+PERSIAN_HF_URL = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/7a22af6ecb5b28aab96afb92be6b528b079a4d7d/models/fa.tzf.gz"
+CATALOG[TINYASR_PERSIAN_PACKAGE] = {
+    **goya_package,
+    "archive": "TinyASR-fa-Windows.zip",
+    "original_name": "Telegram TinyASR fa",
+    "original_url": "https://huggingface.co/TelegramMessenger/TinyASR/blob/7a22af6ecb5b28aab96afb92be6b528b079a4d7d/models/fa.tzf.gz",
+    "source": f"{TINYASR_UPSTREAM}/blob/{PERSIAN_GITHUB_REVISION}/models/fa.tzf.gz",
+    "upstream_paths": {"silero_vad.onnx.gz": "models/silero_vad.onnx.gz", "fa.tzf.gz": "models/fa.tzf.gz"},
+    "files": {"fa.tzf.gz": (35815690, "88dce8f9af55e337f325834222808017fe5764a35e5a8ac52375b4779808e71f"),
+              "silero_vad.onnx.gz": goya_package["files"]["silero_vad.onnx.gz"], "LICENSE": goya_package["files"]["LICENSE"]},
+}
 CATALOG[TINYASR_ARABIC_PACKAGE] = {
     **goya_package,
     "archive": "TinyASR-Ar-Windows.zip",
@@ -234,6 +256,36 @@ def verify_file(path: Path, size: int, sha256: str) -> bool:
         return hashlib.file_digest(stream, "sha256").hexdigest() == sha256
 
 
+def verify_persian_weight(path: Path) -> bool:
+    size, digest = CATALOG[TINYASR_PERSIAN_PACKAGE]["files"]["fa.tzf.gz"]
+    if verify_file(path, size, digest):
+        return True
+    try:
+        if path.stat().st_size != PERSIAN_GITHUB_SIZE:
+            return False
+        hasher = hashlib.sha256()
+        count = 0
+        with gzip.open(path, "rb") as stream:
+            for block in iter(lambda: stream.read(BLOCK), b""):
+                count += len(block)
+                if count > PERSIAN_WEIGHT_SIZE:
+                    return False
+                hasher.update(block)
+        return count == PERSIAN_WEIGHT_SIZE and hasher.hexdigest() == PERSIAN_WEIGHT_SHA256
+    except (OSError, EOFError, ValueError, zlib.error):
+        return False
+
+
+def verify_asset(key, path, size, digest):
+    return verify_persian_weight(path) if key == TINYASR_PERSIAN_PACKAGE and path.name == "fa.tzf.gz" else verify_file(path, size, digest)
+
+
+def valid_asset_size(key, name, actual, expected):
+    """Both official Persian gzip containers still require verify_persian_weight."""
+    return actual == expected or (key == TINYASR_PERSIAN_PACKAGE and name == "fa.tzf.gz"
+                                  and actual == PERSIAN_GITHUB_SIZE)
+
+
 @lru_cache(maxsize=4)
 def diarization_files_verified(directory, _fingerprint):
     return all(verify_file(directory / name, size, digest)
@@ -262,6 +314,42 @@ class ModelSetup:
         self.requested_action = None
         self.state = {"state": "idle", "key": None, "source": None, "progress": 0,
                       "received": 0, "total": 0, "action": None, "message": ""}
+
+        self.restore_download()
+
+    def restore_download(self):
+        # Expose the most recent unfinished transfer after a restart. Starting
+        # any other model from its card also resumes its own staging files.
+        newest = -1
+        for key in self.paths.keys() & CATALOG.keys():
+            folder = self.staging_directory(key)
+            marker = folder / ".download.json"
+            if self.paths[key].exists() or not marker.is_file():
+                continue
+            try:
+                source = read_json(marker).get("source")
+                if source not in ("github", "online") or marker.stat().st_mtime_ns <= newest:
+                    continue
+                info = CATALOG[key]
+                if source == "online":
+                    total = sum(size for size, _ in info["files"].values())
+                    received = sum(min((folder / name).stat().st_size, size)
+                                   for name, (size, _) in info["files"].items() if (folder / name).is_file())
+                    if key == TINYASR_PERSIAN_PACKAGE and (folder / ".persian-github.part").is_file():
+                        received += min((folder / ".persian-github.part").stat().st_size, info["files"]["fa.tzf.gz"][0])
+                else:
+                    received = sum(f.stat().st_size for f in folder.glob(".*.part") if f.is_file())
+                    total = 0  # Re-read release metadata before appending.
+                newest = marker.stat().st_mtime_ns
+                self.state.update(state="paused", key=key, source=source, retryable=True,
+                                  received=min(received, total) if total else received, total=total,
+                                  progress=min(100, 100 * received / total) if total else 0,
+                                  message="دانلود قبلی ناتمام مانده است. برای بررسی و ادامه، «ادامهٔ دانلود» را بزنید.")
+            except OSError:
+                continue
+
+    def retry_notice(self, number, limit):
+        self.update(message=f"ارتباط کامل نشد. تلاش دوبارهٔ خودکار {number} از {limit}…")
 
     def status(self):
         with self.lock:
@@ -361,7 +449,7 @@ class ModelSetup:
             return None
         try:
             for name, (size, _) in CATALOG[key]["files"].items():
-                if not (source / name).is_file() or (source / name).stat().st_size != size:
+                if not (source / name).is_file() or not valid_asset_size(key, name, (source / name).stat().st_size, size):
                     return None
         except OSError:
             return None
@@ -372,7 +460,11 @@ class ModelSetup:
             key: {
                 "archive": info["archive"], "online": bool(info["url"]),
                 "online_label": info.get("online_label", "دانلود از هاگینگ‌فیس"),
+                # Only expose an alternate network after a failed transfer.
+                # Packages without our own verified ZIP keep their native source.
+                "online_backup": bool(info.get("pinned_github") and info["url"]),
                 "github": info.get("github", True),
+                "github_archive_url": GITHUB_MODEL_ASSETS + info["archive"] if info.get("pinned_github") else None,
                 "nearby": self.nearby(key) is not None, "source": info["source"],
                 "original_name": info.get("original_name"),
                 "original_url": info.get("original_url", info["source"]),
@@ -417,6 +509,8 @@ class ModelSetup:
             target.parent.mkdir(parents=True, exist_ok=True)
             staging = self.staging_directory(key)
             staging.mkdir(exist_ok=True)
+            if source in DOWNLOAD_SOURCES:
+                write_json(staging / ".download.json", {"source": source})
             downloaded = sum(min((staging / name).stat().st_size, length)
                              for name, (length, _) in info["files"].items() if (staging / name).is_file())
             if shutil.disk_usage(target.parent).free < size - downloaded + HEADROOM + (size if upload else 0):
@@ -448,7 +542,8 @@ class ModelSetup:
 
         def report(received):
             self.check_transfer()
-            self.update(received=received, total=total, progress=100 * received / total)
+            self.update(received=received, total=total, progress=100 * received / total,
+                        message="در حال کپی فایل‌های مدل…" if copying else "در حال دریافت مدل…")
 
         try:
             self.update(message="در حال کپی فایل‌های مدل…" if copying else "در حال دریافت مدل…")
@@ -460,31 +555,61 @@ class ModelSetup:
                     self.update(message="در حال بررسی و باز کردن بستهٔ گیت‌هاب…")
                     copying = True
                 if source == "online" and info.get("probe_ct2"):
-                    with client.stream("GET", info["url"] + "model.bin", headers={"Range": "bytes=0-0"}) as response:
-                        if response.status_code == 404:
-                            raise SourceUnavailable("نسخهٔ سازگار جیوا (CT2) فعلاً در هاگینگ‌فیس موجود نیست.")
-                        response.raise_for_status()
+                    def probe():
+                        with response_stream(client, info["url"] + "model.bin", {"Range": "bytes=0-0"},
+                                             self.check_transfer) as response:
+                            if response.status_code == 404:
+                                raise SourceUnavailable("نسخهٔ سازگار جیوا (CT2) فعلاً در هاگینگ‌فیس موجود نیست.")
+                            response.raise_for_status()
+                    retry(probe, self.check_transfer, self.retry_notice)
                 bundle_path = archive or downloaded_archive
                 bundle = stack.enter_context(zipfile.ZipFile(bundle_path)) if bundle_path is not None else None
+                if bundle is not None:
+                    members = [entry.filename for entry in bundle.infolist() if entry.filename in info["files"]]
+                    if len(members) != len(set(members)):
+                        raise SetupError("فایل تکراری در بستهٔ مدل وجود دارد. بستهٔ اصلی را انتخاب کنید.")
                 for name, (size, sha256) in info["files"].items():
                     self.check_transfer()
                     path = staging / name
-                    if (key == DIARIZATION_PACKAGE and copying) or not verify_file(path, size, sha256):
+                    # Check the selected offline source even after an interrupted
+                    # network install left otherwise valid files in staging.
+                    if copying or not verify_asset(key, path, size, sha256):
                         path.parent.mkdir(parents=True, exist_ok=True)
                         def progress(count):
                             if downloaded_archive is None:
                                 report(completed + count)
 
                         if copying:
-                            if bundle is not None and bundle.getinfo(name).file_size != size:
+                            actual_size = bundle.getinfo(name).file_size if bundle is not None else (legacy / name).stat().st_size
+                            if not valid_asset_size(key, name, actual_size, size):
                                 raise SetupError("این بسته با مدل انتخابی مطابقت ندارد.")
                             stream = bundle.open(name) if bundle is not None else (legacy / name).open("rb")
                             with stream as data, path.open("wb") as output:
-                                copy_blocks(iter(lambda: data.read(BLOCK), b""), output, 0, size, progress)
+                                copy_blocks(iter(lambda: data.read(BLOCK), b""), output, 0, actual_size,
+                                            lambda count: progress(min(size, count)), self.check_transfer)
+                        elif key == TINYASR_PERSIAN_PACKAGE and name == "fa.tzf.gz":
+                            url = f"https://raw.githubusercontent.com/dkaraush/tinyasr/{PERSIAN_GITHUB_REVISION}/models/fa.tzf.gz"
+                            # These two gzip streams are not byte-compatible. Keep separate prefixes.
+                            primary = staging / ".persian-github.part"
+                            try:
+                                if not verify_persian_weight(primary):
+                                    download(client, url, primary, PERSIAN_GITHUB_SIZE,
+                                             lambda count: progress(min(size, count)), self.check_transfer,
+                                             on_retry=self.retry_notice)
+                                if not verify_persian_weight(primary):
+                                    primary.unlink(missing_ok=True)
+                                    raise SetupError("وزن مدل با نسخهٔ تأییدشدهٔ تلگرام مطابقت ندارد.")
+                                primary.replace(path)
+                            except (SetupError, httpx.HTTPError):
+                                self.check_transfer()
+                                self.update(message="دریافت از منبع پشتیبان تلگرام…")
+                                download(client, PERSIAN_HF_URL, path, size, progress, self.check_transfer,
+                                         on_retry=self.retry_notice)
                         else:
                             upstream = info.get("upstream_paths", {}).get(name, name)
-                            download(client, info["url"] + upstream, path, size, progress, self.check_transfer)
-                        if not verify_file(path, size, sha256):
+                            download(client, info["url"] + upstream, path, size, progress, self.check_transfer,
+                                     on_retry=self.retry_notice)
+                        if not verify_asset(key, path, size, sha256):
                             if copying or path.stat().st_size >= size:
                                 path.unlink(missing_ok=True)
                             raise SetupError("فایل مدل کامل یا سالم نیست. دوباره تلاش کنید.")
@@ -503,6 +628,8 @@ class ModelSetup:
                 phase = "install"
                 for cached_archive in staging.glob(".github-*.zip.part"):
                     cached_archive.unlink()
+                (staging / ".persian-github.part").unlink(missing_ok=True)
+                (staging / ".download.json").unlink(missing_ok=True)
                 staging.rename(target)
                 self.state.update(state="ready", progress=100, diagnostic_phase=phase, message="مدل آماده است.")
                 outcome = dict(self.state)
@@ -517,6 +644,8 @@ class ModelSetup:
                         logger.exception("Model preparation failed from %s", source)
                     if isinstance(exc, SetupError):
                         message = str(exc)
+                    elif fault_code(exc, "setup") == "disk_full":
+                        message = "فضای ذخیره‌سازی کافی نیست. پس از آزاد کردن فضا دانلود را ادامه دهید."
                     elif isinstance(exc, (KeyError, zipfile.BadZipFile)) and (archive or downloaded_archive):
                         message = "فایل ZIP سالم نیست یا برای مدل دیگری ساخته شده است."
                     elif verifying_runtime:
@@ -530,7 +659,8 @@ class ModelSetup:
                     else:
                         message = "دانلود کامل نشد. اتصال اینترنت را بررسی کنید و «ادامهٔ دانلود» را بزنید."
                     unavailable = isinstance(exc, SourceUnavailable)
-                    if downloaded_archive is not None and not verifying_runtime:
+                    if downloaded_archive is not None and not verifying_runtime and isinstance(
+                            exc, (zipfile.BadZipFile, KeyError, SetupError, zlib.error, EOFError)):
                         try:
                             downloaded_archive.unlink(missing_ok=True)
                         except OSError:
@@ -545,22 +675,35 @@ class ModelSetup:
         self.report(event, phase, started=started, error=diagnostic_error, state=outcome)
 
     def download_github(self, client, info, staging):
-        headers = {"X-GitHub-Api-Version": "2022-11-28", "Accept": "application/vnd.github+json"}
-        release = client.get(f"https://api.github.com/repos/{GITHUB_DOWNLOAD_REPO}/releases/tags/models", headers=headers)
+        # A known ZIP needs no API round-trip or token. Never let a change to the
+        # release metadata replace the reviewed archive digest or resume key.
         self.check_transfer()
-        pinned_digest = None
-        if github_rate_limited(release) and (pinned := info.get("pinned_github")):
+        if pinned := info.get("pinned_github"):
             asset_id, size, pinned_digest = pinned
         else:
-            check_github_response(release)
+            def metadata():
+                release = client.get(f"https://api.github.com/repos/{GITHUB_DOWNLOAD_REPO}/releases/tags/models",
+                                     headers={"X-GitHub-Api-Version": "2022-11-28", "Accept": "application/vnd.github+json"},
+                                     follow_redirects=False)
+                if release.status_code >= 500 or release.status_code in {408, 425, 429}:
+                    release.raise_for_status()
+                check_github_response(release)
+                return release
+
+            release = retry(metadata, self.check_transfer, self.retry_notice)
+            self.check_transfer()
             assets = {item["name"]: item for item in release.json().get("assets", [])
                       if item.get("state") == "uploaded"}
+            if "github_split" in info:
+                return self.download_github_split(client, info, staging, assets)
             asset = assets.get(info["archive"])
             if asset is None:
-                if "github_split" in info:
-                    return self.download_github_split(client, info, staging, assets)
                 raise SourceUnavailable("فعلاً این امکان موجود نیست.")
             asset_id, size = asset["id"], asset["size"]
+            digest = re.fullmatch(r"sha256:([a-f0-9]{64})", str(asset.get("digest")))
+            if not digest:
+                raise SourceUnavailable("اثر انگشت بستهٔ گیت‌هاب در دسترس نیست.")
+            pinned_digest = digest[1]
         if type(asset_id) is not int or type(size) is not int or not 0 < size < 2 * 1024**3:
             raise SetupError("بستهٔ مدل در گیت‌هاب معتبر نیست.")
         archive = staging / f".github-{asset_id}.zip.part"
@@ -582,11 +725,12 @@ class ModelSetup:
 
         report(received)
         if received != size:
-            url = f"https://github.com/{GITHUB_DOWNLOAD_REPO}/releases/download/models/{info['archive']}"
-            download(client, url, archive, size, report, self.check_transfer, check_response=check_github_response)
+            url = GITHUB_MODEL_ASSETS + info["archive"]
+            download(client, url, archive, size, report, self.check_transfer, check_response=check_github_response,
+                     on_retry=self.retry_notice)
         if not archive.is_file() or archive.stat().st_size != size:
             raise SetupError("بستهٔ گیت‌هاب کامل دریافت نشد. دوباره تلاش کنید.")
-        if pinned_digest and not verify_file(archive, size, pinned_digest):
+        if not verify_file(archive, size, pinned_digest):
             archive.unlink(missing_ok=True)
             raise SetupError("چک‌سام بستهٔ کامل مدل مطابقت ندارد.")
         return archive
@@ -620,8 +764,9 @@ class ModelSetup:
             for name, path, length, checksum in parts:
                 self.check_transfer()
                 if not verify_file(path, length, checksum):
-                    url = f"https://github.com/{GITHUB_DOWNLOAD_REPO}/releases/download/models/{name}"
-                    download(client, url, path, length, report, self.check_transfer, check_response=check_github_response)
+                    url = GITHUB_MODEL_ASSETS + name
+                    download(client, url, path, length, report, self.check_transfer, check_response=check_github_response,
+                             on_retry=self.retry_notice)
                     if not verify_file(path, length, checksum):
                         if path.is_file() and path.stat().st_size >= length:
                             path.unlink()
@@ -673,26 +818,8 @@ def copy_blocks(blocks, output, count, size, progress, check_transfer=lambda: No
         progress(count)
 
 
-def download(client, url, path, size, progress, check_transfer=lambda: None, check_response=None):
-    offset = path.stat().st_size if path.is_file() else 0
-    if offset >= size:
-        offset = 0
-    headers = {"Range": f"bytes={offset}-"} if offset else {}
-    progress(offset)
-    with client.stream("GET", url, headers=headers) as response:
-        check_transfer()
-        if check_response:
-            check_response(response)
-        else:
-            response.raise_for_status()
-        if response.status_code == 206:
-            if response.headers.get("Content-Range") != f"bytes {offset}-{size - 1}/{size}":
-                path.unlink(missing_ok=True)
-                raise SetupError("ادامهٔ دانلود پذیرفته نشد. برای شروع دوباره کلیک کنید.")
-        elif response.status_code == 200:
-            offset = 0
-        else:
-            raise SetupError("پاسخ دریافت فایل معتبر نیست.")
-        progress(offset)
-        with path.open("ab" if offset else "wb") as output:
-            copy_blocks(response.iter_raw(BLOCK), output, offset, size, progress, check_transfer)
+def download(client, url, path, size, progress, check_transfer=lambda: None, check_response=None, *, on_retry=None):
+    try:
+        transfer(client, url, path, size, progress, check_transfer, check_response=check_response, on_retry=on_retry)
+    except InvalidDownload as error:
+        raise SetupError(str(error)) from error

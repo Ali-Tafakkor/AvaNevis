@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -17,9 +18,14 @@ internal sealed class DesktopWindow : Form
     private readonly Uri address;
     private readonly string profile;
     private readonly WebView2 view;
+    private bool darkTheme;
     private readonly System.Windows.Forms.Timer focusTimer;
     private bool microphoneAllowed;
     private DirectTyping directTyping;
+    private bool terminating;
+    private bool exitWhenReady, pageReady;
+    private bool unavailable;
+    private FormWindowState lastState = FormWindowState.Maximized;
 
     public DesktopWindow(Uri address, string profile, EventWaitHandle focus)
     {
@@ -33,18 +39,142 @@ internal sealed class DesktopWindow : Form
         ClientSize = new Size(1100, 760);
         MinimumSize = new Size(370, 440);
         WindowState = FormWindowState.Maximized;
-        BackColor = Color.FromArgb(8, 26, 35);
+        darkTheme = InitialDarkTheme(profile);
+        BackColor = CanvasColor(darkTheme);
 
         view = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = BackColor };
         Controls.Add(view);
         focusTimer = new System.Windows.Forms.Timer { Interval = 180 };
         focusTimer.Tick += delegate
         {
-            if (!focus.WaitOne(0)) return;
-            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Maximized;
-            Activate();
+            if (focus.WaitOne(0)) RestoreWindow();
         };
         focusTimer.Start();
+    }
+
+    // Match the first frame to the saved profile before WebView2 loads.
+    // After that, the page resolves automatic mode and monitors OS changes.
+    private static bool InitialDarkTheme(string profile)
+    {
+        try
+        {
+            var file = new FileInfo(Path.Combine(profile, "appearance.json"));
+            if (file.Exists && file.Length <= 4096)
+            {
+                var preferences = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                    File.ReadAllText(file.FullName));
+                object theme;
+                if (preferences != null && preferences.TryGetValue("theme", out theme))
+                {
+                    if (Object.Equals(theme, "dark")) return true;
+                    if (Object.Equals(theme, "light")) return false;
+                }
+            }
+        }
+        catch (Exception) { /* An unreadable preference must not block startup. */ }
+        try
+        {
+            return Object.Equals(Microsoft.Win32.Registry.GetValue(
+                @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "AppsUseLightTheme", 1), 0);
+        }
+        catch (Exception) { return false; }
+    }
+
+    private static Color CanvasColor(bool dark)
+    {
+        if (SystemInformation.HighContrast) return SystemColors.Window;
+        return dark ? Color.FromArgb(11, 28, 35) : Color.FromArgb(243, 246, 246);
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    private void ApplyCaptionTheme()
+    {
+        // Unsupported DWM attributes return an HRESULT and leave the OS frame intact.
+        const int ImmersiveDarkMode = 20, CaptionColor = 35, CaptionTextColor = 36;
+        bool contrast = SystemInformation.HighContrast;
+        int immersive = darkTheme && !contrast ? 1 : 0;
+        var ink = Color.FromArgb(17, 42, 50);
+        int caption = contrast ? -1 : ColorTranslator.ToWin32(darkTheme ? ink : Color.White);
+        int text = contrast ? -1 : ColorTranslator.ToWin32(darkTheme ? Color.White : ink);
+        DwmSetWindowAttribute(Handle, ImmersiveDarkMode, ref immersive, sizeof(int));
+        DwmSetWindowAttribute(Handle, CaptionColor, ref caption, sizeof(int));
+        DwmSetWindowAttribute(Handle, CaptionTextColor, ref text, sizeof(int));
+    }
+
+    protected override void OnHandleCreated(EventArgs args)
+    {
+        base.OnHandleCreated(args);
+        ApplyCaptionTheme();
+    }
+
+    private void ApplyTheme(bool dark)
+    {
+        darkTheme = dark;
+        BackColor = CanvasColor(dark);
+        if (view != null) view.DefaultBackgroundColor = BackColor;
+        if (IsHandleCreated) ApplyCaptionTheme();
+        if (directTyping != null) directTyping.SetTheme(dark);
+    }
+
+    protected override void OnSystemColorsChanged(EventArgs args)
+    {
+        base.OnSystemColorsChanged(args);
+        ApplyTheme(darkTheme);
+    }
+
+    protected override void OnResize(EventArgs args)
+    {
+        base.OnResize(args);
+        if (WindowState != FormWindowState.Minimized) lastState = WindowState;
+    }
+
+    private void RestoreWindow()
+    {
+        if (terminating || IsDisposed) return;
+        if (!Visible) Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = lastState;
+        Activate();
+        if (directTyping != null) directTyping.SetBackground(false);
+    }
+
+    private void BackgroundWindow()
+    {
+        if (terminating || IsDisposed) return;
+        if (directTyping == null) return;
+        // Keep the native HWND, hotkey and current WebView document alive.
+        // Always expose a way back, including when the typing icon is disabled.
+        directTyping.SetBackground(true);
+        Hide();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!terminating && e.CloseReason == CloseReason.UserClosing)
+        {
+            // A failed WebView has no live page that can acknowledge a dialog.
+            // Allow the damaged window to be closed so the launcher can reopen it.
+            if (unavailable) { base.OnFormClosing(e); return; }
+            e.Cancel = true;
+            RequestExit();
+        }
+        base.OnFormClosing(e);
+    }
+
+    private void FinishWindow()
+    {
+        terminating = true;
+        Close();
+    }
+
+    private void RequestExit()
+    {
+        RestoreWindow();
+        if (!pageReady) { exitWhenReady = true; return; }
+        if (view.CoreWebView2 == null || !IsAppOrigin(view.CoreWebView2.Source)) return;
+        view.CoreWebView2.PostWebMessageAsJson("{\"action\":\"desktop-exit\"}");
     }
 
     protected override async void OnShown(EventArgs args)
@@ -57,11 +187,24 @@ internal sealed class DesktopWindow : Form
             await view.EnsureCoreWebView2Async(browser);
             if (IsDisposed) return;
             view.ZoomFactor = 1.0;
+            // This app only uses origin-checked web messages, never scriptable native objects.
+            view.CoreWebView2.Settings.AreHostObjectsAllowed = false;
+            view.CoreWebView2.Settings.IsPasswordAutosaveEnabled = false;
+            view.CoreWebView2.Settings.IsGeneralAutofillEnabled = false;
             view.CoreWebView2.WebMessageReceived += OnWebMessage;
             view.CoreWebView2.PermissionRequested += OnPermissionRequest;
             view.CoreWebView2.ProcessFailed += OnProcessFailed;
             view.CoreWebView2.DownloadStarting += OnReportDownload;
             view.CoreWebView2.NavigationStarting += OnNavigation;
+            view.CoreWebView2.NavigationCompleted += (sender, result) =>
+            {
+                if (!result.IsSuccess && !pageReady &&
+                    result.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+                {
+                    unavailable = true;
+                    RestoreWindow();
+                }
+            };
             view.CoreWebView2.NewWindowRequested += (sender, request) =>
             {
                 request.Handled = true;
@@ -73,14 +216,16 @@ internal sealed class DesktopWindow : Form
                 if (view.CoreWebView2 != null && IsAppOrigin(view.CoreWebView2.Source))
                     view.CoreWebView2.PostWebMessageAsJson(json.Serialize(message));
             });
+            directTyping.RestoreRequested += RestoreWindow;
+            directTyping.ExitRequested += RequestExit;
+            directTyping.SetTheme(darkTheme);
             view.Source = address;
         }
         catch (Exception error)
         {
             if (IsDisposed) return;
             Launcher.NoteFault(profile, "webview_error");
-            try { File.AppendAllText(Path.Combine(profile, "launcher.log"), error.ToString() + Environment.NewLine); }
-            catch (IOException) { }
+            Launcher.LogFailure(profile, error);
             if (error is WebView2RuntimeNotFoundException)
             {
                 var selection = MessageBox.Show(this,
@@ -96,7 +241,7 @@ internal sealed class DesktopWindow : Form
                     MessageBoxButtons.OK, MessageBoxIcon.Error, MessageBoxDefaultButton.Button1,
                     MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign);
             }
-            Close();
+            FinishWindow();
         }
     }
 
@@ -157,6 +302,14 @@ internal sealed class DesktopWindow : Form
         catch (UnauthorizedAccessException) { }
 
         Launcher.NoteFault(profile, "webview_error");
+        if (failure.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited ||
+            failure.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+        {
+            unavailable = true;
+            pageReady = false;
+            if (directTyping != null) directTyping.Reset(pageChanging: true);
+            RestoreWindow();
+        }
     }
 
     private bool IsAppOrigin(string uri)
@@ -171,7 +324,17 @@ internal sealed class DesktopWindow : Form
         if (!IsAppOrigin(message.Source)) return;
         string json = message.WebMessageAsJson;
         if (json == "\"close-avanevis\"")
-            BeginInvoke((Action)Close);
+            BeginInvoke((Action)FinishWindow);
+        else if (json == "\"background-avanevis\"")
+            BeginInvoke((Action)BackgroundWindow);
+        else if (json == "\"theme-dark\"" || json == "\"theme-light\"")
+            ApplyTheme(json == "\"theme-dark\"");
+        else if (json == "\"desktop-ready\"")
+        {
+            unavailable = false;
+            pageReady = true;
+            if (exitWhenReady) { exitWhenReady = false; RequestExit(); }
+        }
         else if (json.StartsWith("\"" + CopyTranscriptPrefix, StringComparison.Ordinal))
             CopyTranscript(message.TryGetWebMessageAsString());
         else if (directTyping != null)
@@ -209,8 +372,26 @@ internal sealed class DesktopWindow : Form
         request.SavesInProfile = false;
         request.State = CoreWebView2PermissionState.Deny;
         if (!IsAppOrigin(request.Uri)) return;
+        // Only a prior explicit successful permission review in this local
+        // product profile may suppress the repeated WebView2 prompt.
+        try
+        {
+            var path = Path.Combine(profile, "permissions.json");
+            if (File.Exists(path))
+            {
+                var saved = new JavaScriptSerializer().Deserialize<System.Collections.Generic.Dictionary<string, object>>(File.ReadAllText(path));
+                object reviewed;
+                if (saved != null && saved.TryGetValue("microphone", out reviewed))
+                {
+                    if (Object.Equals(reviewed, "granted")) microphoneAllowed = true;
+                    else if (Object.Equals(reviewed, "denied")) microphoneAllowed = false;
+                }
+            }
+        }
+        catch (Exception) { microphoneAllowed = false; }
         if (!microphoneAllowed)
         {
+            if (!Visible) RestoreWindow();
             microphoneAllowed = MessageBox.Show(this,
                 "به آوانویس اجازه می‌دهید برای تبدیل در لحظه از میکروفون استفاده کند؟ پردازش صدا روی این رایانه انجام می‌شود.",
                 Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2,
@@ -223,6 +404,7 @@ internal sealed class DesktopWindow : Form
     {
         if (IsAppOrigin(navigation.Uri))
         {
+            pageReady = false;
             if (directTyping != null) directTyping.Reset(pageChanging: true);
             return;
         }

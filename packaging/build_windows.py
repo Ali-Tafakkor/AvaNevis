@@ -5,7 +5,6 @@ import argparse
 import hashlib
 import importlib.metadata as metadata
 import json
-import py_compile
 import re
 import shutil
 import subprocess
@@ -22,7 +21,10 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "packaging"
 sys.path.insert(0, str(ROOT))
-from model_setup import CATALOG, DIARIZATION_PACKAGE, TINYASR_RUNTIME_REVISION, verify_file
+sys.path.insert(0, str(SOURCES))
+from desktop_payload import (WINDOWS_CRT, WINDOWS_RUNTIME, check_content, checked_file, copy_files,
+                             stage_application, verify_payload)
+from model_setup import CATALOG, TINYASR_RUNTIME_REVISION, verify_file
 from windows_update import installed_changes
 
 VERSION = json.loads((ROOT / "release_notes.json").read_text(encoding="utf-8-sig"))["version"]
@@ -39,7 +41,7 @@ TINYASR_RUNTIME = {
 def copy_dependencies(libraries: Path) -> None:
     source = ROOT / ".venv" / "Lib" / "site-packages"
     pending = ["flask", "waitress", "faster-whisper", "fpdf2", "uharfbuzz", "httpx", "sherpa-onnx",
-               "wasmtime", "onnxruntime"]
+               "wasmtime", "onnxruntime", "socksio"]
     copied = set()
     resolved = []
     while pending:
@@ -54,11 +56,13 @@ def copy_dependencies(libraries: Path) -> None:
             if requirement.marker is None or requirement.marker.evaluate({"extra": ""}):
                 pending.append(requirement.name)
         for item in distribution.files or ():
-            if (".." in item.parts or "__pycache__" in item.parts or item.suffix == ".pyc"
+            if (".." in item.parts or "__pycache__" in item.parts or item.suffix in {".pyc", ".pdb", ".map"}
+                    or item.name == "direct_url.json"
                     or item.as_posix() == "ctranslate2/cudnn64_9.dll"):
                 continue
             original = source / item
             if original.is_file():
+                checked_file(source, item)
                 target = libraries / item
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(original, target)
@@ -121,37 +125,19 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: s
                   pilot: bool = False, tinyasr_native: Path | None = None) -> None:
     if not installed_changes(ROOT, version):
         raise SystemExit(f"Add user-facing changes for {version} to release_notes.json before building.")
-    shutil.copy2(ROOT / "release_notes.json", stage)
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 13):
+        raise SystemExit("Build with the embedded Windows CPython 3.13.")
+    stage_application(ROOT, stage, "windows")
     runtime = stage / "runtime"
-    shutil.copytree(ROOT / ".runtime", runtime, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    copy_files(ROOT / ".runtime", runtime, WINDOWS_RUNTIME)
     (runtime / "python313._pth").write_text("python313.zip\n.\n..\n..\\libraries\n", encoding="ascii")
-    for source in (ROOT / "app.py", ROOT / "model_setup.py", ROOT / "runtime_support.py",
-                   ROOT / "inference_worker.py", ROOT / "tinyasr_engine.py", ROOT / "windows_update.py",
-                   ROOT / "tinyasr_native.py", ROOT / "gpu_projection.py", ROOT / "d3d_projection.py",
-                   ROOT / "cuda_projection.py", ROOT / "support_diagnostics.py", ROOT / "diarization.py",
-                   SOURCES / "product_start.py"):
-        py_compile.compile(str(source), cfile=str(stage / source.with_suffix(".pyc").name),
-                           dfile=source.name, doraise=True)
-    (stage / "meeting_lab").mkdir()
-    for module in ("nemotron", "voices", "fusion"):
-        source = ROOT / "meeting_lab" / f"{module}.py"
-        py_compile.compile(str(source), cfile=str(stage / "meeting_lab" / f"{module}.pyc"),
-                           dfile=f"meeting_lab/{module}.py", doraise=True)
     (stage / "support.json").write_text(json.dumps({"report_url": report_url}), encoding="utf-8")
-    (stage / "support").mkdir()
-    shutil.copy2(ROOT / "support" / "diagnostics-schema.json", stage / "support")
-    shutil.copy2(ROOT / "LICENSE", stage / "AvaNevis-LICENSE.txt")
-    shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", stage)
-    shutil.copy2(SOURCES / "راهنمای آوانویس.txt", stage)
-    shutil.copy2(SOURCES / "AvaNevis.exe.config", stage)
-    for folder in ("static", "templates"):
-        shutil.copytree(ROOT / folder, stage / folder)
+    copy_files(SOURCES, stage, ("راهنمای آوانویس.txt", "AvaNevis.exe.config"))
     copy_dependencies(stage / "libraries")
     stage_tinyasr(stage)
     if tinyasr_native:
         target = stage / "tinyasr-runtime"
-        for name in ("tinyasr.dll", "projection.cso", "projection.ptx", "projection-sm75.cubin"):
-            shutil.copy2(tinyasr_native / name, target / name)
+        copy_files(tinyasr_native, target, ("tinyasr.dll", "projection.cso", "projection.ptx", "projection-sm75.cubin"))
         with (target / "SOURCE.txt").open("a", encoding="ascii") as notice:
             notice.write("AvaNevis encoder adapter and shaders: packaging/tinyasr_cuda in the AvaNevis source.\n")
         smoke = ("import ctypes, tinyasr_native; "
@@ -159,9 +145,7 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: s
                  "assert engine.tinyasr_version() == 9 and engine.avanevis_set_projection")
         subprocess.run([str(runtime / "python.exe"), "-B", "-c", smoke], cwd=stage, check=True)
     if crt_dir:
-        for item in crt_dir.glob("*.dll"):
-            if item.name.startswith(("msvcp140", "vcruntime140", "concrt140")) and "_clr" not in item.name:
-                shutil.copy2(item, runtime)
+        copy_files(crt_dir, runtime, [name for name in WINDOWS_CRT if (crt_dir / name).is_file()])
         if not (runtime / "msvcp140.dll").is_file():
             raise SystemExit("The supplied C++ redistributable folder does not contain msvcp140.dll.")
     icon = stage / "AvaNevis-Wave.ico"
@@ -177,6 +161,9 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: s
     from os import environ
     compiler = Path(environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     automation = compiler.parent / "WPF"
+    for name in ("Launcher.cs", "DesktopWindow.cs", "DirectTyping.cs", "GlobalShortcut.cs", "UpdateRunner.cs",
+                 "AvaNevis.manifest", "windows.iss"):
+        check_content(checked_file(SOURCES, name))
     subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
                     "/codepage:65001", "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll",
                     "/reference:System.Web.Extensions.dll",
@@ -191,7 +178,7 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: s
                     "/codepage:65001", "/reference:System.Windows.Forms.dll", f"/win32icon:{icon}",
                     f"/out:{stage / 'AvaNevis-Update.exe'}", str(SOURCES / "UpdateRunner.cs")], check=True)
     subprocess.run([str(runtime / "python.exe"), "-B", "-c",
-                    "import av, faster_whisper, flask, fpdf, httpx, onnxruntime, uharfbuzz, waitress, wasmtime; "
+                    "import av, faster_whisper, flask, fpdf, httpx, onnxruntime, socksio, uharfbuzz, waitress, wasmtime; "
                     "from meeting_lab import nemotron, voices, fusion; from importlib.util import find_spec; "
                     "assert all(find_spec(name).origin.endswith('.pyc') for name in "
                     "('product_start', 'app', 'model_setup', 'runtime_support', 'inference_worker', "
@@ -204,7 +191,8 @@ def stage_program(stage: Path, crt_dir: Path | None, version: str, report_url: s
                    cwd=stage, check=True)
 
 
-def package_models(destination: Path) -> None:
+def package_models(destination: Path) -> list[Path]:
+    outputs = []
     for key, folder in MODELS.items():
         info = CATALOG[key]
         source = ROOT / "models" / folder
@@ -218,6 +206,8 @@ def package_models(destination: Path) -> None:
             changes = "Upstream CTranslate2 export, packaged as ZIP." if key == "nava-ct2" else "Converted from the upstream checkpoint to CTranslate2 INT8 and packaged as ZIP."
             archive.writestr("MODEL-NOTICE.txt", f"{key}\nSource: {info['source']}\nLicense: {info['license']}\n{changes}\n")
             archive.write(SOURCES / ("Nava-LICENSE.txt" if key == "nava-ct2" else "Givia-LICENSE.txt"), "LICENSE.txt")
+        outputs.append(output)
+    return outputs
 
 
 def main():
@@ -256,18 +246,16 @@ def main():
         stage = Path(build) / "payload"
         stage.mkdir()
         stage_program(stage, args.crt_dir, args.version, args.report_url, args.pilot, args.tinyasr_native)
+        verify_payload(stage, "windows")
         defines = ["/DPilot=1"] if args.pilot else []
         subprocess.run([str(args.iscc.resolve()), "/Qp", *defines, f"/DProductVersion={args.version}",
                         f"/DStage={stage}",
                         f"/DDestination={destination}", f"/DFarsiMessages={args.farsi_messages.resolve()}",
                         str(SOURCES / "windows.iss")], check=True)
-    if args.models:
-        package_models(destination)
     shutil.copy2(SOURCES / "راهنمای آوانویس.txt", destination)
     artifacts = [destination / f"AvaNevis-{args.version}-Windows-x64-{'Pilot-' if args.pilot else ''}Setup.exe"]
     if args.models:
-        artifacts.extend(destination / model["archive"] for key, model in CATALOG.items()
-                         if key != DIARIZATION_PACKAGE and model.get("github", True))
+        artifacts.extend(package_models(destination))
     checksums = []
     for item in artifacts:
         with item.open("rb") as stream:

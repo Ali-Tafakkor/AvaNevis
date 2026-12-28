@@ -58,6 +58,48 @@ class RuntimeSupportTests(unittest.TestCase):
             reset = self.client.put(url, json={"beam": 0}).json
             self.assertEqual((reset["threads"]["effective"], reset["beam"]["effective"]), (10, 4))
 
+    def test_goya_base_download_pending_activation_and_cancel(self):
+        old, new = runtime.TINYASR_MODEL_KEY, runtime.TINYASR_PERSIAN_PACKAGE
+        installed = {old}
+        setup = Mock()
+        setup.status.return_value = {"state": "idle"}
+        route = "/api/goya/base"
+        with patch.object(app, "model_setup", setup), patch.object(app, "goya_base_ready", side_effect=lambda key: key in installed):
+            self.assertEqual(self.client.get(route).json["base"], old)
+            selected = self.client.put(route, json={"base": new})
+            self.assertEqual(selected.status_code, 202)
+            self.assertEqual(selected.json["base"], old)
+            self.assertEqual(selected.json["pending"], new)
+            setup.start.assert_called_once_with(new, "online")
+            self.assertEqual(self.client.post(f"/api/setup/control?key={new}&action=cancel").status_code, 200)
+            self.assertIsNone(self.client.get(route).json["pending"])
+            self.client.put(route, json={"base": new})
+            installed.add(new)
+            self.assertEqual(self.client.get(route).json["base"], new)
+            self.assertEqual(app.goya_package_for("fa"), new)
+            self.assertEqual(app.goya_package_for("en"), old)
+            self.assertEqual(app.goya_package_for("ar"), runtime.TINYASR_ARABIC_PACKAGE)
+            self.assertEqual(self.client.put(route, json={"base": old}).status_code, 200)
+            self.assertEqual(self.client.get(route).json["base"], old)
+            self.assertEqual(installed, {old, new})
+
+    def test_desktop_theme_uses_profile_and_validates_choices(self):
+        path = self.root / "appearance.json"
+        self.assertEqual(app.appearance_mode(), "auto")
+        runtime.write_json(path, {"theme": "other", "other_option": 7})
+        self.assertEqual(app.appearance_mode(), "auto")
+        for mode in ("light", "auto", "dark"):
+            result = self.client.post("/api/theme", json={"theme": mode})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json, {"theme": mode})
+            self.assertEqual(app.appearance_mode(), mode)
+            self.assertEqual(runtime.read_json(path), {"theme": mode, "other_option": 7})
+        for invalid in ("", "other", True, ["light"], {}, None):
+            self.assertEqual(self.client.post("/api/theme", json={"theme": invalid}).status_code, 400)
+        self.assertEqual(app.appearance_mode(), "dark")
+        path.write_text("{", encoding="utf-8")
+        self.assertEqual(app.appearance_mode(), "auto")
+
     def test_wave_preference_preserves_other_settings(self):
         runtime.write_json(self.root / "performance.json", {"threads": 4, "compute": "cpu"})
         self.assertEqual(runtime.wave_mode(self.root), "auto")
@@ -172,6 +214,41 @@ class RuntimeSupportTests(unittest.TestCase):
             saved_id = self.client.get("/api/history").json[0]["id"]
             self.assertEqual(self.client.get(f"/api/jobs/{saved_id}").json["transcript"], "Private transcript")
 
+    def test_first_decode_failure_keeps_input_and_retries_with_one_decoder_thread(self):
+        payloads = []
+
+        def decode_or_fail(payload, *_args, **_kwargs):
+            payloads.append(dict(payload))
+            yield {"kind": "loaded"}
+            yield {"kind": "audio", "duration": 20.0}
+            if len(payloads) == 1:
+                raise runtime.WorkerFailure("media_error", "decode")
+            yield {"kind": "segment", "text": "recovered", "start": 0.0, "end": 20.0}
+            yield {"kind": "done", "duration": 20.0}
+
+        with patch.object(app.executor, "submit"), patch.object(app, "model_is_available", return_value=True), \
+             patch.object(runtime, "worker_events", side_effect=decode_or_fail):
+            batch = self.client.post("/api/batches", data={
+                "model": "nava-ct2", "files": (BytesIO(b"test input"), "sample.wav"),
+            }).json
+            job_id = batch["jobs"][0]["id"]
+            app.run_transcription(job_id)
+            result = self.client.get(f"/api/jobs/{job_id}").json
+            self.assertEqual(result["status"], "interrupted")
+            self.assertTrue(result["can_retry"])
+            self.assertEqual(app.job_media(app.jobs[job_id]).read_bytes(), b"test input")
+            self.assertNotIn("decode_retry", result)
+            self.assertEqual(self.client.get("/api/history").json, [])
+            app.jobs.clear()
+            app.load_saved_jobs()
+            self.assertEqual(self.client.post(f"/api/jobs/{job_id}/retry").status_code, 202)
+            app.run_transcription(job_id)
+            result = self.client.get(f"/api/jobs/{job_id}").json
+            self.assertEqual((result["status"], result["transcript"]), ("completed", "recovered"))
+        self.assertNotIn("decode_threads", payloads[0])
+        self.assertEqual(payloads[1]["decode_threads"], 1)
+        self.assertEqual(payloads[0]["threads"], payloads[1]["threads"])
+
     def test_restart_restores_partial_checkpoint_and_queued_input(self):
         with patch.object(app.executor, "submit"), patch.object(app, "model_is_available", return_value=True):
             batch = self.client.post("/api/batches", data={
@@ -206,17 +283,45 @@ class RuntimeSupportTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/performance").status_code, 404)
         self.assertEqual(self.client.post("/api/performance/benchmark").status_code, 404)
 
-    def test_compute_mode_persists_with_cpu_threads(self):
+    def test_legacy_compute_modes_are_automatic_and_preserve_cpu_threads(self):
         route = "/api/hardware/compute"
         with patch.object(runtime, "has_gpu_package", return_value=True):
             self.assertEqual(runtime.compute_mode(self.root), "auto")
             for value in (None, True, "cuda", []):
                 self.assertEqual(self.client.put(route, json={"compute": value}).status_code, 400)
             for mode in ("gpu", "cpu", "auto"):
-                self.assertEqual(self.client.put(route, json={"compute": mode}).json, {"compute": mode})
-                self.client.put("/api/hardware/threads", json={"threads": 1})
-                self.assertEqual(runtime.compute_mode(self.root), mode)
-            self.assertEqual(runtime.read_json(self.root / "performance.json"), {"compute": "auto", "threads": 1})
+                # Read an old profile without overwriting its settings, then
+                # handle a legacy client PUT as an automatic preference.
+                runtime.write_json(self.root / "performance.json", {"compute": mode, "threads": 1, "wave": "off"})
+                self.assertEqual(runtime.compute_mode(self.root), "auto")
+                self.assertEqual(self.client.put(route, json={"compute": mode}).json, {"compute": "auto"})
+                self.assertEqual(runtime.read_json(self.root / "performance.json"),
+                                 {"compute": "auto", "threads": 1, "wave": "off"})
+
+    def test_gpu_workers_always_probe_and_never_used_for_live(self):
+        def finish(*_args, **_kwargs):
+            yield {"kind": "loaded"}
+            yield {"kind": "done"}
+
+        (self.root / runtime.NATIVE_TINYASR_LIBRARY).touch()
+        (self.root / "projection.ptx").touch()
+        for mode, live, expected_backend in (
+            ("auto", None, "cuda"), ("gpu", None, "cuda"),
+            ("auto", runtime.LiveAudio(), "native"), ("gpu", runtime.LiveAudio(), "native"),
+            ("cpu", None, "native"),
+        ):
+            with (
+                self.subTest(mode=mode, live=live is not None),
+                patch.object(runtime, "has_gpu_package", return_value=True),
+                patch.object(runtime, "has_nvidia_driver", return_value=True),
+                patch.object(runtime, "TINYASR_RUNTIME", self.root),
+                patch.object(runtime, "worker_events", side_effect=finish) as worker,
+            ):
+                result = list(runtime.tinyasr_events({"automatic": False}, threading.Event(), None, mode, live=live))
+                self.assertEqual(result[0], {"kind": "backend", "backend": expected_backend})
+                call = worker.call_args.args[0]
+                self.assertEqual(call["backend"], expected_backend)
+                self.assertEqual(call["automatic"], expected_backend == "cuda")
 
     def test_tinyasr_retries_on_cpu_after_a_gpu_worker_exit(self):
         def finish_or_crash(payload, *_args, **_kwargs):
@@ -361,6 +466,20 @@ class RuntimeSupportTests(unittest.TestCase):
             submit.assert_not_called()
         self.assertEqual(len(self.pending()), 1)
 
+    def test_platform_is_negotiated_and_review_is_stable(self):
+        self.reports.endpoint = "https://support.invalid/v1/reports"
+        self.reports.desktop_platform = "macos"
+        with patch("httpx.get") as capability, patch("httpx.post") as submit:
+            capability.return_value = Mock(status_code=200, **{"json.return_value": {"report_schemas": [3]}})
+            old = self.client.post("/api/reports/manual").json
+            self.assertNotIn("desktop_platform", old["report"]["details"])
+            capability.return_value.json.return_value = {"report_schemas": [3], "desktop_platform": True}
+            self.reports.online(refresh=True)
+            new = self.client.post("/api/reports/manual").json
+            self.assertEqual(new["report"]["details"]["desktop_platform"], "macos")
+            self.assertEqual(self.reports.prepare(old["id"], old["revision"])[0], old["report"])
+            submit.assert_not_called()
+
     def test_client_errors_store_only_a_known_category(self):
         url = "/api/reports/client-fault"
         self.assertEqual(self.client.post(url, json={"type": "some private error"}).status_code, 400)
@@ -416,6 +535,49 @@ class RuntimeSupportTests(unittest.TestCase):
             self.assertEqual(self.client.post(f"{url}/cancel").status_code, 204)
             self.assertTrue(live.discard and app.jobs[job_id]["cancel_event"].is_set())
             self.assertEqual(send(1, b"cd").status_code, 409)
+
+    def test_unix_pilots_render_required_assets_and_transfer_controls(self):
+        manifest = runpy.run_path(str(Path(app.__file__).parent / "packaging/linux/build.py"))
+        self.assertIn("desktop_download.py", manifest["MODULES"])
+        self.assertIn("permissions.js", manifest["STATIC"])
+        for name in manifest["STATIC"]:
+            self.assertTrue((Path(app.__file__).parent / "static" / name).is_file(), name)
+        for platform in ("macos", "linux"):
+            with self.subTest(platform=platform), patch.multiple(
+                app, WINDOWS_PRODUCT=False, MACOS_PRODUCT=platform == "macos", LINUX_PRODUCT=platform == "linux",
+                updater=Mock(whats_new=lambda: [], public=lambda: {"state": "paused"}),
+            ):
+                response = self.client.get("/")
+                self.assertEqual(response.status_code, 200)
+                page = response.get_data(as_text=True)
+                self.assertIn(f'id="permissions-dialog" data-platform="{platform}"', page)
+                self.assertIn(f'id="update-settings" data-platform="{platform}"', page)
+                for id in ("setup-report", "setup-resume", "update-pause", "update-report", "open-manual-report"):
+                    self.assertIn(f'id="{id}"', page)
+                self.assertNotIn('id="open-direct-typing"', page)
+                for script in page.split('src="/static/')[1:]:
+                    self.assertIn(script.split('"', 1)[0].split('?')[0], manifest["STATIC"])
+                self.assertNotIn("WebView2", app.report_guidance({"code":"webview_error"}))
+                self.assertEqual(self.client.post("/api/update", json={"action": "pause"}).status_code, 202)
+                app.updater.control.assert_called_once_with("pause")
+
+    def test_low_disk_mid_recording_stops_accepting_without_discard(self):
+        shenava = {runtime.SHENAVA_MODEL_KEY: {"label": "شیوا", "path": self.root}}
+        with patch.object(app, "model_is_available", return_value=True), patch.dict(app.MODEL_SPECS, shenava), patch.object(app.executor, "submit"):
+            created = self.client.post("/api/live")
+            self.assertEqual(created.status_code, 201)
+            job_id = created.json["id"]
+            live = app.jobs[job_id]["live_input"]
+            url = f"/api/live/{job_id}/chunks"
+            packet = dict(data=b"ab", content_type="application/octet-stream")
+            self.assertEqual(self.client.put(f"{url}/0", **packet).status_code, 204)
+            live.received = runtime.MIB - 2
+            with patch.object(app.shutil, "disk_usage") as disk:
+                disk.return_value.free = runtime.MIB
+                self.assertEqual(self.client.put(f"{url}/1", **packet).status_code, 507)
+            self.assertTrue(live.finished.is_set())
+            self.assertFalse(live.discard)
+            self.assertEqual(live.packets.get_nowait(), b"ab")
 
     def test_nemotron_live_replaces_preview_and_saves_it_if_worker_is_interrupted(self):
         desired = runtime.NEMOTRON_MODEL_KEY

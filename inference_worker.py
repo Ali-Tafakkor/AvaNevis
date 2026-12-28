@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import json
 import os
 import sys
@@ -17,7 +18,7 @@ from support_diagnostics import peak_working_set_mib
 from model_setup import DIARIZATION_PACKAGE
 from runtime_support import (
     GIVIA_V5_PACKAGE, LIVE_CHUNK_BYTES, LIVE_MODELS, NEMOTRON_MODEL_KEY,
-    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_LIVE_PACKAGES, TINYASR_MODELS,
+    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_LIVE_PACKAGES, TINYASR_MODELS, TINYASR_PERSIAN_PACKAGE,
     UNPACKED_TINYASR_PACKAGES, fault_code, fault_location,
 )
 
@@ -82,11 +83,13 @@ def load_model(payload: dict):
 
             return NativeTinyASR(directory, payload["threads"], payload.get("beam", 1),
                                  payload.get("language", "fa"), unpacked=key in UNPACKED_TINYASR_PACKAGES,
-                                 backend=backend, automatic=payload.get("automatic", False))
+                                 backend=backend, automatic=payload.get("automatic", False),
+                                 dedicated=key == TINYASR_PERSIAN_PACKAGE)
         from tinyasr_engine import TinyASR
 
         return TinyASR(directory, threads=payload["threads"], beam=payload.get("beam", 1),
-                       language=payload.get("language", "fa"), unpacked=key in UNPACKED_TINYASR_PACKAGES)
+                       language=payload.get("language", "fa"), unpacked=key in UNPACKED_TINYASR_PACKAGES,
+                       dedicated=key == TINYASR_PERSIAN_PACKAGE)
     if key == SHENAVA_MODEL_KEY:
         from sherpa_onnx import OfflineRecognizer
 
@@ -110,7 +113,7 @@ def load_model(payload: dict):
                         cpu_threads=payload["threads"], num_workers=1)
 
 
-def audio_windows(container, stream, window_seconds=WINDOW_SECONDS):
+def audio_windows(container, stream, window_seconds=WINDOW_SECONDS, *, frames=None):
     import av
     import numpy as np
 
@@ -142,13 +145,99 @@ def audio_windows(container, stream, window_seconds=WINDOW_SECONDS):
                 yield offset / SAMPLE_RATE, block[:cut]
                 offset += cut
 
-    for frame in container.decode(stream):
-        yield from take_windows(resampler.resample(frame))
-    yield from take_windows(resampler.resample(None))
+    # A corrupt/truncated stream may fail after yielding valid audio but before
+    # a full transcription window has been collected. Deliver those samples,
+    # then propagate the decoder failure so the result remains marked partial.
+    decode_error = None
+    frames = iter(container.decode(stream) if frames is None else frames)
+    source_format = None
+    while True:
+        try:
+            frame = next(frames)
+        except StopIteration:
+            break
+        except (av.error.InvalidDataError, av.error.EOFError, ValueError) as error:
+            decode_error = error
+            break
+        try:
+            # Concatenated recordings may change layout or rate mid-stream.
+            current = (frame.format.name, frame.layout.name, frame.sample_rate)
+            if source_format and source_format != current:
+                yield from take_windows(resampler.resample(None))
+                resampler = av.AudioResampler(format="fltp", layout="mono", rate=SAMPLE_RATE)
+            source_format = current
+            yield from take_windows(resampler.resample(frame))
+        except (av.error.InvalidDataError, av.error.EOFError, ValueError) as error:
+            decode_error = error
+            break
+    if decode_error is None:
+        yield from take_windows(resampler.resample(None))
     if fifo.samples:
         tail = np.concatenate((tail, fifo.read().to_ndarray().reshape(-1)))
     if len(tail):
         yield offset / SAMPLE_RATE, tail
+    if decode_error is not None:
+        raise decode_error
+
+
+def recovery_frames(container, stream):
+    """Continue past a bounded number of corrupt packets. Never certify a gap as success."""
+    import av
+
+    damaged = 0
+    for packet in container.demux(stream):
+        try:
+            if packet.is_corrupt:
+                raise av.error.InvalidDataError(1094995529, "Corrupt packet")
+            yield from packet.decode()
+        except av.error.InvalidDataError:
+            damaged += 1
+            if damaged > 16:
+                raise
+    if damaged:
+        raise av.error.InvalidDataError(1094995529, "Incomplete audio after packet recovery")
+
+
+def recoverable_audio_windows(payload, container, stream, window_seconds):
+    """Retry decoding once, without re-transcribing or splicing a different prefix."""
+    import av
+
+    prefix = hashlib.sha256()
+    delivered = 0
+    try:
+        for offset, samples in audio_windows(container, stream, window_seconds):
+            prefix.update(samples)
+            delivered += len(samples)
+            yield offset, samples
+        return
+    except (av.error.InvalidDataError, av.error.EOFError, ValueError):
+        emit("recovery")
+
+    replay = hashlib.sha256()
+    with open_local_media(payload["media"]) as retry:
+        if not retry.streams.audio:
+            raise ValueError("Missing audio stream")
+        alternate = retry.streams.audio[0]
+        alternate.codec_context.thread_count = 1
+        pending = delivered
+        for _, samples in audio_windows(retry, alternate, window_seconds,
+                                        frames=recovery_frames(retry, alternate)):
+            if pending:
+                skip = min(pending, len(samples))
+                replay.update(samples[:skip])
+                pending -= skip
+                samples = samples[skip:]
+                if not pending and replay.digest() != prefix.digest():
+                    raise ValueError("Decoded audio changed on retry")
+            if len(samples):
+                yield delivered / SAMPLE_RATE, samples
+                delivered += len(samples)
+        if pending:
+            raise ValueError("Incomplete audio on retry")
+
+
+def audio_decode_threads(payload):
+    return max(1, min(payload.get("decode_threads", 2), payload["threads"], 2))
 
 
 def nava_segments(model, audio):
@@ -295,7 +384,7 @@ def convert(payload: dict, model, set_phase) -> None:
         if not container.streams.audio:
             raise ValueError("No audio stream")
         stream = container.streams.audio[0]
-        stream.codec_context.thread_count = max(1, min(payload["threads"], 2))
+        stream.codec_context.thread_count = audio_decode_threads(payload)
         duration = float(stream.duration * stream.time_base) if stream.duration and stream.time_base else (
             float(container.duration) / av.time_base if container.duration else 0.0
         )
@@ -307,7 +396,7 @@ def convert(payload: dict, model, set_phase) -> None:
         actual = 0.0
         device = "cpu"
         capture_words = payload.get("capture_words", False)
-        for offset, audio in audio_windows(container, stream, window_seconds):
+        for offset, audio in recoverable_audio_windows(payload, container, stream, window_seconds):
             window_duration = len(audio) / SAMPLE_RATE
             actual = offset + window_duration
             word_floor = 0.0
@@ -322,7 +411,7 @@ def convert(payload: dict, model, set_phase) -> None:
                 parts = shenava_segments(model, audio)
             elif key in TINYASR_MODELS:
                 if hasattr(model, "prepare"):
-                    model.prepare(audio)
+                    model.prepare(audio, remaining_seconds=max(0.0, duration - offset))
                 parts = model.segments(audio, include_words=True) if capture_words else model.segments(audio)
             elif key == "nava-ct2":
                 parts = nava_segments(model, audio)
@@ -364,7 +453,7 @@ def convert(payload: dict, model, set_phase) -> None:
 def diarize(payload, set_phase):
     import numpy as np
     from diarization import build_conversation
-    from meeting_lab.fusion import align_words, analyze, group_words
+    from meeting_lab.fusion import align_words, analyze, group_words, review_attribution, review_pairs
     from meeting_lab.nemotron import create_engine
     from meeting_lab.voices import Voices
 
@@ -388,7 +477,7 @@ def diarize(payload, set_phase):
     with tempfile.TemporaryFile(dir=job_path.parent) as pcm:
         with open_local_media(payload["media"]) as container:
             stream = container.streams.audio[0]
-            stream.codec_context.thread_count = max(1, min(payload["threads"], 2))
+            stream.codec_context.thread_count = audio_decode_threads(payload)
             for _, block in audio_windows(container, stream):
                 pcm.write(block.tobytes())
                 samples += len(block)
@@ -403,12 +492,13 @@ def diarize(payload, set_phase):
                 return engine(audio, step, progress=lambda done, total: emit("windows", done=done, total=total))
 
             result = analyze(audio, windows, voices)
+            result["review_pairs"] = review_pairs(audio, result, voices)
         finally:
             del audio
     identified = time.monotonic()
     set_phase("align")
-    groups = group_words(align_words(words, result))
-    conversation = build_conversation(result, groups, words)
+    groups = group_words(review_attribution(align_words(words, result), result))
+    conversation = build_conversation(result, groups, words, payload.get("speaker_limit", 0))
     finished = time.monotonic()
     emit("done", conversation=conversation, elapsed=round(finished - started, 3),
          load_seconds=round(loaded - started, 3), decode_seconds=round(decoded - loaded, 3),

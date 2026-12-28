@@ -1,30 +1,6 @@
 const actions = [...document.querySelectorAll(".setup-actions[data-model]")];
 const cpuThreads = document.querySelector("#cpu-threads");
 const cpuThreadStatus = document.querySelector("#cpu-thread-status");
-const computeMode = document.querySelector("#compute-mode");
-if (computeMode) {
-  const status = document.querySelector("#compute-status");
-  let saved = computeMode.value;
-  computeMode.addEventListener("change", async () => {
-    computeMode.disabled = true;
-    status.textContent = "در حال ذخیره…";
-    try {
-      const response = await fetch("/api/hardware/compute", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ compute: computeMode.value }),
-      });
-      if (!response.ok) throw new Error();
-      saved = computeMode.value;
-      status.textContent = "ذخیره شد. از فایل بعدی اعمال می‌شود.";
-    } catch {
-      computeMode.value = saved;
-      status.textContent = "تنظیم ذخیره نشد. دوباره تلاش کنید.";
-    } finally {
-      computeMode.disabled = false;
-    }
-  });
-}
 const statusPanel = document.querySelector("#setup-status");
 const progress = document.querySelector("#setup-progress");
 const message = document.querySelector("#setup-message");
@@ -32,6 +8,7 @@ const bytes = document.querySelector("#setup-bytes");
 const percent = document.querySelector("#setup-percent");
 const pause = document.querySelector("#setup-pause");
 const resume = document.querySelector("#setup-resume");
+const alternate = document.querySelector("#setup-alternate");
 const cancel = document.querySelector("#setup-cancel");
 const dismiss = document.querySelector("#setup-dismiss");
 const feedback = document.querySelector("#setup-control-feedback");
@@ -42,6 +19,51 @@ let current = null;
 let dismissedError = "";
 let requestNumber = 0;
 let pollTimer;
+const goyaBase = document.querySelector("#goya-base");
+const goyaBaseStatus = document.querySelector("#goya-base-status");
+let lastBase;
+
+async function refreshBase() {
+  if (!goyaBase) return;
+  try {
+    const response = await fetch("/api/goya/base");
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    goyaBase.value = data.base;
+    const label = data.base === "tinyasr-fa" ? "فارسی اختصاصی جدید" : "فارسی و انگلیسی قبلی";
+    goyaBaseStatus.textContent = `مدل فعال: ${label}${data.ready[data.base] ? " (آماده)" : " (نصب نشده)"}.`;
+    if (data.pending && current?.state === "working") goyaBaseStatus.textContent += " نسخهٔ انتخابی پس از پایان بررسی فعال می‌شود.";
+    if (data.pending && ["error", "cancelled", "paused"].includes(current?.state)) goyaBaseStatus.textContent += " نسخهٔ دیگر هنوز آماده نیست؛ مدل فعال تغییر نکرده است.";
+    if (lastBase !== data.base) {
+      lastBase = data.base;
+      window.dispatchEvent(new Event("models-changed"));
+      window.dispatchEvent(new Event("goya-base-changed"));
+    }
+  } catch { goyaBaseStatus.textContent = "وضعیت مدل پایه دریافت نشد."; }
+}
+
+goyaBase?.addEventListener("change", async () => {
+  if (busy || submitting) return;
+  const choice = goyaBase.value;
+  clearTimeout(pollTimer);
+  requestNumber += 1;
+  submitting = true;
+  setBusy(true);
+  try {
+    const response = await fetch("/api/goya/base", {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({base: choice})});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "انتخاب مدل انجام نشد.");
+    goyaBaseStatus.textContent = response.status === 202 ? "در حال دریافت و بررسی نسخهٔ انتخابی…" : "مدل پایه تغییر کرد.";
+  } catch (error) {
+    goyaBase.value = lastBase || "tinyasr-en-fa";
+    showStatus(error.message || "انتخاب مدل انجام نشد.", 0);
+    dismiss.hidden = false;
+  } finally {
+    submitting = false;
+    setBusy(false);
+    poll();
+  }
+});
 
 if (cpuThreads) {
   let saved = cpuThreads.value;
@@ -104,6 +126,7 @@ if (goyaPerformance) {
     }
   }
   goyaPerformance.addEventListener("toggle", refreshGoyaProfile);
+  window.addEventListener("goya-base-changed", refreshGoyaProfile);
   const drawer = goyaPerformance.closest("dialog");
   new MutationObserver(() => {
     if (drawer.open) refreshGoyaProfile();
@@ -131,6 +154,7 @@ if (goyaPerformance) {
 
 function setBusy(value) {
   busy = value;
+  if (goyaBase) goyaBase.disabled = value;
   for (const group of actions) {
     for (const button of group.querySelectorAll("button")) button.disabled = value || group.dataset.ready === "true";
   }
@@ -146,11 +170,31 @@ function showStatus(text, value, received = 0, total = 0) {
   bytes.textContent = total ? `${numbers.format(received / scale)} از ${numbers.format(total / scale)} ${unit}` : "";
 }
 
+async function setupRequest(url, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch(url, { ...options, cache: "no-store", signal: controller.signal });
+    const data = await response.json();
+    return { ok: response.ok, data };
+  } finally { clearTimeout(timer); }
+}
+
 function errorKey(state) {
   return JSON.stringify([state.key, state.source, state.message]);
 }
 
+let pollFailures = 0;
+function offerReport(visible) {
+  document.getElementById("setup-recovery").hidden = !visible;
+  document.getElementById("setup-report").hidden = !visible;
+  alternate.hidden = !(visible && current?.state === "error" && current.source === "github"
+    && current.diagnostic_phase === "transfer"
+    && actions.some(group => group.dataset.model === current.key && group.hasAttribute("data-online-backup")));
+}
+
 function render(state) {
+  pollFailures = 0;
   current = state;
   const online = state.source === "online" || state.source === "github";
   const working = state.state === "working";
@@ -162,11 +206,14 @@ function render(state) {
   if (!error) dismissedError = "";
   if (finished || (dismissed && !(online && resumable))) statusPanel.hidden = true;
   else showStatus(dismissed ? "" : state.message, state.progress, state.received, state.total);
+  offerReport(error && !dismissed);
   dismiss.hidden = !error || dismissed;
+  resume.textContent = error && !state.received ? "تلاش دوباره" : "ادامهٔ دانلود";
   setBusy(working);
+  refreshBase();
   pause.hidden = !online || !working || Boolean(state.action);
   resume.hidden = !online || !resumable;
-  cancel.hidden = !online || Boolean(state.action) || !(working || resumable);
+  cancel.hidden = !online || Boolean(state.action) || !(working || resumable || error);
   if (working) pollTimer = setTimeout(poll, 550);
   if (state.state === "ready") {
     const group = document.querySelector(`[data-model="${state.key}"]`);
@@ -186,13 +233,18 @@ function render(state) {
 async function poll() {
   const number = requestNumber;
   try {
-    const response = await fetch("/api/setup");
+    const response = await setupRequest("/api/setup");
     if (!response.ok) throw new Error();
-    const state = await response.json();
+    const state = response.data;
     if (submitting || number !== requestNumber) return;
     render(state);
   } catch {
-    if (!submitting && number === requestNumber) pollTimer = setTimeout(poll, 1800);
+    if (submitting || number !== requestNumber) return;
+    if (++pollFailures >= 3 && (busy || current?.state === "working")) {
+      message.textContent = "ارتباط با برنامه قطع شد. وضعیت دانلود را دوباره بررسی می‌کنیم.";
+      offerReport(true);
+    }
+    pollTimer = setTimeout(poll, Math.min(10000, 1800 * pollFailures));
   }
 }
 
@@ -202,11 +254,11 @@ async function control(action) {
   requestNumber += 1;
   dismissedError = "";
   submitting = true;
-  for (const button of [pause, resume, cancel]) button.disabled = true;
+  for (const button of [pause, resume, alternate, cancel]) button.disabled = true;
   feedback.hidden = true;
   try {
-    const response = await fetch(`/api/setup/control?key=${encodeURIComponent(current.key)}&action=${action}`, { method: "POST" });
-    const info = await response.json();
+    const response = await setupRequest(`/api/setup/control?key=${encodeURIComponent(current.key)}&action=${action}`, { method: "POST" });
+    const info = response.data;
     if (!response.ok) {
       feedback.textContent = info.error || "درخواست انجام نشد.";
       feedback.hidden = false;
@@ -216,7 +268,7 @@ async function control(action) {
     feedback.hidden = false;
   } finally {
     submitting = false;
-    for (const button of [pause, resume, cancel]) button.disabled = false;
+    for (const button of [pause, resume, alternate, cancel]) button.disabled = false;
     poll();
   }
 }
@@ -227,6 +279,7 @@ function start(key, source, archive) {
   requestNumber += 1;
   dismissedError = "";
   current = null;
+  offerReport(false);
   submitting = true;
   setBusy(true);
   feedback.hidden = true;
@@ -241,9 +294,14 @@ function start(key, source, archive) {
     submitting = false;
     setBusy(false);
     showStatus(text, 0);
+    offerReport(true);
     dismiss.hidden = false;
   };
-  request.onerror = () => requestError("ارتباط با برنامه قطع شد. دوباره تلاش کنید.");
+  request.onerror = request.ontimeout = () => {
+    requestError("ارتباط با برنامه قطع شد. وضعیت دریافت را دوباره بررسی می‌کنیم.");
+    pollTimer = setTimeout(poll, 1800);
+  };
+  if (!archive) request.timeout = 20000;
   request.onload = () => {
     submitting = false;
     if (request.status === 202) {
@@ -276,6 +334,9 @@ dismiss.addEventListener("click", () => {
 });
 pause.addEventListener("click", () => control("pause"));
 resume.addEventListener("click", () => control("resume"));
+alternate.addEventListener("click", () => {
+  if (!alternate.hidden && !submitting && current?.state === "error") start(current.key, "online");
+});
 cancel.addEventListener("click", async () => {
   if (await window.confirmAction("دانلود لغو شود و بخش دریافت‌شده پاک شود؟", "لغو دانلود")) control("cancel");
 });
@@ -296,8 +357,8 @@ for (const group of actions) {
 window.addEventListener("goya-language-requested", ({ detail: key }) => {
   const group = actions.find((item) => item.dataset.model === key);
   if (!group || group.dataset.ready === "true") return;
-  const drawer = document.querySelector("#models");
-  if (!drawer.open) drawer.showModal();
+  window.openSettingsSection("models");
+  group.closest(".model-option").open = true;
   group.closest("details").open = true;
   if (!busy && !submitting) start(key, "online");
 });

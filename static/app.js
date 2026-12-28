@@ -79,7 +79,11 @@ let systemTimer = null;
 let systemRequest;
 const resultNameDialog = $("#result-name-dialog");
 const namedResults = new Set();
-let pendingTitle;
+const pendingTitles = new Map();
+let readGeneration = 0;
+let batchGeneration = 0;
+const workspaces = createWorkspaces();
+let savePendingTitle;
 const speakerReview = typeof createSpeakerReview === "function" ? createSpeakerReview() : null;
 
 function formatBytes(bytes) {
@@ -181,11 +185,19 @@ for (const link of downloads) {
 }
 
 function showResultName() {
-  if (!resultNameDialog || !pendingTitle || document.hidden || $("dialog[open]")) return;
-  const job = pendingTitle;
-  pendingTitle = null;
+  if (!resultNameDialog || !pendingTitles.size || document.hidden || $("dialog[open]") ||
+      window.avaLive?.active || $("#exit-product")?.disabled) return;
+  const job = pendingTitles.values().next().value;
+  pendingTitles.delete(job.id);
+  const audioOnly = job.live_recording && job.has_text === false;
+  $("#result-name-title").textContent = audioOnly ? "نام ضبط" : job.live_recording ? "نام ضبط و متن" : "نام متن در تاریخچه";
+  $("#result-name-default").textContent = job.live_recording ? "نام پیش‌فرض" : "استفاده از نام فایل";
   resultNameDialog.dataset.jobId = job.id;
-  $("#result-name-details").textContent = [job.original_name, conversionMetadata(job)].filter(Boolean).join(" · ");
+  $("#result-name-details").textContent = audioOnly
+    ? "گفتاری تشخیص داده نشد. صدای ضبط‌شده را می‌توانید با این نام در تاریخچه پیدا کنید."
+    : job.live_recording
+    ? "این نام برای فایل صوتی و متن آن در تاریخچه و هنگام دریافت خروجی استفاده می‌شود."
+    : [job.original_name, conversionMetadata(job)].filter(Boolean).join(" · ");
   const input = $("#result-name-input");
   input.value = "";
   input.placeholder = job.original_name;
@@ -194,8 +206,8 @@ function showResultName() {
 }
 
 function offerResultName(job) {
-  if (!resultNameDialog || !job || namedResults.has(job.id) || resultNameDialog.dataset.jobId === job.id) return;
-  pendingTitle = job;
+  if (!resultNameDialog) return;
+  if (job && !namedResults.has(job.id) && resultNameDialog.dataset.jobId !== job.id) pendingTitles.set(job.id,job);
   showResultName();
 }
 
@@ -220,8 +232,11 @@ if (resultNameDialog) {
       const result = await response.json().catch(() => ({}));
       if (!response.ok && response.status !== 404) throw new Error(result.error || "نام متن ذخیره نشد. دوباره تلاش کنید.");
       namedResults.add(jobId);
+      pendingTitles.delete(jobId);
+      if (result.title) workspaces.rename(jobId,result.title);
       if (displayedResult?.id === jobId && result.title) {
         elements.resultTitle.textContent = result.title;
+        displayedResult.history_title = result.title;
       }
       delete resultNameDialog.dataset.jobId;
       resultNameDialog.close();
@@ -235,6 +250,11 @@ if (resultNameDialog) {
     }
   }
 
+  savePendingTitle = async () => {
+    if (!resultNameDialog.open || !input.value.trim()) return;
+    await saveName(input.value);
+    if (resultNameDialog.open) throw new Error("نام متن هنوز ذخیره نشده است. به برنامه برگردید و نام را بررسی کنید.");
+  };
   form.addEventListener("submit", event => {
     event.preventDefault();
     saveName(input.value);
@@ -284,6 +304,7 @@ function syncModelSettings() {
   const needsDownload = Boolean(goya && !goya[language]);
   elements.language.disabled = Boolean(uploading || forcedLanguage);
   elements.submit.disabled = uploading || selectedFiles.length === 0 || !option || option.disabled || needsDownload;
+  elements.languageHint.hidden = !forcedLanguage && !needsDownload;
   elements.languageHint.textContent = forcedLanguage
     ? "زبان این مدل فارسی است."
     : needsDownload ? `برای تبدیل به ${languageNames[language]} بستهٔ زبان را دریافت کنید.` : "زبان را می‌توانید دستی مشخص کنید.";
@@ -306,6 +327,7 @@ function queueRow(name, index) {
   const title = document.createElement("strong");
   title.dir = "auto";
   title.textContent = name;
+  title.title = name;
   details.append(title);
   row.append(position, details);
   return { row, details };
@@ -367,9 +389,9 @@ function renderSelection() {
 }
 
 function addFiles(files) {
-  if (uploading || batchId || !files.length) return;
+  if (uploading || !files.length) return;
   selectedFiles.push(...files);
-  elements.errorCard.hidden = true;
+  setMessage($("#upload-error"),"");
   renderSelection();
 }
 
@@ -381,7 +403,7 @@ elements.model.addEventListener("change", () => {
 function prepareGoyaLanguage() {
   syncModelSettings();
   if (elements.goyaLanguageDownload?.hidden === false && !uploading) {
-    const key = elements.language.value === "ar" ? "tinyasr-ar" : "tinyasr-en-fa";
+    const key = elements.language.value === "ar" ? "tinyasr-ar" : elements.language.value === "fa" ? (elements.model.selectedOptions[0]?.dataset.goyaBase || "tinyasr-en-fa") : "tinyasr-en-fa";
     window.dispatchEvent(new CustomEvent("goya-language-requested", { detail: key }));
   }
 }
@@ -462,20 +484,28 @@ function showMedia(result) {
 }
 
 async function showResult(job, navigate = false) {
+  if (!workspaces.active || (!batchId && workspaces.active.job !== job.id)) {
+    return workspaces.openJob(job);
+  }
+  if (navigate && displayedResult?.id === job.id) {
+    elements.resultCard.scrollIntoView({block:"nearest"});
+    return;
+  }
+  if (navigate && selectedResultId !== job.id && displayedResult) {
+    const source = workspaces.active;
+    try { await workspaces.saveBeforeSwitch(); }
+    catch (error) { workspaces.notice(error.message); return; }
+    if (source !== workspaces.active) return;
+    workspaces.capture();
+  }
+  const generation = ++readGeneration;
   const currentBatch = batchId;
   selectedResultId = job.id;
+  workspaces.choose(job);
   displayedResult = null;
   speakerReview?.reset();
   unloadMedia();
-  if (navigate && elements.media) {
-    const url = new URL(location.href);
-    url.searchParams.set("job", job.id);
-    history.replaceState(null, "", url);
-    fetch("/api/workspace", {
-      method: "PUT", headers: { "Content-Type": "application/json" }, keepalive: true,
-      body: JSON.stringify({ job: job.id, batch: currentBatch }),
-    }).catch(() => {});
-  }
+  $("#workspace-loading").hidden = false;
   elements.resultCard.hidden = true;
   elements.errorCard.hidden = true;
   elements.copyFallback.hidden = true;
@@ -492,6 +522,7 @@ async function showResult(job, navigate = false) {
   for (const [id, button] of queueRows) button.setAttribute("aria-pressed", String(id === job.id));
 
   if (job.status !== "completed" && !job.has_partial_text) {
+    $("#workspace-loading").hidden = true;
     const message = job.error || (job.status === "cancelled" ? "پردازش این فایل لغو شد." : "پردازش این فایل کامل نشد.");
     showError(job.original_name, message);
     if (navigate) elements.errorCard.scrollIntoView({ block: "nearest" });
@@ -502,9 +533,13 @@ async function showResult(job, navigate = false) {
     const response = await fetch(`/api/jobs/${job.id}`, { cache: "no-store" });
     if (!response.ok) throw new Error();
     const result = await response.json();
-    if (batchId !== currentBatch || selectedResultId !== job.id) return;
+    if (generation !== readGeneration || batchId !== currentBatch || selectedResultId !== job.id) return;
     displayedResult = result;
+    workspaces.choose(result);
     elements.resultStatus.textContent = result.status === "completed" ? "تکمیل شد" : "متن ناتمام";
+    const warning = $("#result-warning");
+    warning.textContent = result.status === "completed" ? "" : result.error || "این تبدیل کامل نشده است.";
+    warning.hidden = !warning.textContent;
     if (retryResult) retryResult.hidden = !result.can_retry;
     elements.resultTitle.textContent = result.history_title || result.original_name;
     const edit = transcriptEdits.get(result.id);
@@ -539,15 +574,20 @@ async function showResult(job, navigate = false) {
     showMedia(result);
     speakerReview?.show(result);
     elements.resultCard.hidden = false;
-    if (navigate) elements.resultCard.scrollIntoView({ block: "nearest" });
+    workspaces.restore(result);
+    if (navigate && !$("#workspaces").hidden && matchMedia("(max-width: 930px)").matches)
+      elements.resultCard.scrollIntoView({block:"start"});
   } catch {
-    if (batchId === currentBatch && selectedResultId === job.id) {
-      showError(job.original_name, "نتیجه دریافت نشد. دوباره همین فایل را در صف انتخاب کنید.");
+    if (generation === readGeneration && batchId === currentBatch && selectedResultId === job.id) {
+      showError(job.original_name || "فایل", "نتیجه دریافت نشد. دوباره این فایل را باز کنید.");
     }
+  } finally {
+    if (generation === readGeneration) $("#workspace-loading").hidden = true;
   }
 }
 
 async function retryResultFile(id, button) {
+  const source = workspaces.active;
   button.disabled = true;
   try {
     await saveTranscript(id);
@@ -558,8 +598,10 @@ async function retryResultFile(id, button) {
     }
     transcriptEdits.delete(id);
     const job = await response.json();
+    if (source !== workspaces.active) return;
     if (job.batch_id && job.batch_id !== batchId) {
-      navigateToBatch(job.batch_id);
+      await workspaces.retryQueue(job.batch_id,id);
+      window.dispatchEvent(new Event("history-changed"));
       return;
     }
     selectedResultId = null;
@@ -568,7 +610,8 @@ async function retryResultFile(id, button) {
     pollBatch();
     window.dispatchEvent(new Event("history-changed"));
   } catch (error) {
-    showError(displayedResult?.original_name || "تلاش دوباره", error.message);
+    if (source === workspaces.active) showError(displayedResult?.original_name || "تلاش دوباره", error.message);
+    else workspaces.notice(error.message);
   } finally {
     button.disabled = false;
   }
@@ -591,14 +634,15 @@ function renderBatch(batch) {
   const unsuccessful = finished.length - completed.length;
   const detail = unsuccessful ? ` · ${persianDigits.format(unsuccessful)} فایل ناموفق یا لغوشده` : "";
   if (elements.batchSummary.textContent !== summary + detail) elements.batchSummary.textContent = summary + detail;
-  elements.newJob.hidden = Boolean(active);
+  workspaces.queueInfo(batch,Boolean(active));
+  $("#workspace-panel").classList.toggle("many-files",jobs.length>1);
   if (elements.deleteBatch) elements.deleteBatch.hidden = Boolean(active);
 
   let historyChanged = false;
   for (const [index, job] of jobs.entries()) {
     let button = queueRows.get(job.id);
     if (!button) {
-      const { row } = queueRow(job.original_name, index);
+      const { row } = queueRow(job.history_title || job.original_name, index);
       button = document.createElement("button");
       button.type = "button";
       button.className = "queue-control queue-status";
@@ -606,6 +650,9 @@ function renderBatch(batch) {
       elements.batchFiles.append(row);
       queueRows.set(job.id, button);
     }
+    const title = button.closest("li").querySelector("strong");
+    const name = job.history_title || job.original_name;
+    if (title.textContent !== name) title.textContent = title.title = name;
     const status = speakerReview?.isActive(job) ? "diarizing" : job.status;
     if (button.dataset.status !== status) {
       const label = status === "diarizing" ? "مشاهدهٔ متن · تفکیک در جریان"
@@ -632,30 +679,36 @@ function renderBatch(batch) {
 
 async function pollBatch() {
   const currentBatch = batchId;
+  const generation = ++batchGeneration;
   if (!currentBatch) return;
   try {
     const response = await fetch(`/api/batches/${currentBatch}`, { cache: "no-store" });
-    if (currentBatch !== batchId) return;
+    if (currentBatch !== batchId || generation !== batchGeneration) return;
     if (response.status === 404) {
       setMessage(elements.batchFeedback, "این صف پیدا نشد.");
-      elements.newJob.hidden = false;
+      $("#workspace-loading").hidden = true;
       updateProgress(null);
       return;
     }
     if (!response.ok) throw new Error();
     const batch = await response.json();
-    if (currentBatch !== batchId) return;
+    if (currentBatch !== batchId || generation !== batchGeneration) return;
     setMessage(elements.batchFeedback, "");
     if (renderBatch(batch)) pollTimer = setTimeout(pollBatch, 900);
   } catch {
-    if (currentBatch !== batchId) return;
+    if (currentBatch !== batchId || generation !== batchGeneration) return;
     setMessage(elements.batchFeedback, "ارتباط قطع شد؛ وضعیت صف دوباره بررسی می‌شود.");
     pollTimer = setTimeout(pollBatch, 1800);
   }
 }
 
 function openBatch(id, initialBatch = null, resultId = null) {
+  ++readGeneration;
+  ++batchGeneration;
   clearTimeout(pollTimer);
+  $("#workspace-loading").hidden = true;
+  setMessage($("#workspace-error"),"");
+  $("#workspace-panel").classList.remove("many-files");
   batchId = id;
   activeJobId = null;
   cancellingJobId = null;
@@ -664,84 +717,58 @@ function openBatch(id, initialBatch = null, resultId = null) {
   displayedResult = null;
   speakerReview?.reset();
   unloadMedia();
-  document.body.classList.toggle("resumed-view", Boolean(id || resultId));
   queueRows.clear();
   elements.batchFiles.replaceChildren();
   elements.batchSummary.textContent = id ? "در حال دریافت وضعیت صف…" : "";
   setMessage(elements.batchFeedback, "");
-  elements.workspace.hidden = Boolean(id);
   elements.batchCard.hidden = !id;
-  elements.newJob.hidden = true;
   if (elements.deleteBatch) elements.deleteBatch.hidden = true;
   elements.resultCard.hidden = true;
   elements.errorCard.hidden = true;
   updateProgress(null);
   renderSelection();
-  if (!id) {
-    let lastId;
-    try { lastId = localStorage.getItem("whisper-last-batch"); } catch { /* storage is optional */ }
-    elements.lastBatch.hidden = !/^[a-f0-9]{32}$/.test(lastId || "");
-    if (!elements.lastBatch.hidden) elements.lastBatch.href = `?batch=${lastId}`;
-    refreshSystem();
-  }
   if (initialBatch) renderBatch(initialBatch);
   if (id) pollBatch();
   else if (resultId) showResult({ id: resultId, status: "completed" });
 }
 
-function navigateToBatch(id, batch = null) {
-  const url = new URL(location.href);
-  if (id) url.searchParams.set("batch", id);
-  else url.searchParams.delete("batch");
-  url.searchParams.delete("job");
-  url.hash = "";
-  history.pushState(null, "", url);
-  openBatch(id, batch);
-}
-
-function readBatchFromAddress() {
-  const params = new URLSearchParams(location.search);
-  const batch = params.get("batch");
-  const job = params.get("job");
-  const validId = /^[a-f0-9]{32}$/;
-  openBatch(validId.test(batch) ? batch : null, null, validId.test(job) ? job : null);
+function navigateToBatch(id,batch = null) {
+  return workspaces.openQueue(id,batch);
 }
 
 elements.form.addEventListener("submit", (event) => {
   event.preventDefault();
-  if (!selectedFiles.length || uploading || batchId || elements.submit.disabled) return;
+  if (!selectedFiles.length || uploading || elements.submit.disabled) return;
   const form = new FormData();
   for (const file of selectedFiles) form.append("files", file);
   form.append("model", elements.model.value);
   form.append("language", elements.language.value);
-  if (speakerReview?.enabled()) form.append("diarization", "1");
+  if (speakerReview?.enabled()) {
+    form.append("diarization", "1");
+    form.append("speaker_limit", $("#speaker-limit").value);
+  }
 
   uploading = true;
   document.body.classList.add("is-transcribing");
   renderSelection();
-  elements.errorCard.hidden = true;
-  elements.progressCard.hidden = false;
-  elements.activeFile.textContent = `${persianDigits.format(selectedFiles.length)} فایل`;
-  elements.stage.textContent = "در حال بارگذاری در پردازشگر محلی";
-  elements.timePosition.textContent = "";
-  elements.eta.textContent = "";
-  elements.cancel.hidden = true;
-  elements.preview.hidden = true;
-  setProgress(0);
+  setMessage($("#upload-error"),"");
+  $("#upload-status").hidden = false;
+  const meter = $("#upload-status progress");
+  meter.value=0;
 
   const xhr = new XMLHttpRequest();
   xhr.open("POST", "/api/batches");
   xhr.responseType = "json";
   xhr.upload.onprogress = (upload) => {
-    if (upload.lengthComputable) setProgress(100 * upload.loaded / upload.total);
+    if (upload.lengthComputable) meter.value=100*upload.loaded/upload.total;
   };
   const failUpload = (message) => {
     uploading = false;
     document.body.classList.remove("is-transcribing");
     renderSelection();
-    updateProgress(null);
-    showError("بارگذاری فایل‌ها انجام نشد", message);
-    elements.errorCard.scrollIntoView({ block: "nearest" });
+    $("#upload-status").hidden = true;
+    setMessage($("#upload-error"),message);
+    $("#upload-error").scrollIntoView({block:"nearest"});
   };
   xhr.onload = () => {
     const batch = xhr.response;
@@ -754,9 +781,11 @@ elements.form.addEventListener("submit", (event) => {
     }
     uploading = false;
     selectedFiles.length = 0;
-    try { localStorage.setItem("whisper-last-batch", batch.id); } catch { /* the batch URL still works */ }
+    $("#upload-status").hidden = true;
+    renderSelection();
+    elements.lastBatch.href = "?batch="+batch.id;
+    elements.lastBatch.hidden = false;
     navigateToBatch(batch.id, batch);
-    elements.batchCard.scrollIntoView({ block: "start" });
   };
   xhr.onerror = () => failUpload("ارتباط با پردازشگر محلی برقرار نشد.");
   xhr.send(form);
@@ -847,19 +876,23 @@ elements.copy.addEventListener("click", async () => {
     elements.copyFallback.hidden = false;
     elements.copyFallback.focus();
     elements.copyFallback.select();
-    const shortcut = navigator.platform.startsWith("Mac") ? "⌘+C" : "Ctrl+C";
+    const shortcut = navigator.platform?.startsWith("Mac") ? "⌘+C" : "Ctrl+C";
     message = `متن انتخاب شد. برای کپی ${shortcut} بزنید.`;
   }
   if (displayedResult === result) setMessage(elements.copyFeedback, message);
 });
 
 elements.newJob.addEventListener("click", () => {
-  navigateToBatch(null);
-  elements.workspace.scrollIntoView({ block: "start" });
-  elements.drop.focus({ preventScroll: true });
+  workspaces.showSection("conversion");
+  if (!$("#live-card") || $("#live-card").hidden) elements.drop.focus({preventScroll:true});
 });
-window.addEventListener("popstate", readBatchFromAddress);
-readBatchFromAddress();
+window.addEventListener("ava-live-result", ({detail}) => {
+  $("#live-card").hidden = true;
+  $("#open-live").setAttribute("aria-expanded","false");
+  workspaces.openJob(detail.pending_title?.id === detail.id ? detail.pending_title : {id:detail.id});
+  offerResultName(detail.pending_title);
+  if (detail.notice) workspaces.notice(detail.notice);
+});
 
 async function refreshSystem() {
   clearTimeout(systemTimer);
@@ -872,9 +905,9 @@ async function refreshSystem() {
     const data = await response.json();
     if (request.signal.aborted) return;
     offerResultName(data.pending_title);
-    if ($("#history-card") && !batchId && elements.lastBatch.hidden && data.last_batch) {
-      elements.lastBatch.href = `?batch=${data.last_batch}`;
-      elements.lastBatch.hidden = false;
+    if ($("#history-card")) {
+      elements.lastBatch.hidden = !data.last_batch;
+      if (data.last_batch) elements.lastBatch.href = "?batch="+data.last_batch;
     }
     const state = data.model_state.state;
     const availableCount = data.models.filter((model) => model.available).length;
@@ -884,6 +917,7 @@ async function refreshSystem() {
       if (!option) continue;
       option.disabled = !model.available && !model.recommended;
       if (model.languages) option.dataset.goyaLanguages = JSON.stringify(model.languages);
+      if (model.base) option.dataset.goyaBase = model.base;
       option.textContent = model.label + (model.recommended ? " (پیشنهادی)" : "") + (model.available ? "" : " — نصب نشده");
     }
     const isCurrentAvailable = data.models.some((model) => model.key === currentModel && (model.available || model.recommended));
@@ -892,20 +926,36 @@ async function refreshSystem() {
     if (installPrompt) installPrompt.hidden = availableCount > 0;
     speakerReview?.setReady(data.diarization_ready === true);
     syncModelSettings();
-    if (!batchId) {
+    if (!batchId || $("#workspaces").hidden) {
       document.body.classList.toggle("is-transcribing", uploading || Boolean(data.transcription_active));
       document.body.classList.toggle("is-shenava-transcribing", data.active_model === "shenava-koochik");
     }
-    if (!batchId || state === "loading") systemTimer = setTimeout(refreshSystem, 2200);
+    if ($("#history-card") || !batchId || state === "loading") systemTimer = setTimeout(refreshSystem, 2200);
   } catch {
-    if (!request.signal.aborted && !batchId) systemTimer = setTimeout(refreshSystem, 3500);
+    if (!request.signal.aborted) systemTimer = setTimeout(refreshSystem, 3500);
   }
 }
 window.addEventListener("models-changed", refreshSystem);
-refreshSystem();
 
 const historyCard = $("#history-card");
 const typingHistory = $("#direct-history-card");
+const historyPage = $("#history-page");
+const historySearch = $("#history-search");
+const historyFilter = $("#history-filter");
+function filterHistory() {
+  const query = (historySearch?.value || "").trim().toLocaleLowerCase().replace(/ي/g, "ی").replace(/ك/g, "ک");
+  const kind = historyFilter?.value || "all";
+  for (const row of historyPage?.querySelectorAll("#history-list > li, #direct-history-list > li") || []) {
+    row.hidden = (kind !== "all" && row.dataset.kind !== kind) || !row.textContent.toLocaleLowerCase().replace(/ي/g, "ی").replace(/ك/g, "ک").includes(query);
+  }
+  if (historyCard) historyCard.hidden = kind === "direct";
+  if (typingHistory) typingHistory.hidden = !["all", "direct"].includes(kind);
+}
+historySearch?.addEventListener("input", filterHistory);
+historyFilter?.addEventListener("change", filterHistory);
+window.showAvaNevisSection = workspaces.showSection;
+$("#open-history")?.addEventListener("click", () => window.showAvaNevisSection("history"));
+$("#open-conversion")?.addEventListener("click", () => window.showAvaNevisSection("conversion"));
 if (typingHistory) {
   const list = $("#direct-history-list");
   const status = $("#direct-history-status");
@@ -923,6 +973,7 @@ if (typingHistory) {
       if (request.signal.aborted) return;
       const entries = results.map(result => {
         const row = document.createElement("li");
+        row.dataset.kind = "direct";
         const item = document.createElement("details");
         item.className = "direct-history-output";
         const title = document.createElement("summary");
@@ -940,7 +991,7 @@ if (typingHistory) {
         download.hidden = true;
         const copy = document.createElement("button");
         copy.className = "text-button";
-        copy.textContent = "کپی متن";
+        copy.textContent = "کپی کل متن";
         copy.hidden = true;
         copy.onclick = async () => {
           try { await navigator.clipboard.writeText(output.textContent); copy.textContent = "کپی شد"; }
@@ -980,11 +1031,13 @@ if (typingHistory) {
       });
       for (const audio of list.querySelectorAll("audio")) audio.pause();
       list.replaceChildren(...entries);
+      filterHistory();
       status.textContent = entries.length ? "" : "هنوز ضبطی ذخیره نشده است.";
     } catch { if (!request.signal.aborted) status.textContent = "تاریخچه دریافت نشد."; }
   }
-  typingHistory.ontoggle = () => { if (typingHistory.open) loadTypingHistory(); };
-  window.addEventListener("history-changed", () => { if (typingHistory.open) loadTypingHistory(); });
+  typingHistory.ontoggle = () => { if (typingHistory.open && !historyPage.hidden) loadTypingHistory(); };
+  window.addEventListener("history-changed", () => { if (typingHistory.open && !historyPage.hidden) loadTypingHistory(); });
+  window.addEventListener("history-view-open", () => { if (typingHistory.open) loadTypingHistory(); });
   window.addEventListener("typing-view-hidden", () => {
     for (const audio of list.querySelectorAll("audio")) audio.pause();
   });
@@ -1010,14 +1063,14 @@ if (historyCard) {
       for (const result of results) {
         const row = document.createElement("li");
         row.className = "queue-row";
+        row.dataset.kind = result.live_recording || result.original_name?.startsWith("ضبط زنده ") ? "live" : "file";
         const title = document.createElement("button");
         title.type = "button";
         title.className = "text-button history-title";
         title.dir = "auto";
         title.textContent = result.title || result.original_name;
         title.addEventListener("click", () => {
-          if (batchId && !queueRows.has(result.id)) navigateToBatch(null);
-          showResult({ ...result, has_partial_text: result.status !== "completed" }, true);
+          workspaces.openJob(result);
         });
         const info = document.createElement("small");
         const savedAt = result.history_saved_at ? dates.format(new Date(result.history_saved_at)) : "";
@@ -1045,22 +1098,24 @@ if (historyCard) {
             clearTimeout(transcriptEdits.get(result.id)?.timer);
             transcriptEdits.delete(result.id);
             speakerReview?.forget(result.id);
-            if (queueRows.has(result.id) && queueRows.size > 1) navigateToBatch(batchId);
-            else if (selectedResultId === result.id || queueRows.has(result.id)) navigateToBatch(null);
+            await workspaces.removedJob(result.id,result.batch_id);
             loadHistory();
           } catch {
             historyStatus.textContent = "حذف متن انجام نشد. دوباره تلاش کنید.";
           }
         });
-        row.append(entry, remove);
+        const glyph = $("#history-icons").content.querySelector('[data-kind="' + row.dataset.kind + '"]');
+        row.append(glyph.cloneNode(true), entry, remove);
         historyList.append(row);
       }
+      filterHistory();
     } catch {
       if (!request.signal.aborted) historyStatus.textContent = "تاریخچه دریافت نشد. دوباره بخش تاریخچه را باز کنید.";
     }
   }
-  historyCard.addEventListener("toggle", () => { if (historyCard.open) loadHistory(); });
-  window.addEventListener("history-changed", () => { if (historyCard.open) loadHistory(); });
+  historyCard.addEventListener("toggle", () => { if (historyCard.open && !historyPage.hidden) loadHistory(); });
+  window.addEventListener("history-changed", () => { if (historyCard.open && !historyPage.hidden) loadHistory(); });
+  window.addEventListener("history-view-open", () => { if (historyCard.open) loadHistory(); });
   elements.saveText.addEventListener("click", async () => {
     const result = displayedResult;
     if (!result || elements.saveText.disabled) return;
@@ -1090,9 +1145,10 @@ if (historyCard) {
       unloadMedia();
       const response = await fetch(`/api/batches/${id}`, { method: "DELETE" });
       if (!response.ok) throw new Error("حذف کامل نشد. دوباره تلاش کنید.");
-      try { localStorage.removeItem("whisper-last-batch"); } catch { /* storage is optional */ }
       elements.lastBatch.hidden = true;
-      navigateToBatch(null);
+      await workspaces.closeBatch(id);
+      refreshSystem();
+      workspaces.refreshArchive();
       if (historyCard.open) loadHistory();
     } catch (error) {
       pollBatch();
@@ -1106,6 +1162,30 @@ if (historyCard) {
   const exitButton = $("#exit-product");
   const exitYes = $("#exit-yes");
   const exitNo = $("#exit-no");
+  const native = window.chrome?.webview;
+  const desktopExit = native && $("#desktop-exit");
+  const desktopStatus = $("#desktop-exit-status");
+
+  function showExitChoice() {
+    if (!desktopExit || exitButton.disabled) return;
+    $("#desktop-mic-warning").hidden = !window.avaLive?.active;
+    desktopStatus.hidden = true;
+    if (!desktopExit.open) desktopExit.showModal();
+  }
+
+  function exitProgress(message) {
+    if (!desktopExit) return;
+    desktopStatus.textContent = message;
+    desktopStatus.hidden = false;
+  }
+
+  async function saveWorkspace() {
+    await Promise.all([...transcriptEdits.keys()].map(saveTranscript));
+    await speakerReview?.saveAll();
+    await savePendingTitle?.();
+    await workspaces.saved();
+  }
+  window.saveAvaWorkspace = saveWorkspace;
 
   function showProductMessage(message, confirmExit = false) {
     productMessage.textContent = message;
@@ -1116,23 +1196,42 @@ if (historyCard) {
 
   async function exitApp(confirmed) {
     if (exitButton.disabled) return;
+    if (!desktopExit && !confirmed && window.avaLive?.active) {
+      showProductMessage("ضبط را تمام کنیم و پس از ذخیره از برنامه خارج شویم؟", true);
+      return;
+    }
+    if (desktopExit && uploading) {
+      exitProgress("انتقال فایل به آوانویس تمام نشده است. پس از پایان انتقال خارج شوید یا در پس‌زمینه ادامه دهید.");
+      return;
+    }
     if (uploading && !confirmed) {
       showProductMessage("ارسال فایل‌ها هنوز در جریان است. از برنامه خارج می‌شوید؟", true);
       return;
     }
     exitButton.disabled = exitYes.disabled = true;
+    desktopExit?.querySelectorAll("button").forEach(button => { button.disabled = true; });
+    let closed = false;
     try {
-      await Promise.all([...transcriptEdits.keys()].map(saveTranscript));
-      await speakerReview?.saveAll();
-      const response = await fetch("/api/exit", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ confirmed }),
-      });
-      const info = await response.json();
-      if (!response.ok) {
+      exitProgress("در حال پایان ضبط و ذخیرهٔ تغییرات…");
+      await window.avaLive?.finishForExit();
+      await saveWorkspace();
+      for (let attempt = 0; ; attempt++) {
+        const response = await fetch("/api/exit", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirmed }),
+        });
+        const info = await response.json();
+        if (response.ok) break;
+        if (info.wait_for_save && attempt < 60) {
+          exitProgress(info.error);
+          await new Promise(resolve => setTimeout(resolve, 500));
+          continue;
+        }
+        if (desktopExit) throw new Error(info.error || "خروج انجام نشد. دوباره تلاش کنید.");
         showProductMessage(info.error || "خروج انجام نشد. دوباره تلاش کنید.", info.confirm_exit === true);
         return;
       }
+      closed = true;
       elements.drop.disabled = elements.submit.disabled = true;
       if (window.chrome?.webview) {
         window.chrome.webview.postMessage("close-avanevis");
@@ -1141,16 +1240,40 @@ if (historyCard) {
         showProductMessage("برنامه بسته شد. این زبانه را می‌توانید ببندید.");
       }
     } catch (error) {
-      showProductMessage(error.message || "ارتباط با برنامه برقرار نشد.");
+      const message = error.message || "ارتباط با برنامه برقرار نشد.";
+      if (desktopExit) exitProgress(message);
+      else showProductMessage(message);
     } finally {
-      exitButton.disabled = exitYes.disabled = false;
+      if (!closed) {
+        window.avaLive?.resume();
+        exitButton.disabled = exitYes.disabled = false;
+        desktopExit?.querySelectorAll("button").forEach(button => { button.disabled = false; });
+      }
     }
   }
 
-  exitButton.addEventListener("click", () => exitApp(false));
+  if (desktopExit) {
+    desktopExit.addEventListener("cancel", event => { if (exitButton.disabled) event.preventDefault(); });
+    $("#desktop-stay").onclick = () => desktopExit.close();
+    $("#desktop-hide").onclick = () => {
+      const picker = $("#direct-shortcut-dialog");
+      if (picker?.open) picker.close();
+      desktopExit.close();
+      native.postMessage("background-avanevis");
+    };
+    $("#desktop-quit").onclick = () => exitApp(true);
+    native.addEventListener("message", ({data}) => {
+      if (data?.action === "desktop-exit") showExitChoice();
+    });
+    native.postMessage("desktop-ready");
+  }
+  exitButton.addEventListener("click", () => desktopExit ? showExitChoice() : exitApp(false));
   exitYes.addEventListener("click", () => exitApp(true));
   exitNo.addEventListener("click", () => {
     showProductMessage("");
     exitButton.focus();
   });
 }
+
+workspaces.restoreAddress();
+refreshSystem();

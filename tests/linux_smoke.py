@@ -1,6 +1,7 @@
 """Verify an installed Unix desktop Pilot in an isolated profile."""
 
 import argparse
+import json
 import os
 import re
 import socket
@@ -96,7 +97,17 @@ def check_browser(address, token, sample, client, batch, job, *, mac_app=False):
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(f"{address}/open?key={token}")
             assert page.locator("#update-settings").get_attribute("data-platform") == ("macos" if mac_app else "linux")
-            assert page.locator("#work-modes").count() == 0
+            platform = "macos" if mac_app else "linux"
+            page.locator("#permissions-dialog").wait_for()
+            assert page.locator("#permissions-dialog").get_attribute("data-platform") == platform
+            page.locator("#permissions-probe").click()
+            page.wait_for_function("async () => (await (await fetch('/api/permissions')).json()).microphone === 'granted'")
+            page.locator("#permissions-done").click()
+            page.locator("#permissions-dialog").wait_for(state="hidden")
+            assert page.locator("#work-modes").is_visible()
+            assert page.locator("#open-history").bounding_box()["x"] > page.locator("#open-conversion").bounding_box()["x"]
+            assert not page.locator("#open-direct-typing").count()
+            assert page.locator("#setup-report").count() == page.locator("#update-pause").count() == 1
             page.goto(f"{address}/?batch={batch}&job={job}")
             page.locator("#view-conversation").click()
             page.locator("#speaker-rows").wait_for()
@@ -129,18 +140,64 @@ def check_browser(address, token, sample, client, batch, job, *, mac_app=False):
                     page.get_by_text("میکروفون در حالت توقف موقت است.").wait_for()
                     page.locator("#live-pause").click()
                 page.locator("#live-finish").click()
-                page.get_by_text("صدا و متن در تاریخچه ذخیره شدند.").wait_for(timeout=35000)
+                page.locator("#result-name-dialog").wait_for(timeout=35000)
+                title = f"ضبط آزمایشی {model}"
+                page.locator("#result-name-input").fill(title)
+                page.locator("#result-name-form button[type=submit]").click()
+                page.locator("#result-name-dialog").wait_for(state="hidden")
+                page.locator("#workspaces #result-card").wait_for()
                 history = request(client, "GET", "/api/history").json()
+                assert history[0]["title"] == title
                 assert history[0]["requested_model"] == model
                 recording = request(client, "GET", f"/api/jobs/{history[0]['id']}/media").content
                 assert recording.startswith(b"RIFF") and len(recording) > 32000
+                if model == GOOYA:
+                    page.locator("#open-conversion").click()
+                    page.locator("#open-live").click()
             assert not errors, errors
         finally:
             browser.close()
     print("Browser clipboard, package updater, live Gooya and Shiva, pause/resume and recorded WAV passed.", flush=True)
 
 
-def main(sample, mac_app=None):
+def check_secondary_browser(address, token, job, engine):
+    """Run on the actual OS with its installed HTTP service. Use no physical input devices."""
+    with sync_playwright() as playwright:
+        browser = getattr(playwright, engine).launch()
+        try:
+            page = browser.new_page(viewport={"width": 1040, "height": 730}, reduced_motion="reduce")
+            errors = []
+            page.on("pageerror", lambda exc: errors.append(type(exc).__name__))
+            page.goto(f"{address}/open?key={token}")
+            assert page.locator("html").get_attribute("dir") == "rtl"
+            page.locator("#open-history").click()
+            page.locator("#history-list .history-title").filter(has_text=re.compile("^آزمون$")).click()
+            page.wait_for_function("key => document.querySelector('#result-audio')?.src.endsWith('/'+key+'/media')", arg=job)
+            page.locator("#view-conversation").click()
+            page.locator("#speaker-rows").wait_for()
+            assert page.locator("#plain-downloads").is_visible()
+            assert page.locator("#conversation-downloads").is_visible()
+            page.locator("#open-conversion").click()
+            page.locator("[data-open-models]:visible").first.click()
+            page.locator("#settings-search").fill("تیره")
+            page.locator("#settings-search").press("Enter")
+            with page.expect_response(lambda r: r.url.endswith("/api/theme") and r.request.method == "POST") as saved:
+                page.locator('[data-theme-choice="dark"]').click()
+            assert saved.value.status == 200
+            page.locator('html[data-theme="dark"]').wait_for(state="attached")
+            page.keyboard.press("Escape")
+            page.locator("#models").wait_for(state="hidden")
+            page.set_viewport_size({"width": 390, "height": 790})
+            page.locator("#open-history").click()
+            page.locator("#history-page").wait_for()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+2")
+            assert not errors, errors
+            print(f"{engine} {browser.version} passed RTL history, media, conversation, settings and narrow layout.", flush=True)
+        finally:
+            browser.close()
+
+
+def main(sample, mac_app=None, browsers=()):
     with tempfile.TemporaryDirectory(prefix="avanevis-desktop-smoke-") as work, socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
         busy.listen()
@@ -163,6 +220,8 @@ def main(sample, mac_app=None):
                     assert client.get("/api/system").status_code == 403
                     assert client.get("/open", params={"key": "wrong"}).status_code == 403
                     request(client, "GET", "/open", params={"key": token})
+                    version = json.loads((Path(__file__).resolve().parents[1] / "release_notes.json").read_text("utf-8-sig"))["version"]
+                    assert request(client, "GET", "/api/system").json()["version"] == version
                     assert client.get("/api/system", headers={"Host": "invalid.local"}).status_code == 403
                     assert client.post("/api/live", headers={"Origin": "https://invalid.local"}).status_code == 403
                     assert client.get("/api/update").status_code == 200
@@ -173,7 +232,7 @@ def main(sample, mac_app=None):
                     prepare(client, DIARIZATION, "github")
                     batch, job = check_file(client, sample)
                     if mac_app:
-                        prepare(client, "shenava-rizeh-v1.6", "online")
+                        prepare(client, "shenava-rizeh-v1.6", "github")
                     result = request(client, "POST", "/api/reports/manual").json()
                     assert result["report"]["schema"] == 3 and result["online"], result
                     assert result["report"]["ram_mib"] > 0 and result["report"]["available_mib"] >= 0
@@ -187,6 +246,19 @@ def main(sample, mac_app=None):
                     assert saved.json() == result["report"] and "attachment" in saved.headers["content-disposition"]
                     assert client.get("/api/update/download").status_code == 409
                     check_browser(address, token, sample, client, batch, job, mac_app=bool(mac_app))
+                    for engine in browsers:
+                        request(client, "POST", "/api/theme", json={"theme": "light"})
+                        check_secondary_browser(address, token, job, engine)
+                    prepare(client, "tinyasr-fa", "online")
+                    request(client, "PUT", "/api/goya/base", json={"base": "tinyasr-fa"})
+                    second, persian = check_file(client, sample)
+                    assert request(client, "GET", f"/api/jobs/{persian}").json()["goya_package"] == "tinyasr-fa"
+                    assert request(client, "GET", f"/api/jobs/{job}").json()["goya_package"] == GOOYA
+                    request(client, "DELETE", f"/api/batches/{second}")
+                    assert client.get(f"/api/jobs/{persian}/media").status_code == 404
+                    assert request(client, "GET", f"/api/jobs/{persian}/download/md").content.strip()
+                    assert request(client, "GET", f"/api/jobs/{job}/media").content == sample.read_bytes()
+                    print("Both Persian models, independent queues, media deletion and history retention passed.", flush=True)
                     request(client, "POST", "/api/exit")
                 assert launcher.wait(timeout=15) == 0
                 assert not endpoint.exists()
@@ -209,5 +281,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sample", type=Path)
     parser.add_argument("--mac-app", type=Path)
+    parser.add_argument("--browser", choices=("webkit", "firefox"), action="append", default=[])
     options = parser.parse_args()
-    main(options.sample.resolve(), options.mac_app.resolve() if options.mac_app else None)
+    main(options.sample.resolve(), options.mac_app.resolve() if options.mac_app else None, options.browser)

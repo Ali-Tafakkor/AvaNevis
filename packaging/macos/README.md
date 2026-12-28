@@ -1,8 +1,14 @@
-# آوانویس آزمایشی برای macOS
+# آوانویس ۳٫۰٫۰ برای macOS
+
+برای به‌روزرسانی مستقیم از نسخهٔ ۲٫۰٫۱، نام Pilot و محل نگهداری تاریخچه، تنظیمات و مدل‌ها حفظ شده‌اند. ابتدا از برنامه خارج شوید. برای نصب نسخهٔ تازه، پوشهٔ داده‌ها را پاک نکنید.
+
+در «تنظیمات ← ظاهر برنامه» از میان حالت‌های «خودکار»، «روشن» و «تیره» انتخاب کنید. در حالت خودکار، برنامه از ترجیح رنگی اعلام‌شده توسط مرورگر پیروی می‌کند. برای پیدا کردن یک گزینه، نام آن را در «جست‌وجو در تنظیمات» بنویسید.
 
 بستهٔ `arm64` برای Apple Silicon و بستهٔ `x86_64` برای Intel است. حداقل نسخهٔ هدف macOS ۱۴ (Sonoma) است. فایل DMG را باز کنید و **AvaNevis Pilot.app** را به Applications بکشید. رابط فارسی در مرورگر پیش‌فرض باز می‌شود. از دکمهٔ «خروج» در رابط برای بستن پردازشگر استفاده کنید.
 
-مدل‌ها از «تنظیمات» دریافت می‌شوند. پس از آماده‌شدن مدل، تبدیل روی همان مک اجرا می‌شود. برای ضبط زنده با گویا یا شنوا، دسترسی میکروفون را در مرورگر تأیید کنید. داده‌ها، مدل‌ها، گزارش‌ها و تنظیمات در `~/Library/Application Support/AvaNevis Pilot` ذخیره می‌شوند.
+پس از اتمام ضبط زنده، برای صدا و متن نام مشترک انتخاب کنید. هر صف و ضبط در «فایل‌های باز» زبانه جداگانه دارد. بستن زبانه به پردازش و فایل‌های ذخیره‌شده آسیبی نمی‌زند. برای باز کردن دوباره فایل یا صف به «تاریخچه» بروید.
+
+مدل‌ها از «تنظیمات» دریافت می‌شوند. پس از آماده‌شدن مدل، تبدیل روی همان مک اجرا می‌شود. برای ضبط زنده با گویا یا شنوا ریزه، دسترسی میکروفون را در مرورگر تأیید کنید. داده‌ها، مدل‌ها، گزارش‌ها و تنظیمات در `~/Library/Application Support/AvaNevis Pilot` ذخیره می‌شوند.
 
 مدل‌ها از گیت‌هاب یا هاگینگ‌فیس، بسته به مدل، دریافت و پیش از نصب بررسی می‌شوند. بستهٔ تفکیک گویندگان را از تنظیمات بگیرید و برای فایل فارسی با گویا فعال کنید. در «پشتیبانی» می‌توانید گزارش فنی را پیش‌نمایش، ذخیره یا با تأیید خودتان ارسال کنید و نظر بفرستید.
 
@@ -14,7 +20,7 @@
 
 ```bash
 python3.13 -m venv .venv-macos
-.venv-macos/bin/python -m pip install packaging Pillow
+.venv-macos/bin/python -m pip install packaging Pillow httpx==0.28.1
 .venv-macos/bin/python packaging/macos/build.py --output dist/macos-pilot
 ```
 
@@ -22,4 +28,4 @@ python3.13 -m venv .venv-macos
 
 برای توزیع عمومی با تأیید Gatekeeper، نسخهٔ انتشار به گواهی Developer ID، امضای متناسب و notarization نیاز دارد. [راهنمای بسته‌بندی](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution) · [راهنمای notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
-[انتشار macOS](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/macos-v2.0.1) · [سورس متناظر](https://github.com/Ali-Tafakkor/AvaNevis/tree/macos-v2.0.1)
+[انتشار macOS](https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/tag/macos-v3.0.0) · [سورس متناظر](https://github.com/Ali-Tafakkor/AvaNevis/tree/macos-v3.0.0)

@@ -77,14 +77,25 @@ internal static class Launcher
         catch (Exception error)
         {
             NoteFault(root, "desktop_error");
-            try { File.AppendAllText(Path.Combine(root, "launcher.log"), error.ToString() + Environment.NewLine); }
-            catch (IOException) { }
+            LogFailure(root, error);
             if (!noBrowser)
                 MessageBox.Show("برنامه باز نشد. یک‌بار دیگر تلاش کنید. اگر مشکل ادامه داشت، پوشهٔ زیر را برای یافتن گزارش اجرا باز کنید:\n\n" + root,
                     "AvaNevis", MessageBoxButtons.OK, MessageBoxIcon.Error,
                     MessageBoxDefaultButton.Button1, MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign);
             return 1;
         }
+    }
+
+    internal static void LogFailure(string root, Exception error)
+    {
+        // A navigation error can contain a session URL or a path into the user's profile.
+        try
+        {
+            File.AppendAllText(Path.Combine(root, "launcher.log"), String.Format(
+                "{0:o} {1} 0x{2:X8}{3}", DateTime.UtcNow, error.GetType().Name, error.HResult, Environment.NewLine));
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static bool UpdateInProgress(string root)
@@ -186,7 +197,8 @@ internal static class Launcher
             Uri address;
             if (lines.Length != 2 || !Uri.TryCreate(lines[0], UriKind.Absolute, out address) ||
                 address.Scheme != "http" || address.Host != "127.0.0.1" || address.AbsolutePath != "/" ||
-                lines[1].Length != 64)
+                address.UserInfo.Length != 0 || address.Query.Length != 0 || address.Fragment.Length != 0 ||
+                !System.Text.RegularExpressions.Regex.IsMatch(lines[1], "^[a-f0-9]{64}$"))
                 return null;
             var request = (HttpWebRequest)WebRequest.Create(new Uri(address, "/api/health"));
             request.Proxy = null;

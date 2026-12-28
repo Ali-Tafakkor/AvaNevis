@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from desktop_download import InvalidDownload, retry, transfer
 
 import httpx
 
@@ -94,43 +94,63 @@ def candidate(release: dict, current: str, pilot: bool, *, mac_arch: str | None 
     return None
 
 
-def download_update(client: httpx.Client, item: dict, destination: Path, cancelled: threading.Event, progress) -> None:
+def partial_identity(item):
+    return {key: item[key] for key in ("name", "size", "sha256", "version")}
+
+
+def saved_bytes(destination, item):
     partial = destination.with_suffix(".part")
-    url = item["url"]
+    if read_json(partial.with_suffix(".part.json")) != partial_identity(item):
+        return 0
     try:
-        for _ in range(5):
-            parsed = urlsplit(url)
-            if (parsed.scheme != "https" or parsed.hostname not in HOSTS or parsed.port not in (None, 443)
-                    or parsed.username or parsed.password):
-                raise UpdateError("نشانی دریافت فایل به‌روزرسانی معتبر نیست.")
-            with client.stream("GET", url, follow_redirects=False) as response:
-                if response.status_code in {301, 302, 303, 307, 308}:
-                    url = urljoin(url, response.headers.get("Location", ""))
-                    continue
-                response.raise_for_status()
-                digest = hashlib.sha256()
-                received = 0
-                with partial.open("wb") as write:
-                    for block in response.iter_bytes(256 * 1024):
-                        if cancelled.is_set():
-                            raise UpdateError("دریافت به‌روزرسانی لغو شد.")
-                        received += len(block)
-                        if received > item["size"]:
-                            raise UpdateError("اندازهٔ فایل دریافتی با انتشار مطابقت ندارد.")
-                        digest.update(block)
-                        write.write(block)
-                        progress(received)
-                    write.flush()
-                    os.fsync(write.fileno())
-                if cancelled.is_set():
-                    raise UpdateError("دریافت به‌روزرسانی لغو شد.")
-                if received != item["size"] or digest.hexdigest() != item["sha256"]:
-                    raise UpdateError("بررسی اندازه یا چک‌سام فایل به‌روزرسانی ناموفق بود.")
-                partial.replace(destination)
-                return
-        raise UpdateError("گیت‌هاب مسیر قابل‌استفاده‌ای برای دریافت فایل نداد.")
+        size = partial.stat().st_size
+        return size if 0 < size <= item["size"] else 0
+    except OSError:
+        return 0
+
+
+def discard_partial(destination):
+    partial = destination.with_suffix(".part")
+    partial.unlink(missing_ok=True)
+    partial.with_suffix(".part.json").unlink(missing_ok=True)
+
+
+def download_update(client: httpx.Client, item: dict, destination: Path, cancelled: threading.Event,
+                    progress, *, paused=None, on_retry=None, lock=None) -> None:
+    partial = destination.with_suffix(".part")
+    marker = partial.with_suffix(".part.json")
+
+    def check():
+        if cancelled.is_set():
+            raise UpdateError("دریافت به‌روزرسانی لغو شد.")
+        if paused is not None and paused.is_set():
+            raise UpdateError("دریافت به‌روزرسانی متوقف شد.")
+
+    try:
+        check()
+        offset = saved_bytes(destination, item)
+        if not offset:
+            discard_partial(destination)
+            write_json(marker, partial_identity(item))
+        if offset != item["size"]:
+            transfer(client, item["url"], partial, item["size"], progress, check,
+                     hosts=HOSTS, on_retry=on_retry)
+        check()
+        with partial.open("rb") as stream:
+            valid = (os.fstat(stream.fileno()).st_size == item["size"]
+                     and hashlib.file_digest(stream, "sha256").hexdigest() == item["sha256"])
+        if not valid:
+            discard_partial(destination)
+            raise UpdateError("فایل با نسخهٔ رسمی مطابقت نداشت و کنار گذاشته شد. دوباره دریافت کنید.")
+        with lock or threading.Lock():
+            check()
+            partial.replace(destination)
+            marker.unlink(missing_ok=True)
+    except InvalidDownload as exc:
+        raise UpdateError(str(exc)) from exc
     finally:
-        partial.unlink(missing_ok=True)
+        if cancelled.is_set():
+            discard_partial(destination)
 
 
 class ReleaseUpdate:
@@ -149,13 +169,13 @@ class ReleaseUpdate:
         self.changes = installed_changes(install, version)
         self.lock = threading.RLock()
         self.cancelled = threading.Event()
+        self.paused = threading.Event()
         self.item: dict | None = None
         self.state = "idle"
         self.message = ""
         self.received = 0
         self.result = ""
         try:
-            self.setup.with_suffix(".part").unlink(missing_ok=True)
             code = (self.folder / "result.txt").read_text(encoding="ascii").strip()
             self.result = STATUS.get(code, "")
             (self.folder / "result.txt").unlink(missing_ok=True)
@@ -196,13 +216,14 @@ class ReleaseUpdate:
         with self.lock:
             return {"state": self.state, "message": self.message, "result": self.result,
                     "received": self.received, "current": self.version,
+                    "stopping": self.state == "downloading" and (self.cancelled.is_set() or self.paused.is_set()),
                     **({key: self.item[key] for key in ("version", "size", "notes")} if self.item else {})}
 
     def check(self) -> None:
         with self.lock:
             if self.state in {"checking", "downloading", "installing"}:
                 raise UpdateError("یک عملیات به‌روزرسانی در جریان است.")
-            self.state, self.message, self.item = "checking", "", None
+            self.state, self.message, self.item, self.received = "checking", "", None, 0
         threading.Thread(target=self._check, name="update-check", daemon=True).start()
 
     def _check(self) -> None:
@@ -210,7 +231,12 @@ class ReleaseUpdate:
             with httpx.Client(timeout=12, follow_redirects=False, headers={"Accept": "application/vnd.github+json",
                                                                          "User-Agent": "AvaNevis-Updater"}) as client:
                 url = f"{API}?per_page=20" if self.pilot else f"{API}/latest"
-                response = client.get(url)
+                def load_metadata():
+                    response = client.get(url)
+                    if response.status_code != 404 or self.pilot:
+                        response.raise_for_status()
+                    return response
+                response = retry(load_metadata, on_retry=self._retry_notice)
                 if response.status_code == 404 and not self.pilot:
                     releases = []
                 else:
@@ -221,46 +247,84 @@ class ReleaseUpdate:
                                                linux_arch=self.linux_arch))]
             with self.lock:
                 self.item = max(items, key=lambda item: version_tuple(item["version"])) if items else None
-                self.state = "available" if self.item else "current"
-                self.message = "" if self.item else "نسخهٔ جدیدِ قابل نصب برای این نسخه پیدا نشد."
-        except (httpx.HTTPError, ValueError, TypeError, AttributeError) as error:
+                self.received = saved_bytes(self.setup, self.item) if self.item else 0
+                self.state = ("paused" if self.received else "available") if self.item else "current"
+                self.message = ("دانلود ناتمام نسخهٔ جدید قابل ادامه است." if self.received else
+                                "" if self.item else "نسخهٔ جدیدِ قابل نصب برای این نسخه پیدا نشد.")
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError, AttributeError, OSError) as error:
             with self.lock:
                 self.state, self.message = "error", "بررسی انتشارهای گیت‌هاب ممکن نشد. بعداً دوباره تلاش کنید."
             self.report("failed", "update", error if isinstance(error, httpx.HTTPError) else "invalid_package")
 
+    def _retry_notice(self, number, limit):
+        with self.lock:
+            self.message = f"پاسخ کامل دریافت نشد. تلاش دوبارهٔ خودکار {number} از {limit}…"
+
+    def control(self, action):
+        with self.lock:
+            if self.state == "downloading":
+                if action == "pause":
+                    self.paused.set()
+                else:
+                    self.cancelled.set()
+                self.message = "در حال توقف دریافت…"
+            elif action == "cancel" and self.item and self.state in {"paused", "error"}:
+                discard_partial(self.setup)
+                self.received = 0
+                self.message = ""
+                self.state = "available"
+                self.report("cancelled", "transfer")
+            else:
+                raise UpdateError("دریافت فعالی برای این درخواست وجود ندارد.")
+
     def start_download(self) -> None:
         with self.lock:
-            if not self.item or self.state not in {"available", "error", "ready"}:
+            if not self.item or self.state not in {"available", "error", "ready", "paused"}:
                 raise UpdateError("ابتدا وجود نسخهٔ جدید را بررسی کنید.")
-            self.state, self.message, self.received = "downloading", "", 0
+            self.state, self.message = "downloading", ""
+            self.received = saved_bytes(self.setup, self.item)
             self.cancelled.clear()
+            self.paused.clear()
             item = self.item.copy()
-        self.report("started", "transfer")
+        self.report("resumed" if self.received else "started", "transfer")
         threading.Thread(target=self._download, args=(item,), name="update-download", daemon=True).start()
 
     def _download(self, item: dict) -> None:
         lack_space = False
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
-            if shutil.disk_usage(self.folder).free < item["size"] + 64 * MIB:
+            if shutil.disk_usage(self.folder).free < item["size"] - saved_bytes(self.setup, item) + 64 * MIB:
                 lack_space = True
                 raise UpdateError("برای دریافت نصب‌کننده فضای دیسک کافی نیست.")
-            with httpx.Client(timeout=httpx.Timeout(45, connect=10), headers={"User-Agent": "AvaNevis-Updater"}) as client:
-                download_update(client, item, self.setup, self.cancelled, self._progress)
+            with httpx.Client(timeout=httpx.Timeout(15, connect=10), headers={"User-Agent": "AvaNevis-Updater"}) as client:
+                download_update(client, item, self.setup, self.cancelled, self._progress,
+                                paused=self.paused, on_retry=self._retry_notice, lock=self.lock)
             with self.lock:
-                self.state = "ready"
+                self.state, self.message, self.received = "ready", "", item["size"]
             self.report("completed", "transfer")
-        except (UpdateError, OSError, httpx.HTTPError) as error:
-            cancelled = self.cancelled.is_set()
+        except (UpdateError, OSError, httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
             with self.lock:
-                self.state = "available" if cancelled else "error"
-                self.message = str(error) if isinstance(error, UpdateError) else "دریافت نصب‌کننده کامل نشد. دوباره تلاش کنید."
-            self.report("cancelled" if cancelled else "failed", "transfer",
-                        None if cancelled else "disk_full" if lack_space else error)
+                cancelled = self.cancelled.is_set()
+                paused = self.paused.is_set() and not cancelled
+                self.received = saved_bytes(self.setup, item)
+                self.state = "available" if cancelled else "paused" if paused else "error"
+                if paused:
+                    self.message = "دانلود متوقف شد. هر زمان خواستید آن را ادامه دهید."
+                elif isinstance(error, UpdateError):
+                    self.message = str(error)
+                elif isinstance(error, OSError):
+                    self.message = "ذخیرهٔ فایل انجام نشد. فضای آزاد و دسترسی به پوشهٔ برنامه را بررسی کنید."
+                else:
+                    self.message = "ارتباط برقرار نشد. بعداً دوباره تلاش کنید یا گزارش فنی را بررسی کنید."
+            self.report("cancelled" if cancelled else "paused" if paused else "failed", "transfer",
+                        None if cancelled or paused else "disk_full" if lack_space else
+                        "invalid_package" if isinstance(error, UpdateError) else error)
 
     def _progress(self, received: int) -> None:
         with self.lock:
             self.received = received
+            if not self.cancelled.is_set() and not self.paused.is_set():
+                self.message = ""
 
 
 class PackageUpdate(ReleaseUpdate):
@@ -299,6 +363,7 @@ class PackageUpdate(ReleaseUpdate):
                 if package is not None:
                     package.close()
                 self.state = "error"
+                self.received = 0
                 self.message = "بستهٔ نصب در دسترس نیست یا سالم نیست. دوباره دریافتش کنید."
                 self.report("failed", "verify", "invalid_package")
                 raise UpdateError(self.message) from error

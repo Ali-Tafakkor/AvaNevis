@@ -31,8 +31,8 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 import diarization
 from model_setup import (
-    CATALOG, DIARIZATION_PACKAGE, DOWNLOAD_SOURCES, GITHUB_RELEASE, ModelSetup, SetupError,
-    diarization_package_ready,
+    CATALOG, DIARIZATION_PACKAGE, DOWNLOAD_SOURCES, ModelSetup, SetupError,
+    diarization_package_ready, valid_asset_size,
 )
 import runtime_support as runtime
 from windows_update import UpdateError, WindowsUpdate
@@ -52,9 +52,14 @@ DATA_DIR = USER_ROOT / "data"
 JOBS_DIR = DATA_DIR / "jobs"
 VIEW_FILE = DATA_DIR / "workspace.json"
 LOG_DIR = USER_ROOT / "logs"
-APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION", "2.0.1")
+APP_VERSION = os.environ.get("WHISPER_PRODUCT_VERSION") or runtime.read_json(BASE_DIR / "release_notes.json")["version"]
 FONT_PROFILE = USER_ROOT if PRODUCT_HOME else Path(os.environ.get("LOCALAPPDATA", BASE_DIR)) / "WhisperLocal"
-LAUNCH_TOKEN = os.environ.get("WHISPER_LAUNCH_TOKEN", "")
+# Only the engine authenticates browser requests. Native helpers it starts
+# (e.g. macOS hardware queries) must not inherit the launch credential.
+LAUNCH_TOKEN = os.environ.pop("WHISPER_LAUNCH_TOKEN", "")
+if PRODUCT_HOME and not LAUNCH_TOKEN.strip():
+    # Never silently downgrade a packaged launch to an unauthenticated dev server.
+    raise RuntimeError("The desktop launcher must supply a local session token.")
 local_address = ""
 NAVA_MODEL_KEY = "nava-ct2"
 GIVIA_MODEL_KEY = runtime.GIVIA_MODEL_KEY
@@ -63,6 +68,8 @@ SHENAVA_MODEL_KEY = runtime.SHENAVA_MODEL_KEY
 SHENAVA_RIZEH_PACKAGE = runtime.SHENAVA_RIZEH_PACKAGE
 TINYASR_MODEL_KEY = runtime.TINYASR_MODEL_KEY
 TINYASR_ARABIC_PACKAGE = runtime.TINYASR_ARABIC_PACKAGE
+TINYASR_PERSIAN_PACKAGE = runtime.TINYASR_PERSIAN_PACKAGE
+GOYA_BASES = (TINYASR_MODEL_KEY, TINYASR_PERSIAN_PACKAGE)
 GOYA_LANGUAGES = ("fa", "en", "ar")
 LEGACY_MODEL_KEY = "large-v3"
 LEGACY_MODEL_LABEL = "Faster-Whisper large-v3"
@@ -112,14 +119,17 @@ DEFAULT_MODEL_KEY = TINYASR_MODEL_KEY if PRODUCT_HOME else GIVIA_MODEL_KEY
 for directory in (JOBS_DIR, LOG_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_DIR / "server.log", encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
-)
+if PRODUCT_HOME:
+    runtime.configure_desktop_logging(LOG_DIR)
+else:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        handlers=[
+            logging.FileHandler(LOG_DIR / "server.log", encoding="utf-8"),
+            logging.StreamHandler(),
+        ],
+    )
 logger = logging.getLogger("local-whisper")
 logging.getLogger("fontTools").setLevel(logging.WARNING)
 logging.getLogger("fontTools.subset").setLevel(logging.WARNING)
@@ -231,6 +241,7 @@ def verify_model_load(path: Path, model: str) -> None:
 model_paths = {key: item["path"] for key, item in MODEL_SPECS.items()}
 if ISOLATE_INFERENCE:
     model_paths[TINYASR_ARABIC_PACKAGE] = MODELS_DIR / TINYASR_ARABIC_PACKAGE
+    model_paths[TINYASR_PERSIAN_PACKAGE] = MODELS_DIR / TINYASR_PERSIAN_PACKAGE
     model_paths[GIVIA_V5_PACKAGE] = MODELS_DIR / GIVIA_V5_PACKAGE
 if RIZEH_PRODUCT:
     model_paths[SHENAVA_RIZEH_PACKAGE] = MODELS_DIR / SHENAVA_RIZEH_PACKAGE
@@ -274,6 +285,13 @@ def local_response_headers(response):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; "
+            "form-action 'self'; script-src 'self'; connect-src 'self'; worker-src 'self'; "
+            "img-src 'self' data:; style-src 'self' 'unsafe-inline'"
+        )
         response.headers["Permissions-Policy"] = "microphone=(self), camera=()"
     return response
 
@@ -362,6 +380,14 @@ def remember_view(**view: str) -> None:
         raise
 
 
+def remember_accepted_job(**view: str) -> None:
+    """The job is already durable and scheduled. A view error must not invite duplicate uploads."""
+    try:
+        remember_view(**view)
+    except OSError:
+        pass  # The batch is still accessible from the history and its own address.
+
+
 def job_file(job_id: str) -> Path:
     return JOBS_DIR / job_id / "job.json"
 
@@ -385,7 +411,7 @@ def mark_history(job: dict[str, Any]) -> None:
 
 def public_job(job: dict[str, Any]) -> dict[str, Any]:
     hidden = JOB_RUNTIME_FIELDS | {"upload_path", "edited_text", "words", "conversation",
-                                   "duration_samples", "conversation_plain", "diarization_copy"}
+                                   "duration_samples", "conversation_plain", "diarization_copy", "decode_retry"}
     result = {key: value for key, value in job.items() if key not in hidden}
     if job_has_result(job):
         result["transcript"] = result_text(job)
@@ -414,8 +440,12 @@ def remove_upload(path: Path) -> None:
         logger.warning("Could not remove temporary upload %s", path)
 
 
-def goya_package_for(language: str) -> str:
-    return TINYASR_ARABIC_PACKAGE if language == "ar" else TINYASR_MODEL_KEY
+def goya_package_for(language: str, base=None) -> str:
+    if language == "ar":
+        return TINYASR_ARABIC_PACKAGE
+    if language == "en":
+        return TINYASR_MODEL_KEY
+    return base if base in GOYA_BASES else goya_base()
 
 
 def supports_diarization(model, language):
@@ -423,10 +453,15 @@ def supports_diarization(model, language):
 
 
 def diarization_eligible(job):
-    return (job["status"] == "completed" and not job.get("live_input")
-            and not job.get("live_recording") and not job.get("direct_application")
-            and not job.get("original_name", "").startswith("ضبط زنده ")
-            and supports_diarization(job.get("requested_model"), job.get("requested_language") or "fa"))
+    if job["status"] != "completed" or job.get("direct_application"):
+        return False
+    model = job.get("requested_model")
+    if job.get("live_recording") or job.get("live_input"):
+        # Live engines do not return word timestamps. A confirmed, separate
+        # Persian Goya pass can supply them without changing this recording.
+        return (DIARIZATION_PRODUCT and model in runtime.LIVE_MODELS
+                and (job.get("requested_language") or job.get("detected_language")) == "fa")
+    return supports_diarization(model, job.get("requested_language") or "fa")
 
 
 def diarization_ready():
@@ -445,15 +480,35 @@ def finish_diarization_cancel(job_id):
 
 def catalog_files_ready(path: Path, package: str) -> bool:
     try:
-        return all((path / name).stat().st_size == size and (path / name).is_file()
+        return all(valid_asset_size(package, name, (path / name).stat().st_size, size) and (path / name).is_file()
                    for name, (size, _) in CATALOG[package]["files"].items())
     except OSError:
         return False
 
 
+def goya_base_ready(base):
+    path = model_paths.get(base)
+    return path is not None and catalog_files_ready(path, base)
+
+
+def goya_base():
+    saved = runtime.read_json(USER_ROOT / "goya-base.json")
+    pending = saved.get("pending")
+    if pending in GOYA_BASES and goya_base_ready(pending):
+        return pending
+    base = saved.get("base")
+    return base if base in GOYA_BASES else TINYASR_MODEL_KEY
+
+
+def goya_base_state():
+    saved = runtime.read_json(USER_ROOT / "goya-base.json")
+    base = goya_base()
+    return {"base": base, "pending": saved.get("pending") if saved.get("pending") in GOYA_BASES and saved.get("pending") != base else None,
+            "ready": {key: goya_base_ready(key) for key in GOYA_BASES}}
+
+
 def goya_languages_ready() -> dict[str, bool]:
-    persian_english = catalog_files_ready(Path(MODEL_SPECS[TINYASR_MODEL_KEY]["path"]), TINYASR_MODEL_KEY)
-    return {"fa": persian_english, "en": persian_english,
+    return {"fa": goya_base_ready(goya_base()), "en": goya_base_ready(TINYASR_MODEL_KEY),
             "ar": catalog_files_ready(model_setup.paths[TINYASR_ARABIC_PACKAGE], TINYASR_ARABIC_PACKAGE)}
 
 
@@ -501,7 +556,7 @@ def public_model_specs() -> list[dict[str, Any]]:
             "forced_language": spec["forced_language"],
             "available": model_is_available(key),
             "recommended": key == TINYASR_MODEL_KEY,
-            **({"languages": goya_languages_ready()} if key == TINYASR_MODEL_KEY else {}),
+            **({"languages": goya_languages_ready(), "base": goya_base()} if key == TINYASR_MODEL_KEY else {}),
             **({"package": GIVIA_V5_PACKAGE, "package_ready": v5_ready}
                if key == GIVIA_MODEL_KEY and GIVIA_V5_PACKAGE in model_paths else {}),
             **({"package": SHENAVA_RIZEH_PACKAGE, "package_ready": shenava_rizeh_ready()}
@@ -518,6 +573,8 @@ def job_model_label(job: dict[str, Any]) -> str:
     if model_key in {runtime.TARANEH_MODEL_KEY, runtime.NEMOTRON_MODEL_KEY} and model_key not in MODEL_SPECS:
         return "مدل آزمایشی"
     if model_key in runtime.TINYASR_MODELS and model_key in MODEL_SPECS:
+        if model_key == TINYASR_MODEL_KEY and job.get("goya_package") == TINYASR_PERSIAN_PACKAGE:
+            return "گویا (فارسی جدید)"
         return MODEL_SPECS[model_key]["label"]
     return str(
         job.get("model_label")
@@ -532,14 +589,20 @@ def checkpoint_file(job_id: str) -> Path:
 def saved_segments(job_id: str) -> list[dict]:
     result = []
     try:
-        with checkpoint_file(job_id).open(encoding="utf-8") as stream:
+        # A crash can split a multi-byte character. Decode per record so that
+        # a torn final write cannot invalidate the previous lines in the buffer.
+        with checkpoint_file(job_id).open("rb") as stream:
             for line in stream:
                 try:
-                    item = json.loads(line)
+                    item = json.loads(line.decode("utf-8"))
                 except ValueError:
                     break
-                if isinstance(item, dict) and all(key in item for key in ("start", "end", "text")):
-                    result.append(item)
+                if (not isinstance(item, dict) or not isinstance(item.get("text"), str)
+                        or any(type(item.get(field)) not in (int, float)
+                               or not 0 <= item[field] < math.inf for field in ("start", "end"))
+                        or item["end"] < item["start"]):
+                    break
+                result.append(item)
     except OSError:
         pass
     return result
@@ -560,6 +623,9 @@ def load_saved_jobs() -> None:
     for path in JOBS_DIR.glob("*/job.json"):
         try:
             job = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(job, dict) or job.get("id") != path.parent.name:
+                # Never apply the contents of a misplaced job to a different directory.
+                continue
             previous = job.copy()
             if job.get("status") in ACTIVE_JOB_STATUSES:
                 if PRODUCT_HOME:
@@ -585,10 +651,14 @@ def load_saved_jobs() -> None:
             job["requested_model"] = model_key
             job["model_label"] = job_model_label(job)
             mark_history(job)
-            if job != previous:
-                persist_job(job)
-            if PRODUCT_HOME and job["status"] not in ACTIVE_JOB_STATUSES:
-                remove_upload(checkpoint_file(job["id"]))
+            try:
+                if job != previous:
+                    persist_job(job)
+                if PRODUCT_HOME and job["status"] not in ACTIVE_JOB_STATUSES:
+                    remove_upload(checkpoint_file(job["id"]))
+            except OSError:
+                # A read-only drive should not hide existing history or drop the checkpoint.
+                logger.exception("Could not restore job from %s", path)
             job["cancel_event"] = threading.Event()
             jobs[job["id"]] = job
         except Exception:
@@ -603,7 +673,7 @@ def update_job(job_id: str, *, processing: bool = False, **changes: Any) -> dict
         updated = dict(job, **changes, updated_at=utc_now())
         mark_history(updated)
         if (PRODUCT_HOME and job["status"] != "completed" and updated["status"] == "completed"
-                and updated.get("history_saved_at") and not job.get("live_input")):
+                and updated.get("history_saved_at") and not updated.get("direct_application")):
             updated["history_title_pending"] = True
         persist_job(updated)
         job.update(updated)
@@ -936,6 +1006,8 @@ def report_guidance(report: dict) -> str:
     if code == "model_error":
         return "وضعیت مدل را در تنظیمات بررسی کنید و در صورت نیاز، با مدل نصب‌شدهٔ دیگر آزمون کنید."
     if code in {"webview_error", "desktop_error"}:
+        if MACOS_PRODUCT or LINUX_PRODUCT:
+            return "صفحهٔ آوانویس را در مرورگر به‌روز دوباره باز کنید. اگر مشکل تکرار شد گزارش فنی را بررسی کنید."
         return "آوانویس را دوباره باز کنید. در صورت تکرار، Microsoft Edge WebView2 Runtime را بررسی کنید."
     if code == "low_memory" or report.get("min_available_mib", 1024) < 500:
         return "حافظهٔ در دسترس پایین بوده است. برنامه‌های سنگین را ببندید و دوباره تلاش کنید."
@@ -954,13 +1026,19 @@ def run_isolated_transcription(job_id: str) -> None:
         live = job.get("live_input")
         collected = []
         job["pending_segments"] = collected
+    recovering_audio = False
     capture_words = not live and supports_diarization(model, requested_language)
     words = []
     hardware = runtime.resources(USER_ROOT)
-    goya = runtime.goya_profile(USER_ROOT, hardware) if model == TINYASR_MODEL_KEY else None
-    language = requested_language if goya and requested_language in GOYA_LANGUAGES else "fa"
+    language = requested_language if model == TINYASR_MODEL_KEY and requested_language in GOYA_LANGUAGES else "fa"
+    chosen_base = job.get("goya_package", TINYASR_MODEL_KEY)
+    if chosen_base not in GOYA_BASES:
+        chosen_base = TINYASR_MODEL_KEY
+    goya = runtime.goya_profile(USER_ROOT, hardware, goya_package_for(language, chosen_base)) if model == TINYASR_MODEL_KEY else None
     threads = goya["threads"]["effective"] if goya else runtime.effective_threads(USER_ROOT, hardware)
     package = model
+    if goya and language == "fa":
+        package = chosen_base
     if model == GIVIA_MODEL_KEY and givia_v5_ready():
         package = GIVIA_V5_PACKAGE
     if model == SHENAVA_MODEL_KEY and shenava_rizeh_ready():
@@ -1047,6 +1125,8 @@ def run_isolated_transcription(job_id: str) -> None:
             payload = {"action": "live" if live else "convert", "model": package,
                        "model_path": str(model_paths[package]), "media": str(media),
                        "threads": threads, "device": "cpu"}
+            if not live and job.get("decode_retry"):
+                payload["decode_threads"] = 1
             if capture_words:
                 payload["capture_words"] = True
             if goya:
@@ -1093,6 +1173,9 @@ def run_isolated_transcription(job_id: str) -> None:
                 elif kind == "phase":
                     phase = event["phase"]
                     trace.change_phase(phase)
+                elif kind == "recovery":
+                    recovering_audio = True
+                    update_job(job_id, processing=True, stage="بازیابی بخش‌های خواندنی فایل صوتی", eta_seconds=None)
                 elif kind == "metrics":
                     trace.metrics(**{key: value for key, value in event.items() if key != "kind"})
                 elif kind == "loaded":
@@ -1181,16 +1264,28 @@ def run_isolated_transcription(job_id: str) -> None:
             trace.finish_attempt("failed", failure=code,
                                  location=error.location if isinstance(error, runtime.WorkerFailure) else None,
                                  exit_code=exit_code)
+            context.update(duration_seconds=int(duration), processed_seconds=int(processed))
             reports.record(code, phase, {**context, "backend": backend,
                                        "audio_ms": round(duration * 1000), "processed_ms": round(processed * 1000)},
                            exit_code)
             if live and live.preview:
                 collected.append(live.preview)
-            if code == "media_error" and not collected:
+            if code == "media_error" and not collected and not PRODUCT_HOME:
                 update_job(job_id, status="failed", stage="خطا", error=fault_message(code), eta_seconds=None, finished_at=utc_now())
                 remove_upload(media)
             else:
-                update_job(job_id, **interrupted_result(job, collected, fault_message(code)))
+                result = interrupted_result(job, collected, fault_message(code))
+                if code == "media_error" and not live:
+                    # Preserve the input even when the first audio window failed.
+                    # A retry decodes with one thread but keeps the inference settings.
+                    result["decode_retry"] = True
+                    result["processed_seconds"] = max(result["processed_seconds"], round(processed, 2))
+                    if duration:
+                        result["duration_seconds"] = round(duration, 2)
+                    if recovering_audio and collected:
+                        result["error"] += " متن بازیابی‌شده ممکن است بخش‌هایی جاافتاده و زمان‌بندی تقریبی داشته باشد."
+                    result["error"] += " فایل اولیه برای تلاش دوباره حفظ شد."
+                update_job(job_id, **result)
         terminal = True
     finally:
         with jobs_lock:
@@ -1230,13 +1325,27 @@ def run_diarization(job_id):
     try:
         with jobs_lock:
             update_job(job_id, processing=True, diarization=diarization_state("running", "تفکیک گویندگان"))
+        limit = job.get("speaker_limit", 0)
+        if limit == 1:
+            conversation = diarization.single_speaker(job["words"])
+            with jobs_lock:
+                if stop.is_set():
+                    raise JobCancelled()
+                update_job(job_id, processing=True, conversation=conversation,
+                           diarization=diarization_state("completed", "متن تک‌گوینده آماده است", progress=100,
+                                                         elapsed_seconds=round(time.monotonic()-started, 3), finished_at=utc_now()),
+                           edit_revision=job.get("edit_revision", 0) + 1)
+            return
         if not diarization_ready():
             raise runtime.WorkerFailure("model_error", phase)
         threads = min(4, runtime.effective_threads(USER_ROOT))
         payload = {"action": "diarize", "model": DIARIZATION_PACKAGE,
+                   "speaker_limit": limit,
                    "model_path": str(model_paths[DIARIZATION_PACKAGE]), "media": str(job_media(job)),
                    "job_path": str(job_file(job_id)), "threads": threads,
                    "duration_samples": job.get("duration_samples")}
+        if job.get("decode_retry"):
+            payload["decode_threads"] = 1
         result = None
         for event in runtime.worker_events(payload, stop, timeout=180):
             kind = event["kind"]
@@ -1290,6 +1399,26 @@ def run_jobs(job_ids: list[str]) -> None:
             run_diarization(job_id)
         except Exception:
             logger.exception("Unexpected error while processing queued job %s", job_id)
+            # A second I/O error while saving an interrupted result must not
+            # leave a phantom active job blocking recordings, updates and exit.
+            with jobs_lock:
+                job = jobs.get(job_id)
+                if PRODUCT_HOME and job and job_is_active(job):
+                    if job["status"] == "completed":
+                        job["diarization"] = diarization_state(
+                            "interrupted", "تفکیک متوقف شد",
+                            error="ذخیرهٔ گفت‌وگو انجام نشد. متن اصلی در دسترس است.")
+                    else:
+                        parts = saved_segments(job_id) or job.get("pending_segments", [])
+                        job.update(interrupted_result(
+                            job, parts, "پردازش متوقف شد. فضای آزاد و دسترسی نوشتن را بررسی کنید. "
+                                        "پیش از تلاش دوباره، از متن آماده‌شده یک نسخه بگیرید."))
+                        if live := job.get("live_input"):
+                            live.finished.set()
+                    try:
+                        persist_job(job)
+                    except OSError:
+                        pass  # Keep the original media and checkpoint for next startup.
             if reports:
                 reports.record("unexpected_error", "transcribe")
 
@@ -1375,9 +1504,13 @@ def docx_for(job: dict[str, Any], view="plain") -> bytes:
     for text in transcript_paragraphs(job, view):
         paragraph = ET.SubElement(body, "w:p")
         options = ET.SubElement(paragraph, "w:pPr")
-        ET.SubElement(options, "w:bidi")
+        # Preserve the Persian document layout, including mixed paragraphs.
+        # Explicitly English recordings use the reading order of their language.
+        rtl = job.get("requested_language") != "en" or is_rtl(text)
+        if rtl:
+            ET.SubElement(options, "w:bidi")
         ET.SubElement(options, "w:spacing", {"w:after": "120"})
-        ET.SubElement(options, "w:jc", {"w:val": "right"})
+        ET.SubElement(options, "w:jc", {"w:val": "right" if rtl else "left"})
         run = ET.SubElement(paragraph, "w:r")
         properties = ET.SubElement(run, "w:rPr")
         ET.SubElement(properties, "w:rFonts", {
@@ -1454,11 +1587,11 @@ def index():
         version=APP_VERSION,
         cpu_thread_limit=runtime.thread_limit(hardware) if hardware else 0,
         cpu_thread_choice=runtime.configured_threads(USER_ROOT, hardware) if hardware else 0,
-        goya_profile=runtime.goya_profile(USER_ROOT, hardware) if hardware else {},
+        goya_profile=runtime.goya_profile(USER_ROOT, hardware, goya_base()) if hardware else {},
+        goya_base_state=goya_base_state() if PRODUCT_HOME else {},
+        permissions=runtime.read_json(USER_ROOT / "permissions.json") if PRODUCT_HOME else {},
         gpu_compute=bool(hardware) and runtime.has_gpu_package(),
-        compute_mode=runtime.compute_mode(USER_ROOT) if hardware else "auto",
         catalog=model_setup.catalog() if PRODUCT_HOME else {},
-        github_model_release=GITHUB_RELEASE,
         live_models=[model for model in models if model["key"] in live_model_keys()],
         goya_live=TINYASR_MODEL_KEY in live_model_keys(),
         nemotron_model_key=runtime.NEMOTRON_MODEL_KEY,
@@ -1467,6 +1600,7 @@ def index():
         has_iransans=interface_font() is not None,
         visual_quality=visual_quality,
         wave_mode=runtime.wave_mode(USER_ROOT) if PRODUCT_HOME else "auto",
+        theme_mode=appearance_mode(),
     )
 
 
@@ -1528,8 +1662,11 @@ def save_compute_mode():
         abort(404)
     payload = request.get_json(silent=True)
     compute = payload.get("compute") if isinstance(payload, dict) else None
-    if compute not in runtime.COMPUTE_MODES:
+    if compute not in runtime.COMPUTE_MODES + runtime.LEGACY_COMPUTE_MODES:
         return jsonify(error="روش پردازش انتخاب‌شده معتبر نیست."), 400
+    # Older cached clients can still submit a setting, but the only effective
+    # product policy is automatic. Do not disturb thread/appearance settings.
+    compute = "auto"
     try:
         with jobs_lock:
             path = USER_ROOT / "performance.json"
@@ -1554,11 +1691,83 @@ def goya_hardware():
             return jsonify(error="تنظیم گویا با منابع فعلی دستگاه سازگار نیست."), 400
         try:
             with jobs_lock:
-                path = USER_ROOT / "goya-performance.json"
+                path = USER_ROOT / ("goya-persian-performance.json" if goya_base() == TINYASR_PERSIAN_PACKAGE else "goya-performance.json")
                 runtime.write_json(path, {**runtime.read_json(path), **changes})
         except OSError:
             return jsonify(error="تنظیم ذخیره نشد. دوباره تلاش کنید."), 503
-    return jsonify(runtime.goya_profile(USER_ROOT, system))
+    return jsonify(runtime.goya_profile(USER_ROOT, system, goya_base()))
+
+
+@app.route("/api/goya/base", methods=["GET", "PUT"])
+def select_goya_base():
+    if not PRODUCT_HOME:
+        abort(404)
+    if request.method == "GET":
+        return jsonify(goya_base_state())
+    payload = request.get_json(silent=True)
+    base = payload.get("base") if isinstance(payload, dict) else None
+    if base not in GOYA_BASES:
+        return jsonify(error="مدل پایهٔ گویا معتبر نیست."), 400
+    try:
+        with jobs_lock:
+            if stopping or uploads_active or model_setup.status()["state"] == "working" or any(job_is_active(job) for job in jobs.values()):
+                return jsonify(error="پس از پایان پردازش یا دانلود مدل، دوباره تلاش کنید."), 409
+            ready = goya_base_ready(base)
+            if not ready:
+                model_setup.start(base, "online")
+            runtime.write_json(USER_ROOT / "goya-base.json", {"base": base if ready else goya_base(), "pending": None if ready else base})
+    except (OSError, SetupError) as error:
+        return jsonify(error=str(error) if isinstance(error, SetupError) else "تنظیم ذخیره نشد."), 400
+    return jsonify(goya_base_state()), 200 if ready else 202
+
+
+@app.route("/api/permissions", methods=["GET", "PUT"])
+def setup_permissions():
+    if not PRODUCT_HOME:
+        abort(404)
+    path = USER_ROOT / "permissions.json"
+    if request.method == "PUT":
+        payload = request.get_json(silent=True)
+        state = payload.get("microphone") if isinstance(payload, dict) else None
+        if state not in ("granted", "denied", "unknown") or type(payload.get("reviewed")) is not bool:
+            abort(400)
+        try:
+            with jobs_lock:
+                saved = runtime.read_json(path)
+                saved["microphone"] = state
+                if payload["reviewed"]:
+                    saved["version"] = APP_VERSION
+                runtime.write_json(path, saved)
+        except OSError:
+            return jsonify(error="ثبت وضعیت دسترسی انجام نشد."), 503
+    return jsonify(runtime.read_json(path))
+
+
+THEME_MODES = ("auto", "dark", "light")
+
+
+def appearance_mode():
+    if not PRODUCT_HOME:
+        return "auto"
+    value = runtime.read_json(USER_ROOT / "appearance.json").get("theme")
+    return value if value in THEME_MODES else "auto"
+
+
+@app.post("/api/theme")
+def save_theme():
+    if not PRODUCT_HOME:
+        abort(404)
+    payload = request.get_json(silent=True)
+    theme = payload.get("theme") if isinstance(payload, dict) else None
+    if theme not in THEME_MODES:
+        return jsonify(error="حالت نمایش معتبر نیست."), 400
+    try:
+        with jobs_lock:
+            path = USER_ROOT / "appearance.json"
+            runtime.write_json(path, {**runtime.read_json(path), "theme": theme})
+    except OSError:
+        return jsonify(error="تنظیم ظاهر ذخیره نشد."), 500
+    return jsonify(theme=theme)
 
 
 @app.put("/api/hardware/wave")
@@ -1595,8 +1804,8 @@ def product_update():
             updater.check()
         elif action == "download" and payload.get("confirmed") is True:
             updater.start_download()
-        elif action == "cancel":
-            updater.cancelled.set()
+        elif action in ("pause", "cancel"):
+            updater.control(action)
         elif action == "install" and WINDOWS_PRODUCT and payload.get("confirmed") is True:
             with jobs_lock:
                 if stopping or uploads_active or model_setup.status()["state"] == "working" or any(
@@ -1612,7 +1821,7 @@ def product_update():
     except UpdateError as error:
         return jsonify(error=str(error)), 409
     except OSError:
-        return jsonify(error="ثبت مشاهدهٔ تازه‌های نسخه انجام نشد."), 503
+        return jsonify(error="دسترسی به فایل‌های به‌روزرسانی ممکن نشد. فضای ذخیره‌سازی را بررسی کنید."), 503
     return jsonify(updater.public()), 202
 
 
@@ -1676,6 +1885,8 @@ def review_report(report_id):
 def manual_report():
     if not reports:
         abort(404)
+    # Reuse the preview's capabilities check before freezing the manual report.
+    reports.online()
     context = {"threads": runtime.effective_threads(USER_ROOT)}
     setup = model_setup.status()
     if setup["state"] == "working":
@@ -1699,7 +1910,7 @@ def download_report(report_id):
         abort(404)
     return send_file(BytesIO(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")),
                      mimetype="application/json", as_attachment=True,
-                     download_name=f'AvaNevis-report-{report["id"]}.json')
+                     download_name=f'AvaNevis-report-{reports.desktop_platform or "desktop"}-{report["id"]}.json')
 
 
 @app.post("/api/reports/client-fault")
@@ -1839,8 +2050,15 @@ def control_model_setup():
             return jsonify(error="پس از پایان پردازش فایل‌ها دانلود را ادامه دهید."), 409
         try:
             model_setup.control(action, request.args.get("key"))
+            if action == "cancel":
+                path = USER_ROOT / "goya-base.json"
+                saved = runtime.read_json(path)
+                if saved.get("pending") == request.args.get("key"):
+                    runtime.write_json(path, {"base": goya_base(), "pending": None})
         except SetupError as exc:
             return jsonify(error=str(exc)), 409
+        except OSError:
+            return jsonify(error="وضعیت انتخاب مدل ذخیره نشد."), 503
     return jsonify(model_setup.status())
 
 
@@ -1855,7 +2073,17 @@ def select_workspace():
     batch = payload.get("batch")
     with jobs_lock:
         job = jobs.get(job_id) if isinstance(job_id, str) else None
-        if stopping or not job or (batch is not None and batch != job.get("batch_id")):
+        if stopping:
+            abort(409)
+        if job_id is None and "job" in payload and "batch" in payload:
+            if batch is None:
+                remember_view()
+            elif isinstance(batch, str) and batch and any(item.get("batch_id") == batch for item in jobs.values()):
+                remember_view(batch=batch)
+            else:
+                abort(409)
+            return "", 204
+        if not job or (batch is not None and batch != job.get("batch_id")):
             abort(409)
         view = {"job": job_id}
         if batch:
@@ -1877,23 +2105,35 @@ def exit_product():
         active = [job for job in jobs.values() if job_is_active(job)]
         setup = model_setup.status()
         setting_up = setup["state"] == "working"
-        if not confirmed and (active or setting_up):
+        downloading = bool(updater and updater.public()["state"] == "downloading")
+        if uploads_active:
+            return jsonify(error="انتقال فایل در جریان است. پس از پایان آن خارج شوید."), 409
+        if any(job.get("live_input") for job in active):
+            return jsonify(wait_for_save=True, error="ضبط هنوز به پایان نرسیده است. پس از ذخیرهٔ صدا دوباره تلاش کنید."), 409
+        if not confirmed and (active or setting_up or downloading):
             message = (
                 "تبدیل در جریان است و متن آماده‌شده در تاریخچه ذخیره می‌شود. از برنامه خارج می‌شوید؟"
-                if active else "آماده‌سازی مدل هنوز در جریان است. از برنامه خارج می‌شوید؟"
+                if active else "دریافت یا آماده‌سازی هنوز در جریان است. از برنامه خارج می‌شوید؟"
             )
             return jsonify(confirm_exit=True, error=message), 409
+        if setting_up and setup["source"] in DOWNLOAD_SOURCES and not setup.get("stopping"):
+            try:
+                model_setup.control("pause", setup["key"])
+            except SetupError:
+                pass  # It may already have moved on to verification or installation.
+        if downloading:
+            try:
+                updater.control("pause")
+            except UpdateError:
+                pass
+        if setting_up or downloading:
+            return jsonify(wait_for_save=True, error="در حال توقف دریافت یا تکمیل نصب. تا پایان ذخیره، برنامه باز می‌ماند."), 409
         for job in active:
             job["cancel_event"].set()
             if job["status"] == "completed":
                 finish_diarization_cancel(job["id"])
             else:
                 finish_cancelled_job(job["id"])
-        if setting_up and setup["source"] in DOWNLOAD_SOURCES:
-            try:
-                model_setup.control("pause", setup["key"])
-            except SetupError:
-                pass  # The download may have finished while processing the request.
         remember_view()
         stopping = True
         if ISOLATE_INFERENCE:
@@ -1903,9 +2143,10 @@ def exit_product():
 
 
 def history_metadata(job):
-    fields = ("id", "original_name", "created_at", "history_saved_at", "model_label", "status",
-              "requested_model", "transcription_seconds", "duration_seconds", "direct_application")
+    fields = ("id", "batch_id", "original_name", "created_at", "history_saved_at", "model_label", "status",
+              "requested_model", "transcription_seconds", "duration_seconds", "direct_application", "live_recording")
     return {**{field: job.get(field) for field in fields},
+            **({"has_text": bool(result_text(job).strip())} if job.get("live_recording") else {}),
             "title": job.get("history_title") or job["original_name"]}
 
 
@@ -2012,8 +2253,13 @@ def remove_from_batch(job: dict[str, Any]) -> bool:
     for field in ("batch_id", "batch_index", "upload_path"):
         archived.pop(field, None)
     try:
-        job_media(job).unlink(missing_ok=True)
         persist_job(archived)
+        try:
+            job_media(job).unlink(missing_ok=True)
+        except OSError:
+            # Playback can still hold an open file handle on Windows.
+            persist_job(job)
+            raise
     except OSError:
         logger.exception("Could not archive transcript for job %s", job["id"])
         return False
@@ -2040,6 +2286,7 @@ def queued_job(original_name: str, upload_path: Path, requested_language: str,
         "file_size": file_size,
         "requested_language": requested_language,
         "requested_model": requested_model,
+        **({"goya_package": goya_package_for(requested_language)} if requested_model == TINYASR_MODEL_KEY else {}),
         "model_label": ("جیوا v5" if requested_model == GIVIA_MODEL_KEY and givia_v5_ready()
                         else MODEL_SPECS[requested_model]["label"]),
         "status": "queued",
@@ -2103,7 +2350,6 @@ def start_live_capture():
             return jsonify(error=fault_message("disk_full")), 507
         job_id = uuid.uuid4().hex
         media = JOBS_DIR / job_id / "input.wav"
-        media.parent.mkdir()
         name = datetime.now().strftime("ضبط زنده %Y-%m-%d %H-%M-%S.wav")
         job = queued_job(name, media, language, model, 0)
         job["live_recording"] = True
@@ -2112,7 +2358,15 @@ def start_live_capture():
             job["history_title"] = destination
         buffered_start = bool(destination) or LINUX_PRODUCT or MACOS_PRODUCT
         job["live_input"] = runtime.LiveAudio(buffer_before_load=buffered_start)
-        persist_job(job)
+        try:
+            media.parent.mkdir()
+            persist_job(job)
+        except OSError as error:
+            full = runtime.fault_code(error, "capture") == "disk_full"
+            record_activity("live", "rejected", "capture", model=model,
+                            error="disk_full" if full else "capture_error")
+            return jsonify(error=fault_message("disk_full") if full else
+                           "ذخیرهٔ ضبط ممکن نیست. دسترسی نوشتن در پوشهٔ برنامه را بررسی کنید."), 507 if full else 500
         jobs[job_id] = job
         record_activity("live", "started", "capture", model=model)
         executor.submit(run_jobs, [job_id])
@@ -2148,6 +2402,8 @@ def live_capture_status(job_id):
         parts = job.get("pending_segments", job["segments"]) if active else job["segments"]
         offset = max(0, request.args.get("from", 0, type=int))
         return jsonify(status=job["status"], text=[part["text"] for part in parts[offset:]],
+                       saved=bool(job.get("history_saved_at")),
+                       pending_title=history_metadata(job) if job.get("history_title_pending") else None,
                        preview=live.preview["text"] if active and live.preview else "",
                        device=job.get("inference_device"),
                        recorded_seconds=live.received / 32000, error=job["error"])
@@ -2174,6 +2430,16 @@ def receive_live_chunk(job_id, index):
             return jsonify(error="مدل گویا هنوز آمادهٔ ضبط نیست."), 409
         if job["status"] not in ACTIVE_JOB_STATUSES or live.finished.is_set() or index != live.next_index:
             return jsonify(error="این ضبط دیگر صدا دریافت نمی‌کند."), 409
+        if not live.received or live.received % runtime.MIB + len(packet) >= runtime.MIB:
+            try:
+                free = shutil.disk_usage(JOBS_DIR).free
+            except OSError:
+                free = None
+            if free is not None and free < 16 * runtime.MIB + len(packet):
+                live.finished.set()
+                record_activity("live", "interrupted", "stream", model=job["requested_model"],
+                                error="disk_full", recorded_ms=live.received // 32)
+                return jsonify(error="فضای ذخیره‌سازی کم است. ضبط متوقف شد تا بخش دریافت‌شده ذخیره شود."), 507
         if live.received + len(packet) > runtime.LIVE_MAX_BYTES:
             live.finished.set()
             record_activity("live", "interrupted", "stream", model=job["requested_model"],
@@ -2210,6 +2476,9 @@ def queue_uploads(uploads: list[FileStorage], batch_id: str | None = None) -> li
 
     requested_language = request.form.get("language", "auto")
     speaker_option = request.form.get("diarization", "0")
+    speaker_limit = request.form.get("speaker_limit", "0")
+    if speaker_limit not in "012345678" or len(speaker_limit) != 1:
+        raise ValueError("تعداد گویندگان معتبر نیست.")
     if requested_language not in LANGUAGES:
         requested_language = "auto"
     requested_model = request.form.get("model", selected_default_model())
@@ -2220,7 +2489,7 @@ def queue_uploads(uploads: list[FileStorage], batch_id: str | None = None) -> li
     if speaker_option == "1":
         if not supports_diarization(requested_model, requested_language):
             raise ValueError("تفکیک گویندگان برای فایل فارسی با مدل گویا در دسترس است.")
-        if not diarization_ready():
+        if speaker_limit != "1" and not diarization_ready():
             raise ValueError("ابتدا بستهٔ تفکیک گویندگان را از تنظیمات نصب کنید.")
     if requested_model == TINYASR_MODEL_KEY:
         requested_language = requested_language if requested_language in GOYA_LANGUAGES else "fa"
@@ -2241,6 +2510,7 @@ def queue_uploads(uploads: list[FileStorage], batch_id: str | None = None) -> li
             job = queued_job(upload.filename, upload_path, requested_language, requested_model, upload_path.stat().st_size)
             if speaker_option == "1":
                 job["diarization_requested"] = True
+                job["speaker_limit"] = int(speaker_limit)
             if job["file_size"] == 0:
                 raise ValueError(f"فایل «{upload.filename}» خالی است.")
             if batch_id is not None:
@@ -2276,6 +2546,7 @@ def batch_response(batch_id: str, members: list[dict[str, Any]]) -> dict[str, An
     return {"id": batch_id, "pending_title": pending_result_title() if PRODUCT_HOME else None, "jobs": [
         {**{field: job[field] for field in fields},
          "history_saved_at": job.get("history_saved_at"),
+         "history_title": job.get("history_title"),
          "diarization": job.get("diarization"),
          "diarization_requested": job.get("diarization_requested", False),
          "has_partial_text": job["status"] in {"cancelled", "interrupted"} and job_has_result(job),
@@ -2294,7 +2565,7 @@ def create_job():
         return jsonify(error=str(exc)), 400
     with jobs_lock:
         if PRODUCT_HOME:
-            remember_view(job=job["id"])
+            remember_accepted_job(job=job["id"])
         return jsonify(public_job(job)), 202
 
 
@@ -2309,7 +2580,7 @@ def create_batch():
         return jsonify(error=str(exc)), 400
     with jobs_lock:
         if PRODUCT_HOME:
-            remember_view(batch=batch_id)
+            remember_accepted_job(batch=batch_id)
         return jsonify(batch_response(batch_id, members)), 202
 
 
@@ -2321,6 +2592,26 @@ def disk_space_response():
             reports.record("disk_full", "request")
             return jsonify(error=fault_message("disk_full")), 507
     return None
+
+
+@app.get("/api/batches")
+def batch_archive():
+    """Reopen queues independently of the current editor. Never return media paths or text."""
+    if not PRODUCT_HOME:
+        abort(404)
+    with jobs_lock:
+        grouped = {}
+        for job in jobs.values():
+            if batch := job.get("batch_id"):
+                grouped.setdefault(batch, []).append(job)
+        rows = []
+        for batch, members in grouped.items():
+            first = min(members, key=lambda job: job.get("batch_index", 0))
+            rows.append(dict(id=batch, title=first.get("history_title") or first["original_name"],
+                             created_at=first.get("created_at") or "", count=len(members),
+                             active=sum(job_is_active(job) for job in members),
+                             done=sum(job["status"] == "completed" for job in members)))
+    return jsonify(sorted(rows, key=lambda item: item["created_at"], reverse=True))
 
 
 @app.get("/api/batches/<batch_id>")
@@ -2344,32 +2635,52 @@ def retry_job(job_id):
         if job["status"] != "interrupted" or not job_media(job).is_file():
             return jsonify(error="فایل اولیه برای تلاش دوباره در دسترس نیست."), 409
         model = job.get("requested_model")
-        if model not in MODEL_SPECS or not model_is_available(model, job.get("requested_language")):
+        language = job.get("requested_language")
+        if model == TINYASR_MODEL_KEY and language == "fa":
+            available = goya_base_ready(goya_package_for(language, job.get("goya_package", TINYASR_MODEL_KEY)))
+        else:
+            available = model in MODEL_SPECS and model_is_available(model, language)
+        if not available:
             return jsonify(error="ابتدا مدل این فایل را آماده کنید."), 409
-        if stopping or model_setup.status()["state"] == "working":
+        if stopping or model_setup.status()["state"] == "working" or any(
+                item.get("live_input") and job_is_active(item) for item in jobs.values()):
             return jsonify(error="پس از آماده شدن برنامه دوباره تلاش کنید."), 409
-        if job_has_result(job):
-            history_id = uuid.uuid5(uuid.UUID(job_id), job["finished_at"]).hex
-            archive = {key: value for key, value in job.items()
-                       if key not in JOB_RUNTIME_FIELDS | {"batch_id", "batch_index", "upload_path"}}
-            archive.update(id=history_id, status="cancelled")
-            job_file(history_id).parent.mkdir(exist_ok=True)
-            persist_job(archive)
-            archive["cancel_event"] = threading.Event()
-            jobs[history_id] = archive
-        remove_upload(checkpoint_file(job_id))
-        job["cancel_event"] = threading.Event()
+        # A previous live stream owns an output WAV. A retry must *read* that
+        # WAV as a file, even if the user retries without restarting the app.
+        retry = {key: value for key, value in job.items() if key not in JOB_RUNTIME_FIELDS}
         batch = job.get("batch_id") or uuid.uuid4().hex
-        update_job(job_id, status="queued", stage="در صف پردازش", progress=3, error=None,
-                   processed_seconds=0, duration_seconds=None, eta_seconds=None, transcript="", segments=[],
-                   preview="", history_saved_at=None, started_at=None, finished_at=None, transcription_seconds=None,
-                   inference_device=None, inference_backend=None,
-                   history_title=None, history_title_pending=False,
-                   edited_text=None, edit_revision=job.get("edit_revision", 0) + 1,
-                   batch_id=batch, batch_index=job.get("batch_index", 0))
-        remember_view(batch=batch, job=job_id)
+        retry.update(status="queued", stage="در صف پردازش", progress=3, error=None,
+                     processed_seconds=0, duration_seconds=None, eta_seconds=None, transcript="", segments=[],
+                     preview="", history_saved_at=None, started_at=None, finished_at=None, transcription_seconds=None,
+                     inference_device=None, inference_backend=None, cancel_event=threading.Event(),
+                     history_title=job.get("direct_application"), history_title_pending=False,
+                     edited_text=None, edit_revision=job.get("edit_revision", 0) + 1, updated_at=utc_now(),
+                     batch_id=batch, batch_index=job.get("batch_index", 0))
+        archive = None
+        created = None
+        try:
+            retry["file_size"] = job_media(job).stat().st_size
+            if job_has_result(job):
+                history_id = uuid.uuid4().hex
+                archive = {key: value for key, value in job.items()
+                           if key not in JOB_RUNTIME_FIELDS | {"batch_id", "batch_index", "upload_path"}}
+                archive.update(id=history_id, status="cancelled", cancel_event=threading.Event())
+                folder = job_file(history_id).parent
+                folder.mkdir()
+                created = folder
+                persist_job(archive)
+            persist_job(retry)
+        except OSError:
+            if created is not None:
+                shutil.rmtree(created, ignore_errors=True)
+            return jsonify(error="شروع دوباره انجام نشد. فضای آزاد و دسترسی ذخیره را بررسی کنید."), 503
+        if archive:
+            jobs[history_id] = archive
+        jobs[job_id] = retry
+        remove_upload(checkpoint_file(job_id))
         executor.submit(run_jobs, [job_id])
-        return jsonify(public_job(job)), 202
+        remember_accepted_job(batch=batch, job=job_id)
+        return jsonify(public_job(retry)), 202
 
 
 @app.delete("/api/batches/<batch_id>")
@@ -2402,7 +2713,10 @@ def play_input(job_id: str):
         media = job_media(job)
         if not media.is_file():
             abort(404)
-        return send_file(media, download_name=Path(job["original_name"]).name,
+        name = Path(job["original_name"]).name
+        if job.get("live_recording") and not job.get("direct_application") and job.get("history_title"):
+            name = transcript_filename(job, media.suffix.lstrip("."))
+        return send_file(media, download_name=name,
                          as_attachment=request.args.get("download") == "1", conditional=True)
 
 
@@ -2450,7 +2764,11 @@ def edit_transcript(job_id: str):
 
 
 def conversation_response(job):
-    conversation = job["conversation"]
+    saved = job["conversation"]
+    conversation = {k: v for k, v in saved.items() if k not in {"undo_steps", "redo_steps"}}
+    conversation["can_undo"] = bool(saved.get("undo_steps", saved["merges"]))
+    conversation["can_redo"] = bool(saved.get("redo_steps"))
+    conversation["can_split"] = bool(job.get("words"))
     return jsonify(conversation=conversation, revision=job.get("edit_revision", 0), transcript=result_text(job),
                    plain_detached=isinstance(job.get("edited_text"), str)
                    and job["edited_text"] != diarization.conversation_plain(conversation))
@@ -2467,6 +2785,14 @@ def job_diarization(job_id):
         if not job or "conversation" not in job:
             abort(404)
         if request.method == "GET":
+            if "row_words" in request.args:
+                row = next((r for r in job["conversation"]["rows"] if r["id"] == request.args["row_words"]), None)
+                if not row or not job.get("words"):
+                    abort(404)
+                begin = row["word_start"]
+                return jsonify(revision=job.get("edit_revision", 0),
+                               words=[dict(text=w["text"], join=bool(w.get("join")))
+                                      for w in job["words"][begin:begin + row["word_count"]]])
             return conversation_response(job)
         request.max_content_length = 16 * 1024 * 1024
         data = request.get_json(silent=True)
@@ -2477,7 +2803,7 @@ def job_diarization(job_id):
             return jsonify(error="این گفت‌وگو در پنجرهٔ دیگری تغییر کرده است. پیش از بارگذاری دوباره، ویرایش خود را کپی کنید."), 409
         try:
             before = job["conversation"]
-            after = diarization.apply_edits(before, data.get("operation"), INVALID_DOCUMENT_CHARACTERS)
+            after = diarization.apply_edits(before, data.get("operation"), INVALID_DOCUMENT_CHARACTERS, job.get("words"))
         except ValueError as error:
             return jsonify(error=str(error)), 400
         if after == before:
@@ -2499,6 +2825,10 @@ def job_diarization(job_id):
 
 
 def request_diarization(job_id):
+    options = request.get_json(silent=True)
+    limit = options.get("speaker_limit", 0) if isinstance(options, dict) else 0
+    if type(limit) is not int or not 0 <= limit <= 8:
+        return jsonify(error="تعداد گویندگان معتبر نیست."), 400
     with jobs_lock:
         job = jobs.get(job_id)
         if not job:
@@ -2507,24 +2837,25 @@ def request_diarization(job_id):
             return jsonify(public_job(job)), 202
         if not diarization_eligible(job) or not job_media(job).is_file():
             return jsonify(error="فایل اولیهٔ فارسیِ تبدیل‌شده با گویا برای تفکیک در دسترس نیست."), 409
-        if not diarization_ready():
+        if limit != 1 and not diarization_ready():
             return jsonify(error="ابتدا بستهٔ تفکیک گویندگان را از تنظیمات نصب کنید."), 409
         if stopping or model_setup.status()["state"] == "working":
             return jsonify(error="پس از آماده شدن برنامه دوباره تلاش کنید."), 409
         if "words" not in job:
             if related := jobs.get(job.get("diarization_copy")):
                 return jsonify(public_job(related)), 202
-            options = request.get_json(silent=True)
             if not isinstance(options, dict) or options.get("retranscribe") is not True:
                 return jsonify(error="این نتیجه زمان کلمات ندارد. اجرای دوبارهٔ گویا را تأیید کنید."), 409
-            return queue_diarization_copy(job)
+            if job.get("live_recording") and not model_is_available(TINYASR_MODEL_KEY, "fa"):
+                return jsonify(error="برای تفکیک ضبط زنده، ابتدا بسته فارسی گویا را از تنظیمات مدل‌ها نصب کنید."), 409
+            return queue_diarization_copy(job, limit)
         job["cancel_event"] = threading.Event()
-        queued = update_job(job_id, diarization=diarization_state("queued", "در صف تفکیک گویندگان"))
+        queued = update_job(job_id, speaker_limit=limit, diarization=diarization_state("queued", "در صف تفکیک گویندگان"))
         executor.submit(run_diarization, job_id)
         return jsonify(queued), 202
 
 
-def queue_diarization_copy(job):
+def queue_diarization_copy(job, limit=0):
     original = job_media(job)
     media = JOBS_DIR / uuid.uuid4().hex / original.name
     try:
@@ -2534,7 +2865,7 @@ def queue_diarization_copy(job):
         except OSError:
             shutil.copyfile(original, media)
         copied = queued_job(job["original_name"], media, "fa", TINYASR_MODEL_KEY, original.stat().st_size)
-        copied.update(diarization_requested=True, batch_id=uuid.uuid4().hex, batch_index=0)
+        copied.update(diarization_requested=True, speaker_limit=limit, batch_id=uuid.uuid4().hex, batch_index=0)
         persist_job(copied)
         update_job(job["id"], diarization_copy=copied["id"])
     except OSError:

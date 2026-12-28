@@ -50,6 +50,15 @@ class AppTests(unittest.TestCase):
     def setUp(self) -> None:
         whisper_app.app.config.update(TESTING=True)
         self.client = whisper_app.app.test_client()
+        # Unit tests run in a clean source checkout without a multi-GB model
+        # download. Use disposable files for the development catalog probe.
+        models = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for key in ("nava-ct2", "givia-persian-turbo"):
+            directory = models / key
+            directory.mkdir()
+            for name in ("config.json", "model.bin", "tokenizer.json", "vocabulary.json"):
+                (directory / name).write_bytes(b"fixture")
+            self.enterContext(patch.dict(whisper_app.MODEL_SPECS[key], path=directory))
 
     def test_home_and_system_endpoints(self) -> None:
         home = self.client.get("/")

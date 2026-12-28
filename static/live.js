@@ -37,6 +37,32 @@
   const directButton = get("open-direct-typing");
   const directPreview = get("direct-live-preview");
   let initializing = null;
+  let leaving = false;
+
+  function publishCapture(session, state) {
+    if (!session.direct && native) native.postMessage({ action: "desktop-live", state });
+  }
+
+  // Exit waits for a terminal server result, including the final audio packet.
+  // Hiding the window never enters this path or requests microphone access.
+  window.avaLive = {
+    get active() { return Boolean(capture || initializing); },
+    async finishForExit() {
+      leaving = true;
+      if (initializing) initializing.controller.abort();
+      const session = capture;
+      if (!session) return;
+      const completed = new Promise(resolve => { session.exitFinished = resolve; });
+      if (session.mode !== "finishing") void stopCapture(session);
+      try {
+        const ok = await withDeadline(completed, 90000, "ذخیرهٔ ضبط هنوز تأیید نشده است. پس از پایان پردازش دوباره تلاش کنید.");
+        if (!ok) throw new Error("ذخیرهٔ کامل ضبط تأیید نشد. پیش از خروج، نتیجه را در تاریخچه بررسی کنید.");
+      } finally {
+        delete session.exitFinished;
+      }
+    },
+    resume() { leaving = false; },
+  };
 
   const bars = Array.from({ length: 40 }, () => meter.appendChild(document.createElement("i")));
 
@@ -80,14 +106,22 @@
   syncButton();
 
   async function request(path, options = {}) {
-    const response = await fetch(`/api/live${path}`, { cache: "no-store", signal: AbortSignal.timeout(8000), ...options });
-    if (!response.ok) {
-      const data = await response.json().catch(() => ({}));
-      const error = new Error(data.error || "ارتباط با بخش ضبط آوانویس برقرار نشد.");
-      error.status = response.status;
-      throw error;
+    // Not all browsers exposing AudioWorklet implement AbortSignal.timeout.
+    // Bound the entire request, including its response body.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await fetch(`/api/live${path}`, { cache: "no-store", ...options, signal: controller.signal });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        const error = new Error(data.error || "ارتباط با بخش ضبط آوانویس برقرار نشد.");
+        error.status = response.status;
+        throw error;
+      }
+      return response.status === 204 ? null : await response.json();
+    } finally {
+      clearTimeout(timer);
     }
-    return response.status === 204 ? null : response.json();
   }
 
   function recordDiagnostic(event, phase, error, httpStatus) {
@@ -104,16 +138,26 @@
     return "capture_error";
   }
 
-  function microphoneError(error) {
-    if (error.name === "NotAllowedError" || error.name === "SecurityError") return "دسترسی میکروفون داده نشد. مجوز میکروفون برنامه را بررسی کنید و دوباره تلاش کنید.";
+  const platform = get("permissions-dialog")?.dataset.platform;
+  function microphoneError(error = {}) {
+    if (error.name === "NotAllowedError" || error.name === "SecurityError") return window.microphoneGuidance?.(error) || "مجوز میکروفون را در سیستم و مرورگر بررسی کنید و دوباره تلاش کنید.";
     if (error.name === "NotFoundError" || error.name === "OverconstrainedError") return "میکروفون پیدا نشد. اتصال آن را بررسی کنید و دوباره انتخاب کنید.";
     if (error.name === "NotReadableError") return "میکروفون در دسترس نیست. آن را از برنامهٔ دیگر آزاد کنید یا میکروفون دیگری انتخاب کنید.";
     return error.message || "راه‌اندازی میکروفون ممکن نشد.";
   }
 
+  async function withDeadline(operation, ms, message) {
+    let timer;
+    try {
+      return await Promise.race([operation, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+
   async function listMicrophones() {
     const media = navigator.mediaDevices;
-    let probe;
+    let probe, expired = false;
     chooseDevice.hidden = true;
     selecting = true;
     liveModel.disabled = true;
@@ -126,8 +170,16 @@
         status.textContent = "دسترسی میکروفون در این پنجره در دسترس نیست.";
         return;
       }
-      probe = await media.getUserMedia({ audio: true });
-      const inputs = (await media.enumerateDevices()).filter((item) => item.kind === "audioinput" && item.deviceId);
+      probe = await withDeadline(media.getUserMedia({ audio: true }).then(stream => {
+        if (expired) stream.getTracks().forEach(track => track.stop());
+        return stream;
+      }), 20000, "پاسخ درخواست میکروفون نرسید. مجوز را بررسی کنید و دوباره تلاش کنید.");
+      const devices = await withDeadline(Promise.resolve().then(() => media.enumerateDevices()),
+        5000, "فهرست میکروفون‌ها در دسترس نیست.").catch(() => []);
+      const inputs = devices.filter((item) => item.kind === "audioinput" && item.deviceId);
+      if (!inputs.length && probe.getAudioTracks().some(track => track.readyState !== "ended")) {
+        inputs.push({ deviceId: "avanevis-default", label: "میکروفون پیش‌فرض سیستم" });
+      }
       const preferred = device.value;
       device.replaceChildren(...inputs.map((input, index) => new Option(input.label || `میکروفون ${digits.format(index + 1)}`, input.deviceId)));
       if (!inputs.length) {
@@ -144,6 +196,7 @@
       recordDiagnostic("failed", "permission", microphoneReason(error));
       status.textContent = microphoneError(error);
     } finally {
+      expired = true;
       probe?.getTracks().forEach((track) => track.stop());
       selecting = close.disabled = false;
       liveModel.disabled = false;
@@ -194,9 +247,20 @@
 
   function flush(session, command) {
     return new Promise((resolve) => {
-      const timer = setTimeout(resolve, 1500);
-      session.flushed = () => { clearTimeout(timer); resolve(); };
-      session.node.port.postMessage(command);
+      let timer;
+      const id = session.flushId = (session.flushId || 0) + 1;
+      const pending = session.flushes ||= new Map();
+      function settle(ok) {
+        clearTimeout(timer);
+        pending.delete(id);
+        resolve(ok);
+      }
+      pending.set(id, settle);
+      timer = setTimeout(() => settle(false), 1500);
+      // A detached AudioWorklet port can throw synchronously (for example
+      // after a device is disconnected). Finish with the packets already sent.
+      try { session.node.port.postMessage({ command, id }); }
+      catch { settle(false); }
     });
   }
 
@@ -231,12 +295,12 @@
     }).catch((error) => {
       recordDiagnostic("failed", "stream", error.status ? "http_status" : "network", error.status);
       session.sendError = error.message;
-      session.notice = error.status === 413 ? error.message : "دریافت صدا کامل نشد. بخش دریافت‌شده ذخیره می‌شود.";
+      session.notice = [413, 507].includes(error.status) ? error.message : "دریافت صدا کامل نشد. بخش دریافت‌شده ذخیره می‌شود.";
       stopCapture(session);
     }).finally(() => { session.queued -= 1; });
   }
 
-  function complete(session, state, message) {
+  function complete(session, state, message, saved = false, pendingTitle = null) {
     if (capture !== session) return;
     capture = null;
     clearTimeout(session.poll);
@@ -257,8 +321,18 @@
         : "ضبط پایان یافت.");
     }
     window.dispatchEvent(new Event("history-changed"));
+    publishCapture(session, "idle");
+    session.exitFinished?.(session.discard || (state === "completed" && saved && !session.sendError && !session.notice));
     if (session.direct) native.postMessage({ action: "direct-complete", run: session.direct,
       failed: state === "failed" || state === "interrupted" });
+    else if (!leaving && !session.discard && saved && (state === "completed" || state === "interrupted")) {
+      // Do not wait for a global system poll: another queue may own that poll.
+      // On full exit the pending title stays on disk until the next launch.
+      window.dispatchEvent(new CustomEvent("ava-live-result", {
+        detail: { id: session.id, status: state, pending_title: pendingTitle,
+          has_partial_text: state === "interrupted", notice: message || session.notice || "" },
+      }));
+    }
   }
 
   async function poll(session) {
@@ -284,7 +358,7 @@
         engine.hidden = !engine.textContent;
       }
       if (!["queued", "loading_model", "transcribing"].includes(data.status)) {
-        complete(session, data.status, data.error);
+        complete(session, data.status, data.error, data.saved === true, data.pending_title);
         return;
       }
       session.failures = 0;
@@ -303,17 +377,23 @@
   async function stopCapture(session, discard = false) {
     if (!session || capture !== session || session.mode === "finishing") return;
     session.mode = "finishing";
+    publishCapture(session, "finishing");
     session.discard = discard;
     pause.disabled = finish.disabled = cancel.disabled = true;
     status.textContent = discard ? "در حال لغو ضبط…" : "در حال تمام‌کردن ضبط و ذخیرهٔ نتیجه…";
     signal.textContent = "";
     animateCapture(session, false);
+    let drained = true;
     if (session.direct) {
       native.postMessage({ action: "direct-finishing", run: session.direct });
-      const drained = discard ? null : flush(session, "stop");
+      const pendingFlush = discard ? null : flush(session, "stop");
       session.stream.getTracks().forEach(track => track.stop());
-      await drained;
-    } else if (!discard) await flush(session, "stop");
+      if (pendingFlush) drained = await pendingFlush;
+    } else if (!discard) drained = await flush(session, "stop");
+    if (!drained) {
+      recordDiagnostic("interrupted", "stream", "capture_error");
+      session.notice = "دریافت بخش پایانی صدا تأیید نشد. صدا و متن دریافت‌شده ذخیره می‌شوند.";
+    }
     releaseAudio(session);
     if (!discard) await session.sending;
     for (let attempt = 0; attempt < 3 && capture === session; attempt += 1) {
@@ -335,6 +415,9 @@
     open.setAttribute("aria-expanded", "true");
     card.scrollIntoView({ block: "nearest" });
     if (!opening || selecting || capture || start.disabled) return;
+    confirmed.textContent = preview.textContent = signal.textContent = "";
+    text.hidden = engine.hidden = true;
+    get("live-time").textContent = "۰:۰۰";
     if (pilot) {
       chooseModel.hidden = false;
       liveModel.value = "";
@@ -373,38 +456,39 @@
     throw new Error("مدل برای ضبط آماده نشد. دوباره تلاش کنید.");
   }
 
-  async function prepareAudio(preparation, direct, bufferedStart) {
-    const context = preparation.context = new AudioContext({ sampleRate: 16000 });
-    if (context.sampleRate !== 16000 || !context.audioWorklet) throw new Error("این پنجره از ضبط ۱۶ کیلوهرتزی پشتیبانی نمی‌کند.");
+  function beginAudio(preparation) {
+    // Resume during the original click, before a local request can consume user activation.
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio || !navigator.mediaDevices?.getUserMedia) throw new Error("این مرورگر از ضبط زنده پشتیبانی نمی‌کند.");
+    try {
+      preparation.context = platform === "macos" ? new Audio() : new Audio({ sampleRate: 16000 });
+    } catch { preparation.context = new Audio(); }
+    const context = preparation.context;
+    if (!context.audioWorklet || !(context.sampleRate > 0)) throw new Error("برای ضبط، مرورگر را به‌روز کنید.");
+    preparation.ready = withDeadline(Promise.all([context.resume(), context.audioWorklet.addModule("/static/live-processor.js")]),
+      8000, "ضبط از این پنجره آغاز نشد. صفحه را فعال کنید و دوباره تلاش کنید.");
+    // The local model may still be loading when the audio context rejects.
+    preparation.ready.catch(() => {});
+  }
 
+  async function prepareAudio(preparation, direct, bufferedStart) {
     async function openMicrophone() {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: direct ? { channelCount: 1 } :
+      const defaults = direct || device.value === "avanevis-default";
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: defaults ? { channelCount: 1 } :
         { deviceId: { exact: device.value }, channelCount: 1 } });
       if (preparation.controller.signal.aborted) stream.getTracks().forEach(track => track.stop());
       else preparation.stream = stream;
     }
-
-    const resumed = context.resume();
-    if (bufferedStart) {
-      let timeout;
-      try {
-        const resumeDeadline = new Promise((_, reject) => {
-          timeout = setTimeout(() => reject(new Error("ضبط از این پنجره آغاز نشد.")), 8000);
-        });
-        await Promise.all([openMicrophone(), Promise.race([resumed, resumeDeadline]),
-          context.audioWorklet.addModule("/static/live-processor.js")]);
-      } finally {
-        clearTimeout(timeout);
-      }
-    } else {
-      await resumed;
-      await context.audioWorklet.addModule("/static/live-processor.js");
-      await openMicrophone();
+    if (!bufferedStart) await preparation.ready;
+    await withDeadline(Promise.all([preparation.ready, openMicrophone()]), 20000,
+      "پاسخ میکروفون نرسید. مجوز مرورگر و سیستم را بررسی کنید و دوباره تلاش کنید.");
+    if (!preparation.stream?.getAudioTracks().some(track => track.readyState !== "ended")) {
+      throw new DOMException("Microphone unavailable", "NotFoundError");
     }
   }
 
   async function startCapture(direct = null) {
-    if (capture || selecting || start.disabled || (!direct && (chooseDevice.hidden || !device.value))) return false;
+    if (leaving || capture || selecting || start.disabled || (!direct && (chooseDevice.hidden || !device.value))) return false;
     const option = direct ? [...liveModel.options].find(item => item.value === direct.model) : liveModel.selectedOptions[0];
     if (!option || option.disabled || (direct && modelLanguageUnavailable(option))) return false;
     const model = option.value;
@@ -418,6 +502,7 @@
     initializing = preparation;
     const interrupted = new Promise((_, reject) => abort.addEventListener("abort", () => reject(abort.reason), { once: true }));
     try {
+      beginAudio(preparation);
       const job = request("", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model, language: model === goya && !direct ? liveLanguage.value : "fa",
@@ -442,9 +527,27 @@
       const session = { id, context, stream, node, analyser, model, streaming, label, direct: direct?.run, mode: "recording", next: 0, queued: 0, parts: 0,
         failures: 0, sending: Promise.resolve() };
       capture = session;
+      publishCapture(session, "recording");
       node.port.onmessage = ({ data }) => {
-        if (data === "flushed") session.flushed?.();
-        else queuePacket(session, data);
+        if (Number.isSafeInteger(data?.flushed)) {
+          session.flushes?.get(data.flushed)?.(true);
+        } else if (data === "flushed") {
+          // A cached older processor cannot identify the command. Do not let
+          // its late pause acknowledgement accidentally finish a stop.
+          return;
+        } else if (data instanceof ArrayBuffer && data.byteLength > 0 && data.byteLength % 2 === 0) {
+          queuePacket(session, data);
+        } else {
+          recordDiagnostic("interrupted", "stream", "capture_error");
+          session.notice = "دریافت صدا کامل نشد. بخش دریافت‌شده ذخیره می‌شود.";
+          stopCapture(session);
+        }
+      };
+      node.onprocessorerror = () => {
+        if (capture !== session || session.mode === "finishing") return;
+        recordDiagnostic("interrupted", "stream", "capture_error");
+        session.notice = "پردازش میکروفون متوقف شد. بخش دریافت‌شده ذخیره می‌شود.";
+        stopCapture(session);
       };
       for (const track of stream.getAudioTracks()) track.addEventListener("ended", () => {
         recordDiagnostic("interrupted", "capture", "device_missing");
@@ -469,7 +572,7 @@
       return true;
     } catch (error) {
       const cancelled = abort.aborted;
-      if (!cancelled) recordDiagnostic("failed", "capture", error.status ? "http_status" : microphoneReason(error), error.status);
+      if (!cancelled) recordDiagnostic("failed", "capture", error?.status ? "http_status" : microphoneReason(error || {}), error?.status);
       if (capture) stopCapture(capture, true);
       else {
         const { id, stream, context } = preparation;
@@ -607,12 +710,9 @@
     }
 
     function showSection(direct) {
-      panel.hidden = !direct;
-      conversion.hidden = direct;
-      directButton.setAttribute("aria-pressed", String(direct));
-      conversionButton.setAttribute("aria-pressed", String(!direct));
+      if (window.showAvaNevisSection) window.showAvaNevisSection(direct ? "direct" : "conversion");
+      else { panel.hidden = !direct; conversion.hidden = direct; }
       if (direct) native.postMessage({ action: "direct-settings" });
-      else window.dispatchEvent(new Event("typing-view-hidden"));
     }
 
     function saveSettings(keys = settings.keys) {
@@ -621,6 +721,7 @@
     }
 
     get("work-modes").hidden = false;
+    directButton.hidden = false;
     directButton.onclick = () => showSection(true);
     conversionButton.onclick = () => showSection(false);
     for (const control of [enabled, tray, hotkey, model]) control.onchange = () => saveSettings();
@@ -697,6 +798,8 @@
         } else {
           native.postMessage({ action: "direct-complete", run: data.run, failed: started === false });
         }
+      } else if (data?.action === "desktop-stop-live" && capture && !capture.direct) {
+        stopCapture(capture);
       } else if (data?.action === "direct-stop") {
         if (capture?.direct === data.run) stopCapture(capture);
         else if (initializing?.run === data.run) initializing.controller.abort();
@@ -711,19 +814,32 @@
     const resume = session.mode === "paused";
     recordDiagnostic(resume ? "resumed" : "paused", "capture");
     session.mode = resume ? "recording" : "paused";
+    publishCapture(session, session.mode);
     for (const track of session.stream.getAudioTracks()) track.enabled = resume;
     animateCapture(session, resume);
     pause.textContent = resume ? "توقف موقت" : "ادامهٔ ضبط";
     status.textContent = resume ? `در حال ضبط و تبدیل با ${session.label}…` : "ضبط موقتاً متوقف شد.";
     if (resume) {
-      session.node.port.postMessage("resume");
-      showMeter(session);
+      try {
+        session.node.port.postMessage("resume");
+        showMeter(session);
+      } catch {
+        recordDiagnostic("interrupted", "capture", "capture_error");
+        session.notice = "ادامهٔ ضبط ممکن نشد. بخش دریافت‌شده ذخیره می‌شود.";
+        await stopCapture(session);
+      }
     } else {
       pause.disabled = finish.disabled = true;
       meter.classList.remove("has-signal");
       for (const bar of bars) bar.style.transform = "scaleY(.12)";
       signal.textContent = "میکروفون در حالت توقف موقت است.";
-      await flush(session, "pause");
+      const drained = await flush(session, "pause");
+      if (!drained && capture === session && session.mode === "paused") {
+        recordDiagnostic("interrupted", "stream", "capture_error");
+        session.notice = "توقف موقت ضبط تأیید نشد. بخش دریافت‌شده ذخیره می‌شود.";
+        await stopCapture(session);
+        return;
+      }
       if (capture === session && session.mode === "paused") pause.disabled = finish.disabled = false;
     }
   };

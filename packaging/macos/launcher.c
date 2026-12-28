@@ -25,7 +25,7 @@ int main(int argc, char **argv)
     char python[PATH_MAX];
     char script[PATH_MAX];
     if (snprintf(python, sizeof(python), "%s/python/bin/python3.13", resources) >= (int)sizeof(python) ||
-        snprintf(script, sizeof(script), "%s/launcher.py", resources) >= (int)sizeof(script)) {
+        snprintf(script, sizeof(script), "%s/launcher.pyc", resources) >= (int)sizeof(script)) {
         fputs("The AvaNevis installation path is too long.\n", stderr);
         return EXIT_FAILURE;
     }

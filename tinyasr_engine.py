@@ -18,8 +18,8 @@ STACK_BYTES = 1024 * 1024
 MEMORY_BYTES = 512 * 1024 * 1024
 
 
-def model_files(path: Path, language: str, unpacked: bool):
-    weight_file = "ar.tzf" if language == "ar" else "en-fa.tzf"
+def model_files(path: Path, language: str, unpacked: bool, dedicated=False):
+    weight_file = "fa.tzf" if dedicated else "ar.tzf" if language == "ar" else "en-fa.tzf"
     def contents(name: str) -> bytes:
         asset = path / name if unpacked else path / f"{name}.gz"
         with (asset.open("rb") if unpacked else gzip.open(asset, "rb")) as source:
@@ -48,7 +48,7 @@ def live_word_segment(words):
 
 class TinyASR:
     def __init__(self, path: Path, threads: int = 1, beam: int = 1, language: str = "fa", *,
-                 unpacked: bool = False) -> None:
+                 unpacked: bool = False, dedicated=False) -> None:
         self.beam = beam
         self.language = language.encode("ascii") + b"\0"
         self.pool = None
@@ -77,7 +77,7 @@ class TinyASR:
         if threads == 1:
             self.memory = self.exports["memory"]
 
-        weights, vad = model_files(path, language, unpacked)
+        weights, vad = model_files(path, language, unpacked, dedicated)
         error_size = 256
         with self.buffer(weights) as model_ptr, self.buffer(vad) as vad_ptr, self.buffer(bytes(error_size)) as error_ptr:
             self.model = self.call("load", model_ptr, len(weights), vad_ptr, len(vad), error_ptr, error_size)

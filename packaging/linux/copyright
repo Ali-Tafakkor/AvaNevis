@@ -1,7 +1,7 @@
 AvaNevis is Copyright 2026 Ali Tafakkor and the AvaNevis contributors.
 It is distributed under GPL-3.0-or-later. See /opt/avanevis-pilot/LICENSE.
 Corresponding source and packaging scripts:
-https://github.com/Ali-Tafakkor/AvaNevis/tree/linux-v1.9.4
+https://github.com/Ali-Tafakkor/AvaNevis/tree/linux-v3.0.0
 
 TinyASR is distributed under GPL-3.0-or-later. See tinyasr-runtime/LICENSE in
 the application directory. Linux native and WebAssembly builds use this revision:

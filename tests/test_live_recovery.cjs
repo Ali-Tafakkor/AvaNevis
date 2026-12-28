@@ -1,0 +1,187 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
+const vm = require("node:vm");
+const { chromium } = require("../tmp/product-browser/node_modules/playwright-core");
+
+const ROOT = path.resolve(__dirname, "..");
+
+test("the AudioWorklet sends the final packet before its command-specific acknowledgement", () => {
+  const sent = [];
+  let Processor;
+  const ctx = vm.createContext({ sampleRate: 16000, AudioWorkletProcessor: class {
+    constructor() { this.port = { postMessage: value => sent.push(value) }; }
+  }, registerProcessor: (_name, value) => { Processor = value; } });
+  vm.runInContext(readFileSync(path.join(ROOT, "static", "live-processor.js"), "utf8"), ctx);
+  const processor = new Processor({ processorOptions: { packetSeconds: 4 } });
+  processor.process([[[0.1, 0.2, -0.3]]]);
+  processor.port.onmessage({ data: { command: "pause", id: 1 } });
+  assert.equal(sent[0].byteLength, 6);
+  assert.equal(sent[1].flushed, 1);
+  processor.port.onmessage({ data: { command: "stop", id: 2 } });
+  assert.equal(sent[2].flushed, 2);
+  assert.equal(processor.listening, false);
+  processor.port.onmessage({ data: "resume" });
+  assert.equal(processor.listening, true);
+});
+
+test("native sample rates produce correctly sized 16 kHz packets across callbacks", () => {
+  for (const sampleRate of [16000, 44100, 48000, 96000]) {
+    const sent = [];
+    let Processor;
+    const ctx = vm.createContext({ sampleRate, AudioWorkletProcessor: class {
+      constructor() { this.port = { postMessage: value => sent.push(value) }; }
+    }, registerProcessor: (_name, value) => { Processor = value; } });
+    vm.runInContext(readFileSync(path.join(ROOT, "static", "live-processor.js"), "utf8"), ctx);
+    const processor = new Processor({ processorOptions: { packetSeconds: 0.32 } });
+    for (let i = 0; i < sampleRate; i += 128) {
+      processor.process([[new Float32Array(Math.min(128, sampleRate - i)).fill(0.25)]]);
+    }
+    processor.port.onmessage({ data: { command: "stop", id: 8 } });
+    assert.equal(sent.pop().flushed, 8);
+    assert.deepEqual(sent.map(p => p.byteLength), [10240, 10240, 10240, 1280]);
+    assert.ok(sent.every(part => new Int16Array(part).every(sample => sample === 8192)));
+  }
+});
+
+test("Mac permission guide allows recheck, distinguishes busy devices and stops late streams", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.WHISPER_QA_CHROME ||
+    "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
+  const errors = [];
+  try {
+    const page = await browser.newPage();
+    page.on("pageerror", error => errors.push(error.message));
+    await page.setContent(`<dialog id="permissions-dialog" data-platform="macos" data-version="2.0.3">
+      <button id="permissions-probe">Probe</button><button id="permissions-later">Later</button>
+      <button id="permissions-done">Done</button><span id="permissions-status"></span></dialog>`);
+    await page.evaluate(() => {
+      const lab = window.lab = {attempt:0, closed:0, states:[]};
+      const timeout = window.setTimeout;
+      window.setTimeout = (fn, delay) => timeout(fn, delay === 20000 ? 25 : delay);
+      Object.defineProperty(navigator, "mediaDevices", {value: {getUserMedia: async () => {
+        if (++lab.attempt === 1) throw new DOMException("denied", "NotAllowedError");
+        if (lab.attempt === 2) throw new DOMException("busy", "NotReadableError");
+        if (lab.attempt === 3) await new Promise(resolve => timeout(resolve, 120));
+        return {getTracks: () => [{stop: () => lab.closed++}]};
+      }}});
+      window.fetch = async (url, opts) => {
+        if (url !== "/api/permissions") return new Response(null, {status:204});
+        const data = JSON.parse(opts.body);
+        lab.states.push(data.microphone);
+        return new Response(JSON.stringify(data));
+      };
+    });
+    await page.addScriptTag({path: path.join(ROOT, "static", "permissions.js")});
+    for (const message of ["System Settings", "مشغول", "زمان بررسی", "موفق"]) {
+      await page.locator("#permissions-probe").click();
+      await page.waitForFunction(text => document.querySelector("#permissions-status").textContent.includes(text), message);
+    }
+    await page.waitForFunction(() => lab.closed === 2);
+    assert.deepEqual(await page.evaluate(() => lab.states), ["denied", "unknown", "unknown", "granted"]);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+function fixture() {
+  const ids = ["open-live", "live-model-control", "live-model-next", "live-language-control",
+    "live-device-controls", "live-status", "live-signal", "live-start", "live-pause", "live-finish",
+    "live-cancel", "live-close", "live-text", "live-confirmed", "live-preview-text", "live-meter",
+    "live-engine", "live-model-hint", "live-recording", "live-time"];
+  return `<div id="live-card" data-goya-live="false"></div>
+    <select id="model"><option value="shenava-koochik">Shenava</option></select>
+    <select id="live-model"><option value="shenava-koochik" data-packet-seconds="4">Shenava</option></select>
+    <select id="live-language"><option value="fa">FA</option></select>
+    <select id="live-device"><option value="stub-mic">Mic</option></select>
+    ${ids.map(id => `<button id="${id}">${id}</button>`).join("")}`;
+}
+
+async function prepare(page, behavior) {
+  await page.setContent(fixture());
+  await page.evaluate(behavior => {
+    // A real browser without AbortSignal.timeout, as on some older engines.
+    Object.defineProperty(AbortSignal, "timeout", { value: undefined, configurable: true });
+    const track = new EventTarget();
+    track.stop = () => {};
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true,
+      value: { getUserMedia: async () => stream } });
+    const lab = window.lab = { behavior, track, commands: [], diagnostics: [], packets: [], finished: false,
+      finishCalls: 0, requests: 0 };
+    window.AudioContext = class {
+      constructor() { this.sampleRate = 16000; this.state = "running"; this.audioWorklet = { addModule: async () => {} }; }
+      resume() { return Promise.resolve(); }
+      close() { this.state = "closed"; return Promise.resolve(); }
+      createAnalyser() { return { fftSize: 256, getFloatTimeDomainData() {}, connect(next) { return next; } }; }
+      createMediaStreamSource() { return { connect(next) { return next; } }; }
+    };
+    window.AudioWorkletNode = class {
+      constructor() {
+        this.port = lab.port = { postMessage(data) {
+          lab.commands.push(data);
+          if (data === "resume") return;
+          if (lab.behavior === "throw") throw new Error("detached port");
+          if (lab.behavior === "ack") queueMicrotask(() => lab.port.onmessage({ data: { flushed: data.id } }));
+          if (lab.behavior === "legacy") queueMicrotask(() => lab.port.onmessage({ data: "flushed" }));
+        } };
+      }
+      connect(next) { return next; }
+    };
+    window.fetch = async (url, options = {}) => {
+      const method = options.method || "GET";
+      const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+      lab.requests++;
+      if (url === "/api/live/diagnostics") { lab.diagnostics.push(JSON.parse(options.body)); return new Response(null, { status: 204 }); }
+      if (!options.signal) throw new Error("request missing timeout signal");
+      if (url === "/api/live" && method === "POST") return json({ id: "test", packet_seconds: 4 }, 201);
+      if (url.includes("/chunks/")) { lab.packets.push(options.body.byteLength); return new Response(null, { status: 204 }); }
+      if (url.endsWith("/finish")) { lab.finishCalls++; lab.finished = true; return new Response(null, { status: 204 }); }
+      return json({ text: [], preview: "", recorded_seconds: 1, device: "cpu", status: lab.finished ? "completed" : "transcribing" });
+    };
+  }, behavior);
+  await page.addScriptTag({ path: path.join(ROOT, "static", "live.js") });
+  await page.locator("#live-start").click();
+  await page.waitForFunction(() => window.lab.port?.onmessage);
+  await page.evaluate(() => lab.port.onmessage({ data: new ArrayBuffer(16) }));
+  await page.waitForFunction(() => lab.packets.length === 1);
+}
+
+test("recording recovers from missing timeout API, failed/late flush and overlapping pause and stop", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.WHISPER_QA_CHROME ||
+    "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
+  try {
+    for (const behavior of ["ack", "throw", "legacy", "hold"]) {
+      const page = await browser.newPage();
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      try {
+        await prepare(page, behavior);
+        if (behavior === "hold") {
+          await page.locator("#live-pause").click();
+          await page.waitForFunction(() => lab.commands.length === 1);
+          await page.evaluate(() => lab.track.dispatchEvent(new Event("ended")));
+          await page.waitForFunction(() => lab.commands.length === 2);
+          // A delayed pause ACK must not complete the stop request.
+          await page.evaluate(() => lab.port.onmessage({ data: { flushed: lab.commands[0].id } }));
+          await page.waitForTimeout(75);
+          assert.equal(await page.evaluate(() => lab.finishCalls), 0);
+          await page.evaluate(() => lab.port.onmessage({ data: { flushed: lab.commands[1].id } }));
+        } else {
+          await page.locator("#live-finish").click();
+        }
+        await page.waitForFunction(() => lab.finishCalls === 1, null, { timeout: 5000 });
+        await page.waitForFunction(() => document.getElementById("live-recording").hidden, null, { timeout: 5000 });
+        const result = await page.evaluate(() => ({ packets: lab.packets, diagnostics: lab.diagnostics,
+          finishCalls: lab.finishCalls }));
+        assert.deepEqual(result.packets, [16]);
+        assert.equal(result.finishCalls, 1);
+        if (["throw", "legacy"].includes(behavior)) {
+          assert.ok(result.diagnostics.some(item => item.error === "capture_error"));
+        }
+        assert.deepEqual(errors, [], behavior);
+      } finally { await page.close(); }
+    }
+  } finally { await browser.close(); }
+});

@@ -1,0 +1,237 @@
+/* A document lives outside the start screen. The editor and the queue share
+   one reading surface, even when another document is being processed. */
+#work-modes:has(#open-workspaces:not([hidden])) button {
+  padding-inline:clamp(9px,1vw,17px);
+  gap:7px;
+  white-space:nowrap;
+}
+#open-count,.tab-total {
+  display:inline-grid;
+  place-items:center;
+  padding-inline:.35em;
+  min-width:1.55em;
+  height:1.55em;
+  line-height:1;
+  font-size:.86em;
+  border-radius:1em;
+  background:var(--soft);
+  color:var(--text);
+  border:1px solid var(--line);
+}
+.tab-total:empty {display:none}
+#workspaces,#workspace-panel,.workspace-reader {
+  display:grid;
+  min-width:0;
+  gap:16px;
+  grid-template-columns:minmax(0,1fr);
+  align-content:start;
+}
+#workspaces {--strip-top:76px;scroll-margin-block-start:var(--strip-top)}
+.workspace-strip {
+  position:sticky;
+  inset-block-start:var(--strip-top);
+  z-index:6;
+  display:flex;
+  align-items:center;
+  gap:8px;
+  min-width:0;
+  padding:7px;
+  border-radius:16px;
+  border:1px solid var(--line);
+  background:var(--panel);
+  box-shadow:var(--shadow);
+}
+#workspace-tabs {
+  flex:1;
+  min-width:0;
+  display:flex;
+  gap:6px;
+  overflow:auto hidden;
+  padding:3px;
+  scrollbar-width:thin;
+  overscroll-behavior-inline:contain;
+}
+.document-tab {
+  display:flex;
+  align-items:center;
+  flex:0 1 auto;
+  min-width:min(162px,100%);
+  max-width:min(306px,100%);
+  border:1px solid var(--line);
+  border-radius:10px;
+  background:var(--soft);
+  padding-inline-end:4px;
+  color:var(--muted);
+}
+.document-tab:has([aria-selected=true]) {
+  color:var(--text);
+  border-color:var(--accent);
+  background:var(--tint);
+  box-shadow:inset 0 -3px var(--accent);
+}
+.document-tab button,.workspace-menu {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  padding:0;
+  border:0;
+  border-radius:8px;
+  font:inherit;
+  color:inherit;
+  box-shadow:none;
+  background:transparent;
+  cursor:pointer;
+}
+.document-tab [role=tab] {
+  flex:1;
+  min-width:0;
+  min-height:42px;
+  justify-content:flex-start;
+  gap:7px;
+  padding-inline:11px 6px;
+  font-size:14px;
+  white-space:nowrap;
+}
+.document-tab [aria-selected=true] {font-weight:750}
+.document-tab bdi {
+  overflow:hidden;
+  text-overflow:ellipsis;
+  text-align:start;
+}
+.document-tab[data-kind=file] .tab-batch,
+.document-tab[data-kind=batch] .tab-file {display:none}
+.document-tab[data-busy=true] [role=tab]::after {
+  content:"";
+  flex:none;
+  inline-size:8px;
+  block-size:8px;
+  border:2px solid currentColor;
+  border-inline-end-color:transparent;
+  border-radius:50%;
+  animation:ava-working 1.3s linear infinite;
+}
+@keyframes ava-working {to {transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce) {
+  .document-tab[data-busy=true] [role=tab]::after {animation:none}
+}
+.document-tab .glyph {flex:none;width:17px;height:17px}
+.document-tab .close-tab {
+  flex:none;
+  width:32px;
+  height:32px;
+  min-height:0;
+}
+.document-tab [role=tab]:hover {color:var(--text);text-decoration:underline;text-underline-offset:4px}
+.document-tab .close-tab:hover,.workspace-menu:hover {background:var(--panel);color:var(--text);box-shadow:inset 0 0 0 1px var(--rim)}
+.document-tab button:focus-visible,.workspace-menu:focus-within {outline:2px solid var(--accent);outline-offset:-2px}
+.workspace-menu {
+  position:relative;
+  flex:0 0 40px;
+  height:40px;
+  border:1px solid var(--rim);
+  color:var(--text);
+  background:var(--soft);
+}
+#workspace-picker {position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+.workspace-strip #new-job {
+  flex:none;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  width:auto;
+  min-height:40px;
+  margin:0;
+  padding:6px 12px;
+}
+#workspace-panel {align-items:start}
+#workspace-panel.many-files {grid-template-columns:clamp(235px,23vw,300px) minmax(0,1fr)}
+#workspace-panel #batch-card {min-width:0;margin:0;padding:16px;align-self:start}
+#workspace-panel .queue-heading,#workspace-panel .batch-header-actions {flex-wrap:wrap;gap:8px}
+#workspace-panel.many-files #batch-card {position:sticky;top:calc(var(--strip-top) + 82px);max-height:calc(100vh - var(--strip-top) - 102px);overflow:auto}
+#workspace-panel.many-files .queue-heading {display:grid;grid-template-columns:minmax(0,1fr)}
+#workspace-panel #batch-files {max-height:unset;margin-block:12px 0}
+#workspace-panel.many-files .queue-row {
+  display:grid;
+  grid-template-columns:auto minmax(0,1fr);
+  gap:8px;
+  padding:10px;
+}
+#workspace-panel.many-files .queue-control {
+  grid-column:1/-1;
+  width:100%;
+  white-space:normal;
+}
+#workspace-panel .queue-row:has([aria-pressed=true]) {
+  border-color:var(--accent);
+  box-shadow:inset -3px 0 var(--accent);
+  background:var(--tint);
+}
+#workspace-panel:not(.many-files) #batch-card:has([aria-pressed=true]) {
+  padding-block:10px;
+}
+#workspace-panel:not(.many-files) #batch-card:has([aria-pressed=true]) :is(#batch-files,#batch-title) {display:none}
+#workspace-panel #delete-batch {font-size:13px;min-height:34px;padding:4px 10px}
+.workspace-reader>* {min-width:0;scroll-margin-block-start:calc(var(--strip-top) + 90px)}
+.workspace-reader :is(.result-header,.result-actions,.progress-heading) {flex-wrap:wrap;gap:12px}
+.workspace-reader :is(.result-header>div,.result-actions,.progress-heading>div) {min-width:0;max-width:100%}
+.workspace-reader :is(#result-title,#active-file) {overflow-wrap:anywhere;white-space:normal}
+#workspace-loading,#workspace-error,#upload-error,#upload-status,.workspace-notice {
+  background:var(--panel);
+  color:var(--text);
+  padding:14px 18px;
+  border:1px solid var(--line);
+  border-radius:12px;
+  margin:0;
+}
+#workspace-error,#upload-error {border-inline-start:4px solid var(--danger,currentColor)}
+#upload-status {display:grid;gap:10px}
+#upload-status progress {width:100%;accent-color:var(--accent)}
+.workspace-notice {
+  position:fixed;
+  inset:auto 50% 24px auto;
+  transform:translateX(50%);
+  width:max-content;
+  max-width:calc(100vw - 32px);
+  z-index:100;
+  box-shadow:var(--shadow);
+  border-color:var(--rim);
+}
+#batch-archive {background:var(--panel);padding:16px 22px;border:1px solid var(--line);border-radius:16px;min-width:0}
+#batch-archive summary {cursor:pointer;font-weight:700}
+#archive-status:empty {display:none}
+#archive-rows {max-height:340px;overflow:auto}
+#archive-rows .queue-row {grid-template-columns:minmax(0,1fr) auto}
+#archive-rows button {min-width:0;width:fit-content;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#archive-rows small {color:var(--muted)}
+@media (max-width:1120px) {
+  .topbar-inner:has(#open-workspaces:not([hidden])) {gap:10px;grid-template-columns:auto 1fr auto}
+  .topbar-inner:has(#open-workspaces:not([hidden])) :is(.settings-button span,.brand-version) {display:none}
+  #work-modes {justify-self:center}
+}
+@media (max-width:960px) {
+  .topbar .topbar-inner:has(#work-modes) {display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-block:8px;height:auto}
+  .topbar-inner .status-pills {grid-column:2;grid-row:1;justify-self:end}
+  .topbar-inner #work-modes {grid-column:1/-1;grid-row:2;display:flex;justify-content:center;min-height:46px;max-width:100%;width:100%}
+  #work-modes button {flex:1 1 auto}
+  #workspaces .workspace-strip,#workspace-panel.many-files #batch-card {position:static;max-height:none}
+  #workspace-panel.many-files {grid-template-columns:minmax(0,1fr)}
+  #workspace-panel.many-files #batch-files {max-height:248px;overflow:auto}
+  #workspace-panel.many-files .queue-heading {display:flex}
+}
+@media (max-height:780px) {
+  #workspaces {--strip-top:64px}
+}
+@media (max-width:660px) {
+  #work-modes:has(#open-workspaces:not([hidden])) button {padding-inline:6px;gap:3px;font-size:13px}
+  #work-modes button .glyph,#new-job span {display:none}
+  .workspace-strip #new-job {padding:6px;width:40px}
+  #archive-rows .queue-row {grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:480px) {
+  .topbar-inner #work-modes:has(#open-workspaces:not([hidden])) {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .document-tab .glyph:not(.close-tab .glyph) {display:none}
+}
+@media (forced-colors:active) {
+  .document-tab:has([aria-selected=true]) {outline:2px solid Highlight}
+}

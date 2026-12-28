@@ -14,26 +14,11 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "packaging"))
 from build_windows import stage_tinyasr
+from desktop_payload import (MODULES, STATIC, TEMPLATES, check_content, checked_file, copy_files,
+                             stage_application, stage_unix_libraries, verify_payload)
 from model_setup import TINYASR_RUNTIME_REVISION
 
 REPORT_URL = "https://avanevis-report-intake.ali-tafakori-b-1381.workers.dev/v1/reports"
-MODULES = (
-    "app.py", "model_setup.py", "runtime_support.py", "inference_worker.py", "tinyasr_engine.py",
-    "tinyasr_native.py", "gpu_projection.py", "support_diagnostics.py", "windows_update.py", "diarization.py",
-    "meeting_lab/fusion.py", "meeting_lab/nemotron.py", "meeting_lab/voices.py",
-)
-STATIC = (
-    "app.css", "app.js", "avanevis-icon.png", "background-wave.js", "eslimi.jpg",
-    "fonts/OFL-Vazirmatn.txt", "fonts/Vazirmatn.ttf", "interface.js", "live-processor.js",
-    "diarization.js", "live.js", "setup.js", "support.js", "update.js",
-)
-
-
-def copy_files(source, destination, names):
-    for name in names:
-        target = destination / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source / name, target)
 
 
 def build_native(directory, output):
@@ -54,7 +39,8 @@ def build_native(directory, output):
 
 
 def build(destination):
-    if sys.platform != "linux" or platform.machine() != "x86_64" or sys.version_info[:2] != (3, 12):
+    if (sys.platform != "linux" or platform.machine() != "x86_64"
+            or sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12)):
         raise SystemExit("Build on Ubuntu 24.04 amd64 with Python 3.12.")
     if platform.freedesktop_os_release().get("VERSION_CODENAME") != "noble":
         raise SystemExit("Build on Ubuntu 24.04 (noble).")
@@ -66,29 +52,32 @@ def build(destination):
         work = Path(work)
         stage = work / "package"
         program = stage / "opt" / name
-        copy_files(ROOT, program, (*MODULES, "linux_update.py", "LICENSE", "THIRD_PARTY_NOTICES.md",
-                                  "release_notes.json", "support/diagnostics-schema.json"))
+        stage_application(ROOT, program, "linux")
         (program / "support.json").write_text(json.dumps({"report_url": REPORT_URL}), encoding="utf-8")
-        copy_files(ROOT / "static", program / "static", STATIC)
-        copy_files(ROOT / "templates", program / "templates", ("index.html", "models.html"))
-        copy_files(ROOT / "packaging", program, ("product_start.py",))
-        shutil.copyfile(HERE / "launcher.py", program / "launcher.py")
-        (program / "launcher.py").chmod(0o755)
         executables = stage / "usr/bin"
         executables.mkdir(parents=True)
-        # A relative symlink also works when a package is extracted for inspection.
-        (executables / name).symlink_to(f"../../opt/{name}/launcher.py")
+        # A short, relocatable interpreter invocation also works on an extracted package.
+        entry = executables / name
+        entry.write_text('#!/bin/sh\nexec /usr/bin/python3 -I -B '
+                         f'"$(/usr/bin/dirname "$(/usr/bin/readlink -f "$0")")/../../opt/{name}/launcher.pyc" "$@"\n',
+                         encoding="ascii")
+        entry.chmod(0o755)
+        subprocess.run([str(entry), "--help"], check=True, stdout=subprocess.DEVNULL)
 
         copy_files(HERE, stage / "usr/share/applications", ("avanevis-pilot.desktop",))
         icons = stage / "usr/share/icons/hicolor/256x256/apps"
         icons.mkdir(parents=True)
-        shutil.copyfile(ROOT / "static/avanevis-icon.png", icons / f"{name}.png")
+        shutil.copyfile(program / "static/avanevis-icon.png", icons / f"{name}.png")
         docs = stage / "usr/share/doc" / name
+        for asset in ("README.md", "copyright", "avanevis-pilot.desktop"):
+            check_content(checked_file(HERE, asset))
         copy_files(HERE, docs, ("README.md", "copyright"))
         stage_tinyasr(program)
         build_native(work / "tinyasr-source", program / "tinyasr-runtime/libtinyasr.so")
+        wheels = work / "installed-wheels"
         subprocess.run([sys.executable, "-m", "pip", "install", "--no-compile", "--only-binary=:all:",
-                        "--target", str(program / "libraries"), "-r", str(ROOT / "requirements.txt")], check=True)
+                        "--target", str(wheels), "-r", str(ROOT / "requirements.txt")], check=True)
+        stage_unix_libraries(wheels, program / "libraries")
         meta = stage / "DEBIAN"
         meta.mkdir()
         (meta / "control").write_text(
@@ -100,6 +89,7 @@ def build(destination):
             " AvaNevis Pilot runs locally and opens its Persian interface in a browser.\n",
             encoding="utf-8",
         )
+        verify_payload(program, "linux")
         subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "--build", str(stage), str(package)], check=True)
 
     with package.open("rb") as stream:

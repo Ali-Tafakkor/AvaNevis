@@ -3,19 +3,22 @@
     "model": ["tinyasr-en-fa", "tinyasr-ar", "lombalo", "nava-ct2", "givia-persian-turbo", "givia-v5", "shenava-koochik", "shenava-rizeh-v1.6"],
     "phase": ["startup", "load", "decode", "transcribe", "setup", "request", "desktop", "benchmark", "transfer", "verify", "install", "permission", "capture", "stream", "finish", "update"],
     "status": ["running", "completed", "failed", "interrupted", "cancelled", "fallback"],
-    "failure": ["worker_exit", "engine_exit", "interrupted", "desktop_error", "webview_error", "low_memory", "disk_full", "media_error", "model_error", "gpu_error", "slow_operation", "unexpected_error", "no_gpu", "gpu_driver", "gpu_kernel", "gpu_memory", "gpu_device_lost", "network", "http_status", "invalid_package", "io_error", "unavailable", "rejected", "permission_denied", "device_missing", "device_busy", "capture_error", "busy", "limit", "unsupported"],
+    "failure": ["worker_exit", "engine_exit", "interrupted", "desktop_error", "webview_error", "low_memory", "disk_full", "media_error", "model_error", "gpu_error", "slow_operation", "unexpected_error", "no_gpu", "gpu_driver", "gpu_kernel", "gpu_memory", "gpu_device_lost", "network", "http_status", "invalid_package", "io_error", "unavailable", "rejected", "permission_denied", "device_missing", "device_busy", "capture_error", "busy", "limit", "unsupported", "projection_ended", "no_audio_frames", "no_audio_signal", "no_transcript", "timeout", "rate_limit", "invalid_response"],
     "decision": ["gpu_faster", "gpu_slower", "short_audio", "no_speech", "no_large_projection", "probe_text_mismatch", "gpu_error"],
     "backend": ["cuda", "direct3d", "native", "wasm", "ctranslate2", "sherpa_onnx", "cpu"],
     "device": ["cuda", "direct3d", "cpu", "cpu_fallback"],
     "mode": ["auto", "gpu", "cpu"],
     "kernel": ["sm75", "ptx", "cs_5_0"],
     "language": ["fa", "en", "ar"],
-    "input": ["file", "live"],
-    "area": ["model_setup", "microphone", "live", "app", "update", "export"],
+    "input": ["file", "live", "system_audio", "keyboard"],
+    "area": ["model_setup", "microphone", "live", "app", "update", "export", "system_audio", "keyboard"],
+    "desktop_platform": ["windows", "linux", "macos"],
     "client_fault": ["script", "promise", "resource"],
     "event": ["started", "ready", "failed", "paused", "resumed", "cancelled", "completed", "rejected", "interrupted"],
     "source": ["github", "online", "nearby", "upload", "legacy"],
-    "format": ["pdf", "md", "docx"],
+    "format": ["pdf", "md", "docx", "mp3", "wav", "m4a"],
+    "audio_action": ["save", "share", "share_text"],
+    "audio_source": ["file", "microphone", "live", "system_audio", "keyboard"],
     "file_component": ["app.py", "runtime_support.py", "inference_worker.py", "model_setup.py", "product_start.py", "transcribe.py", "audio.py", "vad.py", "feature_extractor.py"]
   },
   "objects": {
@@ -39,6 +42,7 @@
     "activity": {
       "at": "timestamp", "area": "area", "event": "event", "phase": "phase", "model": "model",
       "source": "source", "format": "format", "error": "failure", "http_status": "number",
+      "audio_action": "audio_action", "audio_source": "audio_source",
       "elapsed_ms": "number", "received_mib": "number", "total_mib": "number", "recorded_ms": "number"
     },
     "fault": {
@@ -51,6 +55,7 @@
       "client_fault": "client_fault"
     },
     "details": {
+      "desktop_platform": "desktop_platform",
       "machine": "machine", "conversions": {"items": "conversion", "max": 3},
       "active_conversion": "conversion", "activity": {"items": "activity", "max": 18}
     }
