@@ -55,6 +55,11 @@ def run(args):
         command = [str(program / "AvaNevis.exe"), "--no-browser"]
         models = program / "models"
     elif sys.platform == "darwin":
+        if args.mac_image:
+            assert args.phase in ("before", "after") and program == work.parent / "AvaNevis Pilot.app"
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging"))
+            from macos.build import copy_test_app
+            copy_test_app(args.mac_image.resolve(strict=True), program)
         command = [str(program / "Contents/MacOS/AvaNevis"), "--no-browser", "--profile", str(profile)]
         models = profile / "models"
     else:
@@ -163,6 +168,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("before", "after", "reopen"))
     parser.add_argument("--program", type=Path)
+    parser.add_argument("--mac-image", type=Path, help="Copy and verify a DMG in the disposable test directory")
     parser.add_argument("--sample", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
     run(parser.parse_args())

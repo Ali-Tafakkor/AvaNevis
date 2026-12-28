@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -116,17 +117,57 @@ def sign_for_testing(app):
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
 
 
-def detach_build_volume(mount):
-    """Allow Spotlight or the just-completed copy to release this build's volume."""
+def attached_image_device(image):
+    """Find the backing device of exactly this disk image, even after unmount."""
+    data = plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"], timeout=60))
+    matches = [item for item in data["images"] if item.get("image-path")
+               and Path(item["image-path"]).resolve() == image.resolve()]
+    if not matches:
+        return None
+    if len(matches) == 1:
+        for entity in matches[0]["system-entities"]:
+            device = entity.get("dev-entry", "")
+            if re.fullmatch(r"/dev/disk[0-9]+", device):
+                return device
+    raise RuntimeError("Cannot identify a unique build disk image")
+
+
+def detach_build_volume(mount, image):
+    """A busy eject can unmount APFS before the backing disk is released."""
+    target = str(mount)
     for delay in (0, 2, 5, 10):
         if delay:
             time.sleep(delay)
+            target = attached_image_device(image)
+            if target is None:
+                if mount.is_mount():
+                    raise RuntimeError("Build mount point is still in use")
+                return
         try:
-            subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=120)
+            subprocess.run(["hdiutil", "detach", target], check=True, timeout=120)
             return
         except subprocess.CalledProcessError as error:
             if error.returncode != 16 or delay == 10:
+                if delay and attached_image_device(image) is None and not mount.is_mount():
+                    return
                 raise
+
+
+def copy_test_app(image, destination):
+    """Exercise a read-only installer, then release it before the upgrade test."""
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(destination)
+    with tempfile.TemporaryDirectory(prefix="avanevis-installed-") as directory:
+        mount = Path(directory) / "volume"
+        mount.mkdir()
+        subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount),
+                        str(image)], check=True, timeout=120)
+        try:
+            subprocess.run(["/usr/bin/ditto", str(mount / "AvaNevis Pilot.app"), str(destination)],
+                           check=True, timeout=480)
+        finally:
+            detach_build_volume(mount, image)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", str(destination)], check=True, timeout=120)
 
 
 def create_disk_image(work, stage, candidate, architecture):
@@ -150,7 +191,7 @@ def create_disk_image(work, stage, candidate, architecture):
             subprocess.run(["codesign", "--verify", "--deep", "--strict", str(mount / "AvaNevis Pilot.app")],
                            check=True, timeout=120)
         finally:
-            detach_build_volume(mount)
+            detach_build_volume(mount, writable)
         subprocess.run(["hdiutil", "convert", str(writable), "-format", "UDZO", "-o", str(candidate)],
                        check=True, timeout=480)
     subprocess.run(["hdiutil", "verify", str(candidate)], check=True, timeout=120)

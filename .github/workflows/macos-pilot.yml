@@ -55,25 +55,15 @@ jobs:
           previous="AvaNevis-2.0.1-macOS-${{ matrix.architecture }}-Pilot.dmg"
           curl --retry 4 -fsSL "https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/macos-v2.0.1/$previous" -o "$previous"
           echo "${{ matrix.previous_digest }}  $previous" | shasum -a 256 -c -
-          mountpoint="$(mktemp -d "$RUNNER_TEMP/avanevis-previous.XXXXXXXX")"
-          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$previous"
-          trap 'hdiutil detach "$mountpoint"' EXIT
           app="$RUNNER_TEMP/AvaNevis Pilot.app"
-          /usr/bin/ditto "$mountpoint/AvaNevis Pilot.app" "$app"
-          codesign --verify --deep --strict "$app"
-          python -B tests/desktop_upgrade.py before --work "$RUNNER_TEMP/upgrade" --sample "$sample" --program "$app"
+          python -B tests/desktop_upgrade.py before --work "$RUNNER_TEMP/upgrade" --sample "$sample" --program "$app" --mac-image "$previous"
           mv "$app" "$RUNNER_TEMP/Previous.app"
       - name: Replace the application and verify the upgraded and fresh profiles
         run: |
           sample="$RUNNER_TEMP/samples/fa.wav"
-          mountpoint="$(mktemp -d "$RUNNER_TEMP/avanevis-mounted.XXXXXXXX")"
-          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" dist/macos-pilot/*.dmg
-          trap 'hdiutil detach "$mountpoint"' EXIT
-          /usr/bin/ditto "$mountpoint/AvaNevis Pilot.app" "$RUNNER_TEMP/AvaNevis Pilot.app"
-          codesign --verify --deep --strict "$RUNNER_TEMP/AvaNevis Pilot.app"
-          for phase in after reopen; do
-            python -B tests/desktop_upgrade.py "$phase" --work "$RUNNER_TEMP/upgrade" --sample "$sample" --program "$RUNNER_TEMP/AvaNevis Pilot.app"
-          done
+          app="$RUNNER_TEMP/AvaNevis Pilot.app"
+          python -B tests/desktop_upgrade.py after --work "$RUNNER_TEMP/upgrade" --sample "$sample" --program "$app" --mac-image dist/macos-pilot/*.dmg
+          python -B tests/desktop_upgrade.py reopen --work "$RUNNER_TEMP/upgrade" --sample "$sample" --program "$app"
           python -m playwright install chromium webkit
           python -B tests/linux_smoke.py "$sample" --mac-app "$RUNNER_TEMP/AvaNevis Pilot.app" --browser webkit --all-models
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

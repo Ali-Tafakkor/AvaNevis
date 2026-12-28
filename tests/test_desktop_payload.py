@@ -1,6 +1,7 @@
 """Packaging checks use disposable directories. No download or installer is produced."""
 import hashlib
 import importlib.machinery
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -63,22 +64,78 @@ class DesktopPayloadTests(unittest.TestCase):
             from macos import build as mac
         busy = subprocess.CalledProcessError(16, "hdiutil")
         mount = self.work / "mount"
+        image = self.write("writable.dmg")
+        status = plistlib.dumps({"images": [
+            {"image-path": str(self.work / "other.dmg"), "system-entities": [{"dev-entry": "/dev/disk1"}]},
+            {"image-path": str(image), "system-entities": [
+                {"dev-entry": "/dev/disk2"}, {"dev-entry": "/dev/disk2s1"}, {"dev-entry": "/dev/disk3"}]},
+        ]})
+        info = self.enterContext(patch.object(mac.subprocess, "check_output", return_value=status))
         with patch.object(mac.time, "sleep") as sleep, patch.object(
             mac.subprocess, "run", side_effect=[busy, busy, None]
         ) as run:
-            mac.detach_build_volume(mount)
+            mac.detach_build_volume(mount, image)
             self.assertEqual(run.call_count, 3)
             self.assertEqual(sleep.call_count, 2)
-            run.assert_called_with(["hdiutil", "detach", str(mount)], check=True, timeout=120)
+            self.assertEqual(run.call_args_list[0].args[0], ["hdiutil", "detach", str(mount)])
+            run.assert_called_with(["hdiutil", "detach", "/dev/disk2"], check=True, timeout=120)
+            info.assert_called_with(["hdiutil", "info", "-plist"], timeout=60)
         with patch.object(mac.time, "sleep") as sleep, patch.object(
             mac.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "hdiutil")
         ), self.assertRaises(subprocess.CalledProcessError):
-            mac.detach_build_volume(mount)
+            mac.detach_build_volume(mount, image)
         sleep.assert_not_called()
         with patch.object(mac.time, "sleep"), patch.object(mac.subprocess, "run", side_effect=busy) as run:
             with self.assertRaises(subprocess.CalledProcessError):
-                mac.detach_build_volume(mount)
+                mac.detach_build_volume(mount, image)
             self.assertEqual(run.call_count, 4)
+
+    def test_detach_recognizes_completed_eject_without_touching_other_images(self):
+        with patch.object(sys, "path", [str(ROOT / "packaging"), *sys.path]):
+            from macos import build as mac
+        image = self.write("writable.dmg")
+        mount = self.work / "mount"
+        busy = subprocess.CalledProcessError(16, "hdiutil")
+        unrelated = {"image-path": str(self.work / "other.dmg"), "system-entities": [{"dev-entry": "/dev/disk2"}]}
+        ours = {"image-path": str(image), "system-entities": [{"dev-entry": "/dev/disk4"}]}
+        self.enterContext(patch.object(mac.time, "sleep"))
+        with patch.object(mac.subprocess, "check_output", return_value=plistlib.dumps({"images": [unrelated]})), \
+                patch.object(mac.subprocess, "run", side_effect=busy) as run:
+            mac.detach_build_volume(mount, image)
+            self.assertEqual(run.call_count, 1)
+        with patch.object(mac.subprocess, "check_output", side_effect=[
+                plistlib.dumps({"images": [unrelated, ours]}), plistlib.dumps({"images": [unrelated]})]), \
+                patch.object(mac.subprocess, "run", side_effect=[busy, subprocess.CalledProcessError(1, "hdiutil")]) as run:
+            mac.detach_build_volume(mount, image)
+            self.assertEqual(run.call_args.args[0][-1], "/dev/disk4")
+        for ambiguous in ([ours, ours], [{"image-path": str(image), "system-entities": [{"dev-entry": "/dev/disk0s2"}]}]):
+            with patch.object(mac.subprocess, "check_output", return_value=plistlib.dumps({"images": ambiguous})), \
+                    patch.object(mac.subprocess, "run", side_effect=busy) as run, self.assertRaises(RuntimeError):
+                mac.detach_build_volume(mount, image)
+            self.assertEqual(run.call_count, 1)
+
+    def test_mac_installer_copy_detaches_before_launch_and_rejects_existing_app(self):
+        with patch.object(sys, "path", [str(ROOT / "packaging"), *sys.path]):
+            from macos import build as mac
+        image = self.write("installer.dmg")
+        target = self.work / "AvaNevis Pilot.app"
+        with patch.object(mac.subprocess, "run") as run:
+            mac.copy_test_app(image, target)
+            attach, copy, detach, verify = [c.args[0] for c in run.call_args_list]
+            self.assertEqual(attach[:3], ["hdiutil", "attach", "-readonly"])
+            self.assertEqual(attach[-1], str(image))
+            mount = Path(attach[attach.index("-mountpoint") + 1])
+            self.assertEqual(copy, ["/usr/bin/ditto", str(mount / "AvaNevis Pilot.app"), str(target)])
+            self.assertEqual(detach, ["hdiutil", "detach", str(mount)])
+            self.assertEqual(verify, ["codesign", "--verify", "--deep", "--strict", str(target)])
+        with patch.object(mac.subprocess, "run", side_effect=[None, OSError("copy failed"), None]) as run, \
+                self.assertRaises(OSError):
+            mac.copy_test_app(image, target)
+        self.assertEqual(run.call_args.args[0][:2], ["hdiutil", "detach"])
+        target.mkdir()
+        with patch.object(mac.subprocess, "run") as run, self.assertRaises(FileExistsError):
+            mac.copy_test_app(image, target)
+        run.assert_not_called()
 
     def test_platform_manifests_and_sourceless_imports(self):
         for platform in ("linux", "macos", "windows"):
