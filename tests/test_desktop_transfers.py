@@ -38,7 +38,8 @@ class Transfers(unittest.TestCase):
 
         def reply(request):
             self.requests.append(request.headers.get("Range"))
-            self.assertEqual(request.headers["Accept-Encoding"], "identity")
+            if request.url.host != "api.github.com":
+                self.assertEqual(request.headers["Accept-Encoding"], "identity")
             return next(responses)
 
         return httpx.Client(transport=httpx.MockTransport(reply))
@@ -164,6 +165,58 @@ class Transfers(unittest.TestCase):
                 self.assertEqual(restarted.public()["state"], "ready")
                 self.assertEqual(restarted.setup.read_bytes(), b"abcdef")
                 self.assertEqual(self.requests[-1], "bytes=3-")
+                # A restart must not consume bandwidth or request installation
+                # until the user actually chooses to use the verified package.
+                reopened = cls(folder, folder, "2.0.3", **options)
+                with patch.object(httpx, "Client", return_value=self.serve(httpx.Response(200, json=metadata))):
+                    reopened._check()
+                self.assertEqual(reopened.public()["state"], "ready")
+                self.assertEqual(reopened.public()["received"], 6)
+                reopened.setup.write_bytes(b"change")
+                with patch.object(httpx, "Client", return_value=self.serve(httpx.Response(200, json=metadata))):
+                    reopened._check()
+                self.assertEqual(reopened.public()["state"], "available")
+                self.assertEqual(reopened.public()["received"], 0)
+
+    def test_update_quota_wait_is_distinct_from_access_denied_and_bad_packages(self):
+        for status, headers, limited in [
+            (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1300"}, True),
+            (429, {"Retry-After": "300"}, True),
+            (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "invalid"}, True),
+            (403, {}, False), (401, {}, False)
+        ]:
+            with self.subTest(status=status, headers=headers):
+                old = updater.WindowsUpdate(self.root, self.root, "2.0.3", False)
+                response = httpx.Response(status, headers=headers)
+                with patch.object(httpx, "Client", return_value=self.serve(response)), patch("time.time", return_value=1000):
+                    old._check()
+                public = old.public()
+                self.assertEqual(public["state"], "error")
+                self.assertEqual("محدود" in public["message"], limited)
+                if "1300" in headers.values() or "300" in headers.values():
+                    self.assertIn("۵ دقیقه", public["message"])
+                self.assertNotIn("version", public)
+                self.assertFalse(old.setup.exists())
+
+    def test_model_metadata_limits_leave_a_retryable_transfer_and_no_partial_install(self):
+        key = "nava-ct2"
+        info = {"archive": "Model.zip", "url": "https://example.test/",
+                "files": {"model.bin": (6, self.item["sha256"])}}
+        for status, headers in [(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1300"}),
+                                (429, {"Retry-After": "300"})]:
+            target = self.root / str(status) / key
+            target.parent.mkdir()
+            client = self.serve(httpx.Response(status, headers=headers))
+            with self.subTest(status=status), patch.dict(model_setup.CATALOG, {key: info}), patch.object(
+                model_setup, "online_client", return_value=client
+            ), patch("time.time", return_value=1000):
+                setup = model_setup.ModelSetup({key: target}, lambda *_: self.fail("no download to validate"))
+                setup.start(key, "github")
+                setup.worker.shutdown(wait=True)
+                self.assertEqual(setup.status()["state"], "error")
+                self.assertTrue(setup.status()["retryable"])
+                self.assertIn("۵ دقیقه", setup.status()["message"])
+                self.assertFalse(target.exists())
 
     def test_restored_model_is_verified_before_activation(self):
         key = "nava-ct2"

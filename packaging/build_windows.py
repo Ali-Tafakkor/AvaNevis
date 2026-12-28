@@ -12,9 +12,9 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from urllib.request import urlopen
 from urllib.parse import urlsplit
 
+import httpx
 from packaging.requirements import Requirement
 from PIL import Image
 
@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "packaging"
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(SOURCES))
+from desktop_download import transfer
 from desktop_payload import (WINDOWS_CRT, WINDOWS_RUNTIME, check_content, checked_file, copy_files,
                              stage_application, verify_payload)
 from model_setup import CATALOG, TINYASR_RUNTIME_REVISION, verify_file
@@ -29,6 +30,7 @@ from windows_update import installed_changes
 
 VERSION = json.loads((ROOT / "release_notes.json").read_text(encoding="utf-8-sig"))["version"]
 WEBVIEW2_SDK = "1.0.3912.50"
+WEBVIEW2_BYTES = 9_065_496
 WEBVIEW2_SHA256 = "8dd696301d8e5ad8389f26b636329bbf35754b793974e82168b1f6dda234eb07"
 MODELS = {"nava-ct2": "nava-ct2", "givia-persian-turbo": "faster-whisper-large-v3-turbo-persian"}
 TINYASR_RUNTIME = {
@@ -74,18 +76,25 @@ def make_icon(path: Path) -> None:
         icon.save(path, sizes=[(size, size) for size in (16, 24, 32, 40, 48, 64, 96, 128, 256)])
 
 
+def cache_build_input(url: str, target: Path, size: int, digest: str) -> None:
+    """Retry transient build-server errors. Promote only a complete pinned input."""
+    if verify_file(target, size, digest):
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="avanevis-build-", dir=target.parent) as temp:
+        received = Path(temp) / target.name
+        with httpx.Client(timeout=30) as client:
+            transfer(client, url, received, size, lambda _: None, hosts={urlsplit(url).hostname})
+        if not verify_file(received, size, digest):
+            raise SystemExit(f"Build input did not match the catalog: {target.name}")
+        received.replace(target)
+
+
 def stage_webview2(stage: Path) -> list[Path]:
     name = f"microsoft.web.webview2.{WEBVIEW2_SDK}.nupkg"
     package = ROOT / "tmp" / name
-    if not verify_file(package, package.stat().st_size if package.is_file() else 0, WEBVIEW2_SHA256):
-        url = f"https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/{WEBVIEW2_SDK}/{name}"
-        with tempfile.TemporaryDirectory(prefix="webview2-", dir=package.parent) as download:
-            received = Path(download) / name
-            with urlopen(url, timeout=30) as source, received.open("wb") as destination:
-                shutil.copyfileobj(source, destination)
-            if not verify_file(received, received.stat().st_size, WEBVIEW2_SHA256):
-                raise SystemExit("The Microsoft WebView2 SDK package did not match the expected hash.")
-            received.replace(package)
+    url = f"https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/{WEBVIEW2_SDK}/{name}"
+    cache_build_input(url, package, WEBVIEW2_BYTES, WEBVIEW2_SHA256)
     assemblies = [stage / f"Microsoft.Web.WebView2.{name}.dll" for name in ("Core", "WinForms")]
     entries = {assembly: f"lib/net462/{assembly.name}" for assembly in assemblies}
     entries[stage / "WebView2Loader.dll"] = "build/native/x64/WebView2Loader.dll"
@@ -104,16 +113,8 @@ def stage_tinyasr(stage: Path) -> None:
     target.mkdir()
     for name, (upstream, size, digest) in TINYASR_RUNTIME.items():
         cached = cache / name
-        if not verify_file(cached, size, digest):
-            url = f"https://raw.githubusercontent.com/dkaraush/tinyasr/{TINYASR_RUNTIME_REVISION}/{upstream}"
-            with urlopen(url, timeout=30) as response:
-                data = response.read(size + 1)
-            if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
-                raise SystemExit(f"TinyASR runtime file did not match the catalog: {name}")
-            with tempfile.TemporaryDirectory(prefix="tinyasr-", dir=cache) as download:
-                path = Path(download) / name
-                path.write_bytes(data)
-                path.replace(cached)
+        url = f"https://raw.githubusercontent.com/dkaraush/tinyasr/{TINYASR_RUNTIME_REVISION}/{upstream}"
+        cache_build_input(url, cached, size, digest)
         shutil.copy2(cached, target / name)
     (target / "SOURCE.txt").write_text(
         f"TinyASR, GPL-3.0-or-later\nhttps://github.com/dkaraush/tinyasr/tree/{TINYASR_RUNTIME_REVISION}\n",

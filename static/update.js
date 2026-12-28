@@ -89,10 +89,10 @@
         checking: data.message || "در حال بررسی انتشارهای گیت‌هاب…",
         available: `نسخهٔ ${data.version} موجود است. حجم دریافت ${digits.format(data.size / 1048576)} مگابایت است.`,
         downloading: data.message || `در حال دریافت نصب‌کننده · ${digits.format(progress.value)}٪`,
-        ready: manual?.hint || "نصب‌کننده دریافت و بررسی شد. هر زمان آماده بودید، نصب را شروع کنید.",
+        ready: `نسخهٔ ${data.version} آماده است. ` + (manual?.hint || "نصب‌کننده بررسی شد. هر زمان آماده بودید، نصب را شروع کنید."),
         installing: "آوانویس بسته می‌شود و پس از نصب دوباره باز خواهد شد.",
       })[state] || data.message || data.result || "";
-      if (state === "error" && !feedback.textContent.includes("بعداً")) {
+      if (state === "error" && !/بعداً|دوباره تلاش کنید/.test(feedback.textContent)) {
         feedback.textContent += " اگر مشکل ادامه داشت، بعداً تلاش کنید یا گزارش فنی بفرستید.";
       }
       if (data.version && !native && !manual && !busy) feedback.textContent += " نصب را از پنجرهٔ دسکتاپ آوانویس انجام دهید.";
@@ -101,8 +101,10 @@
         await refresh("check", true);
         return;
       }
-      if (automatic && state === "available" && data.version) {
-        showUpdate.textContent = `نسخهٔ ${data.version} آوانویس در دسترس است`;
+      if (automatic && (state === "available" || state === "ready") && data.version) {
+        showUpdate.textContent = state === "ready"
+          ? `فایل نصب آوانویس ${data.version} آماده است`
+          : `نسخهٔ ${data.version} آوانویس در دسترس است`;
         toast.hidden = false;
       }
       if (state === "ready" && promptWhenReady) {

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from desktop_download import InvalidDownload, retry, transfer
+from desktop_download import InvalidDownload, github_limit_message, retry, transfer
 
 import httpx
 
@@ -96,6 +96,18 @@ def candidate(release: dict, current: str, pilot: bool, *, mac_arch: str | None 
 
 def partial_identity(item):
     return {key: item[key] for key in ("name", "size", "sha256", "version")}
+
+
+def verified_installer(destination: Path, item: dict) -> bool:
+    """Only reuse a complete package matching a fresh public release digest."""
+    try:
+        if not destination.is_file() or destination.is_symlink():
+            return False
+        with destination.open("rb") as stream:
+            return (os.fstat(stream.fileno()).st_size == item["size"] and
+                    hashlib.file_digest(stream, "sha256").hexdigest() == item["sha256"])
+    except OSError:
+        return False
 
 
 def saved_bytes(destination, item):
@@ -245,15 +257,21 @@ class ReleaseUpdate:
                 items = [item for release in releases
                          if (item := candidate(release, self.version, self.pilot, mac_arch=self.mac_arch,
                                                linux_arch=self.linux_arch))]
+            latest = max(items, key=lambda item: version_tuple(item["version"]), default=None)
+            ready = latest is not None and verified_installer(self.setup, latest)
             with self.lock:
-                self.item = max(items, key=lambda item: version_tuple(item["version"])) if items else None
+                self.item = latest
+                if ready:
+                    self.state, self.received, self.message = "ready", latest["size"], ""
+                    return
                 self.received = saved_bytes(self.setup, self.item) if self.item else 0
                 self.state = ("paused" if self.received else "available") if self.item else "current"
                 self.message = ("دانلود ناتمام نسخهٔ جدید قابل ادامه است." if self.received else
                                 "" if self.item else "نسخهٔ جدیدِ قابل نصب برای این نسخه پیدا نشد.")
         except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError, AttributeError, OSError) as error:
+            limit = github_limit_message(error.response) if isinstance(error, httpx.HTTPStatusError) else None
             with self.lock:
-                self.state, self.message = "error", "بررسی انتشارهای گیت‌هاب ممکن نشد. بعداً دوباره تلاش کنید."
+                self.state, self.message = "error", limit or "بررسی انتشارهای گیت‌هاب ممکن نشد. بعداً دوباره تلاش کنید."
             self.report("failed", "update", error if isinstance(error, httpx.HTTPError) else "invalid_package")
 
     def _retry_notice(self, number, limit):
@@ -312,6 +330,8 @@ class ReleaseUpdate:
                     self.message = "دانلود متوقف شد. هر زمان خواستید آن را ادامه دهید."
                 elif isinstance(error, UpdateError):
                     self.message = str(error)
+                elif isinstance(error, httpx.HTTPStatusError) and (limit := github_limit_message(error.response)):
+                    self.message = limit
                 elif isinstance(error, OSError):
                     self.message = "ذخیرهٔ فایل انجام نشد. فضای آزاد و دسترسی به پوشهٔ برنامه را بررسی کنید."
                 else:

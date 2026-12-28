@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx
 
-from desktop_download import InvalidDownload, response_stream, retry, transfer
+from desktop_download import InvalidDownload, github_limit_message, response_stream, retry, transfer
 
 from runtime_support import (
     GIVIA_MODEL_KEY, GIVIA_V5_PACKAGE, LOMBALO_MODEL_KEY, NEMOTRON_MODEL_KEY,
@@ -696,7 +696,8 @@ class ModelSetup:
                     elif copying:
                         message = "کپی مدل انجام نشد. فضای دیسک و دسترسی به فایل را بررسی کنید."
                     elif source == "github":
-                        message = "دانلود از گیت‌هاب کامل نشد. اتصال اینترنت را بررسی کنید و دوباره تلاش کنید."
+                        limit = github_limit_message(exc.response) if isinstance(exc, httpx.HTTPStatusError) else None
+                        message = limit or "دانلود از گیت‌هاب کامل نشد. اتصال اینترنت را بررسی کنید و دوباره تلاش کنید."
                     elif isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {401, 403, 404}:
                         message = info.get("online_unavailable", "فایل‌های سازگار مدل در هاگینگ‌فیس در دسترس نیستند.")
                     else:
@@ -831,17 +832,11 @@ class ModelSetup:
         return archive
 
 
-def github_rate_limited(response):
-    return response.status_code == 429 or (
-        response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0"
-    )
-
-
 def check_github_response(response):
     if response.status_code == 404:
         raise SourceUnavailable("فعلاً این امکان موجود نیست.")
-    if github_rate_limited(response):
-        raise SetupError("گیت‌هاب موقتاً تعداد درخواست‌ها را محدود کرده است. کمی بعد دوباره تلاش کنید.")
+    if message := github_limit_message(response):
+        raise SetupError(message)
     if response.status_code in {401, 403}:
         raise SourceUnavailable("گیت‌هاب اجازهٔ دریافت این بسته را نداد. عمومی بودن انتشار را بررسی کنید.")
     response.raise_for_status()

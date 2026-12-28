@@ -27,6 +27,24 @@ class ShortRead(httpx.ReadError):
     pass
 
 
+def github_limit_message(response):
+    limited = response.status_code == 429 or (
+        response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0"
+    )
+    if not limited:
+        return None
+    message = "گیت‌هاب موقتاً تعداد درخواست‌ها را محدود کرده است."
+    try:
+        retry_after = response.headers.get("Retry-After")
+        seconds = int(retry_after) if retry_after else int(response.headers.get("X-RateLimit-Reset", "0")) - int(time.time())
+    except (TypeError, ValueError):
+        seconds = 0
+    if 0 < seconds <= 86400:
+        minutes = str((seconds + 59) // 60).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+        return f"{message} حدود {minutes} دقیقهٔ دیگر دوباره تلاش کنید."
+    return f"{message} کمی بعد دوباره تلاش کنید."
+
+
 def retry_delay(error, attempt):
     if attempt >= len(DELAYS):
         return None

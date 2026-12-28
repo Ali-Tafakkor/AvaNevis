@@ -9,6 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
+import desktop_download
+
 ROOT = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(ROOT / "packaging"), *sys.path]):
     import desktop_payload as payload
@@ -24,6 +27,36 @@ class DesktopPayloadTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return path
+
+    def test_build_cache_recovers_503_and_skips_validated_dependencies(self):
+        target = self.work / "new-cache" / "input.bin"
+        digest = hashlib.sha256(b"input").hexdigest()
+        replies = iter([httpx.Response(503), httpx.Response(200, content=b"input")])
+        client = httpx.Client(transport=httpx.MockTransport(lambda request: next(replies)))
+        with patch.object(desktop_download, "DELAYS", (0, 0)), patch.object(
+            build_windows.httpx, "Client", return_value=client
+        ) as create:
+            for _ in range(2):
+                build_windows.cache_build_input("https://example.test/test", target, 5, digest)
+        create.assert_called_once()
+        self.assertEqual(list(target.parent.iterdir()), [target])
+        self.assertEqual(target.read_bytes(), b"input")
+
+    def test_invalid_build_inputs_cannot_replace_the_cache(self):
+        target = self.write("cache/input.bin", b"earlier")
+        digest = hashlib.sha256(b"input").hexdigest()
+        for bad, error in [
+            (httpx.Response(200, content=b"wrong"), SystemExit),
+            (httpx.Response(200, content=b"oversized"), desktop_download.InvalidDownload),
+            (httpx.Response(302, headers={"Location": "https://other.invalid/file"}), desktop_download.InvalidDownload),
+            (httpx.Response(404), httpx.HTTPStatusError),
+        ]:
+            client = httpx.Client(transport=httpx.MockTransport(lambda request: bad))
+            with self.subTest(error=error), patch.object(build_windows.httpx, "Client", return_value=client):
+                with self.assertRaises(error):
+                    build_windows.cache_build_input("https://example.test/test", target, 5, digest)
+                self.assertEqual(target.read_bytes(), b"earlier")
+                self.assertEqual(list(target.parent.iterdir()), [target])
 
     def test_mac_image_detach_retries_only_if_busy(self):
         with patch.object(sys, "path", [str(ROOT / "packaging"), *sys.path]):

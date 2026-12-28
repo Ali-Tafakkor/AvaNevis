@@ -473,6 +473,37 @@ async function review(page, url) {
     await capture("small-help");
     await page.keyboard.press("Escape");
     await navigate("small");
+    // A verified update survives restart. Offer it without downloading,
+    // installing, opening a disk image or closing the app automatically.
+    if (sections.includes("update")) {
+      const actions = [];
+      await page.route("**/api/update", route => {
+        if (route.request().method() === "POST") actions.push(route.request().postDataJSON().action);
+        return route.fulfill({ json: { state:"ready", current:"3.0.0", version:"3.0.1", received:100, size:100 } });
+      });
+      await page.goto(url.origin);
+      await onboard();
+      await find("#update-toast-open").waitFor();
+      assert.match(await find("#update-toast-open").textContent(), /3\.0\.1.*آماده/);
+      await click("#update-toast-open");
+      await find("#settings-update").waitFor();
+      await find("#update-install").waitFor();
+      assert.match(await find("#update-current").textContent(), /3\.0\.0/);
+      assert.match(await find("#update-status").textContent(), /3\.0\.1.*آماده/);
+      assert.match(await find("#update-install").textContent(), {
+        windows: /نصب و بازکردن/, macos: /DMG/, linux: /DEB/
+      }[platform]);
+      assert.equal(await find("#confirm-dialog").isVisible(), false);
+      if (platform === "windows") {
+        await click("#update-install");
+        await find("#confirm-dialog").waitFor();
+        await page.keyboard.press("Escape");
+        await find("#confirm-dialog").waitFor({state:"hidden"});
+      }
+      assert.deepEqual(actions, []);
+      await capture("small-ready-update");
+      await closeSettings();
+    }
     assert.deepEqual(errors, []);
     console.log("PASS", platform, "theme, settings, queue, history, navigation and viewports", out);
   } catch (error) {
