@@ -98,7 +98,7 @@ def submit_live(client, model, language, data):
     return start["id"]
 
 
-def verify_case(client, model, data, language, live, package):
+def verify_case(client, model, data, language, live, package, *, difficult=False):
     started = time.monotonic()
     if live:
         key = submit_live(client, model, language, data)
@@ -118,10 +118,22 @@ def verify_case(client, model, data, language, live, package):
     print(package, language, "live" if live else "file", job["status"], job["model_label"],
           job.get("inference_backend"), job.get("inference_device"), len(text), "characters",
           job.get("duration_seconds"), "s audio,", round(elapsed, 2), "s elapsed", flush=True)
-    assert job["status"] == "completed" and job["history_saved_at"], (job["status"], job.get("error"))
+    assert job["status"] == "completed", (job["status"], job.get("error"))
+    assert job["duration_seconds"] > 0
     assert job["detected_language"] == language and job["requested_model"] == model
     assert job["inference_package"] == package
-    assert re.search(r"[a-zA-Z]{2}" if language == "en" else r"[\u0621-\u064a\u067e-\u06cc]{2}", text)
+    if difficult and not text:
+        # A silent result should keep reproducible audio. Live recordings
+        # remain in history even without text. Files enter it on first edit.
+        assert bool(job["history_saved_at"]) == live
+        assert any(row["id"] == key for row in request(client, "GET", "/api/history").json()) == live
+        edit = {"text": "ویرایش دستی پس از تشخیص ندادن گفتار", "revision": job.get("edit_revision", 0)}
+        saved = request(client, "PUT", route + "/transcript", json=edit).json()
+        assert saved["history_saved_at"]
+        assert request(client, "GET", route).json()["transcript"] == edit["text"]
+    else:
+        assert job["history_saved_at"]
+        assert re.search(r"[a-zA-Z]{2}" if language == "en" else r"[\u0621-\u064a\u067e-\u06cc]{2}", text)
     if model == GOYA:
         assert job["goya_package"] == package
     if model == GIVIA:
@@ -167,6 +179,12 @@ def check_models(client, samples, suites, *, download=()):
                 key, title = verify_case(client, model, data, language, live, package)
                 assert key not in history
                 history[key] = title
+                challenge = samples / f"{language}-espeak.wav"
+                if language in ("en", "ar") and challenge.is_file():
+                    key, title = verify_case(client, model, challenge.read_bytes(), language, live, package,
+                                             difficult=True)
+                    assert key not in history
+                    history[key] = title
     rows = request(client, "GET", "/api/history").json()
     assert {row["id"]: row["title"] for row in rows if row["id"] in history} == history
     print(len(history), "independent model results retained with names and three export types each.", flush=True)

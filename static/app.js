@@ -53,6 +53,9 @@ const elements = {
 const downloads = document.querySelectorAll("[data-download-format]");
 const transcriptEdits = new Map();
 const selectedFiles = [];
+const mediaExtensions = new Set(elements.file.accept.split(","));
+const maxUploadBytes = Number(elements.file.dataset.maxBytes);
+let selectionTooLarge = false;
 const queueRows = new Map();
 const persianDigits = new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 0 });
 const languageNames = { fa: "فارسی", en: "انگلیسی", ar: "عربی" };
@@ -145,6 +148,29 @@ async function saveTranscript(id) {
   }
 }
 
+function updateResultActions(result) {
+  const empty = !elements.transcript.value.trim();
+  const complete = result.status === "completed";
+  const noSpeech = empty && !result.edit_revision && !(result.transcript || "").trim();
+  elements.resultStatus.textContent = !complete ? "متن ناتمام" : empty ? "بدون متن" : "تکمیل شد";
+  const warning = $("#result-warning");
+  let message = "";
+  if (!complete) message = result.error || "این تبدیل کامل نشده است.";
+  else if (noSpeech) {
+    message = "گفتاری تشخیص داده نشد. صدای ورودی و زبان انتخابی را بررسی کنید یا مدل دیگری را امتحان کنید.";
+    if (result.live_recording && result.history_saved_at && result.media_available)
+      message += " صدای ضبط‌شده در تاریخچه ذخیره شده است.";
+    else if (elements.saveText && !result.history_saved_at)
+      message += " اگر اینجا متن بنویسید، در تاریخچه ذخیره می‌شود.";
+  }
+  if (warning.textContent !== message) warning.textContent = message;
+  warning.hidden = !message;
+  elements.transcript.placeholder = noSpeech ? "متنی تشخیص داده نشد." : "متن را اینجا بنویسید.";
+  elements.copy.disabled = empty;
+  $("#plain-downloads").hidden = empty;
+  if (elements.saveText) elements.saveText.disabled = empty || Boolean(result.history_saved_at);
+}
+
 elements.transcript.addEventListener("input", () => {
   const result = displayedResult;
   if (!result) return;
@@ -153,8 +179,7 @@ elements.transcript.addEventListener("input", () => {
   };
   edit.value = elements.transcript.value;
   transcriptEdits.set(result.id, edit);
-  elements.copy.disabled = edit.value === "";
-  if (elements.saveText) elements.saveText.disabled = !edit.value.trim() || Boolean(result.history_saved_at);
+  updateResultActions(result);
   setMessage(elements.copyFeedback, "");
   clearTimeout(edit.timer);
   edit.timer = setTimeout(() => {
@@ -186,7 +211,7 @@ for (const link of downloads) {
 
 function showResultName() {
   if (!resultNameDialog || !pendingTitles.size || document.hidden || $("dialog[open]") ||
-      window.avaLive?.active || $("#exit-product")?.disabled) return;
+      document.activeElement === elements.transcript || window.avaLive?.active || $("#exit-product")?.disabled) return;
   const job = pendingTitles.values().next().value;
   pendingTitles.delete(job.id);
   const audioOnly = job.live_recording && job.has_text === false;
@@ -303,7 +328,7 @@ function syncModelSettings() {
   const language = elements.language.value;
   const needsDownload = Boolean(goya && !goya[language]);
   elements.language.disabled = Boolean(uploading || forcedLanguage);
-  elements.submit.disabled = uploading || selectedFiles.length === 0 || !option || option.disabled || needsDownload;
+  elements.submit.disabled = uploading || selectionTooLarge || selectedFiles.length === 0 || !option || option.disabled || needsDownload;
   elements.languageHint.hidden = !forcedLanguage && !needsDownload;
   elements.languageHint.textContent = forcedLanguage
     ? "زبان این مدل فارسی است."
@@ -354,10 +379,13 @@ function moveFile(index, direction) {
   buttons[0]?.focus();
 }
 
-function renderSelection() {
+function renderSelection(warning = "") {
   const count = selectedFiles.length;
   elements.selection.hidden = count === 0;
   const size = selectedFiles.reduce((total, file) => total + file.size, 0);
+  selectionTooLarge = size >= maxUploadBytes;
+  if (selectionTooLarge) warning += " حجم صف به سقف ۱۰ گیگابایت رسیده است. چند فایل را در صف جداگانه بفرستید.";
+  setMessage($("#upload-error"), warning.trim());
   elements.selectionCount.textContent = `${persianDigits.format(count)} فایل · ${formatBytes(size)}`;
   elements.file.disabled = uploading;
   elements.model.disabled = uploading;
@@ -390,9 +418,19 @@ function renderSelection() {
 
 function addFiles(files) {
   if (uploading || !files.length) return;
-  selectedFiles.push(...files);
-  setMessage($("#upload-error"),"");
-  renderSelection();
+  const skipped = [];
+  for (const file of files) {
+    const dot = file.name.lastIndexOf(".");
+    if (dot <= 0 || !mediaExtensions.has(file.name.slice(dot).toLowerCase())) {
+      skipped.push(`فرمت «${file.name}» پشتیبانی نمی‌شود.`);
+    } else if (file.size === 0) {
+      skipped.push(`فایل «${file.name}» خالی است.`);
+    } else {
+      selectedFiles.push(file);
+    }
+  }
+  const summary = skipped.slice(0, 2).join(" ");
+  renderSelection(summary + (skipped.length > 2 ? ` ${persianDigits.format(skipped.length - 2)} فایل دیگر هم افزوده نشدند.` : ""));
 }
 
 let modelWasSelected = false;
@@ -432,6 +470,12 @@ elements.drop.addEventListener("click", () => elements.file.click());
   });
 });
 elements.drop.addEventListener("drop", (event) => addFiles([...event.dataTransfer.files]));
+// A miss just outside the drop zone must not navigate away from unsaved work.
+for (const name of ["dragover", "drop"]) {
+  document.addEventListener(name, event => {
+    if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+  });
+}
 
 function setProgress(value) {
   elements.progressFill.style.width = `${value}%`;
@@ -536,10 +580,6 @@ async function showResult(job, navigate = false) {
     if (generation !== readGeneration || batchId !== currentBatch || selectedResultId !== job.id) return;
     displayedResult = result;
     workspaces.choose(result);
-    elements.resultStatus.textContent = result.status === "completed" ? "تکمیل شد" : "متن ناتمام";
-    const warning = $("#result-warning");
-    warning.textContent = result.status === "completed" ? "" : result.error || "این تبدیل کامل نشده است.";
-    warning.hidden = !warning.textContent;
     if (retryResult) retryResult.hidden = !result.can_retry;
     elements.resultTitle.textContent = result.history_title || result.original_name;
     const edit = transcriptEdits.get(result.id);
@@ -561,9 +601,8 @@ async function showResult(job, navigate = false) {
     };
     const device = Object.hasOwn(devices, result.inference_device) ? ` · ${devices[result.inference_device]}` : "";
     elements.resultMeta.textContent = `مدل: ${result.model_label} · زبان: ${language} · مدت فایل ${formatDuration(result.duration_seconds)} · زمان پردازش ${formatDuration(result.transcription_seconds)}${probability}${device}`;
-    elements.copy.disabled = !elements.transcript.value;
+    updateResultActions(result);
     if (elements.saveText) {
-      elements.saveText.disabled = !elements.transcript.value.trim() || Boolean(result.history_saved_at);
       elements.saveText.textContent = result.history_saved_at ? "در تاریخچه ذخیره شد" : "ذخیرهٔ متن";
     }
     for (const link of downloads) {

@@ -23,6 +23,17 @@ jobs:
           speech fa 'سلام. امروز می‌خواهیم صدای فارسی را به متن تبدیل کنیم. آوانویس گفتار را از میکروفون می‌شنود و متن را در برنامه نشان می‌دهد.'
           speech en 'Good morning. We are testing the desktop application. The recording will be saved on this computer.'
           speech ar 'صباح الخير. نريد اليوم تحويل الصوت إلى نص باللغة العربية. هذا اختبار للصوت على هذا الحاسوب.'
+          # Machine-like voices can trigger the silence detector. Keep that case
+          # alongside two spoken synthetic demos from rhasspy/piper-voices.
+          piper() {
+            local source='https://huggingface.co/rhasspy/piper-voices/resolve/b35e8d70c72a6e090b48d2886a80bce91d8a9593'
+            mv "samples/$1.wav" "samples/$1-espeak.wav"
+            curl --retry 4 -fsSL "$source/$1/$2/medium/samples/speaker_0.mp3" -o "$1.mp3"
+            echo "$3  $1.mp3" | sha256sum -c -
+            ffmpeg -hide_banner -loglevel error -i "$1.mp3" -ar 16000 -ac 1 -c:a pcm_s16le "samples/$1.wav"
+          }
+          piper en en_US/lessac 50952249253e66f8d448ace6a8b1ca32eee1209aa41a81898d83e71979c86c52
+          piper ar ar_JO/kareem 9f2f52fbbbcb3592c554c61dfc5363910691e6dc075ab71ba48e331c8f0da182
           cd samples
           sha256sum *.wav > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4

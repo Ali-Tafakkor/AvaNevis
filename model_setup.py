@@ -227,6 +227,7 @@ CATALOG[TINYASR_PERSIAN_PACKAGE] = {
 CATALOG[TINYASR_ARABIC_PACKAGE] = {
     **goya_package,
     "archive": "TinyASR-Ar-Windows.zip",
+    "online_label": "دانلود عربی",
     "original_name": "TinyASR ar",
     "original_url": "https://huggingface.co/Speech2TextPro/tinyasr-models/blob/main/ar.tzf.gz",
     "source": f"{TINYASR_UPSTREAM}/blob/{TINYASR_REVISION}/models/ar.tzf.gz",

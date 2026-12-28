@@ -133,10 +133,8 @@
                   </div>
                   <div class="settings-package">
                     <strong>عربی</strong>
-                    <div class="setup-actions" data-model="tinyasr-ar" data-ready="{{ 'true' if model.languages.ar else 'false' }}">
-                      <button class="secondary-button glass" data-source="online" type="button" {% if model.languages.ar %}disabled{% endif %}>دانلود عربی</button>
-                      <span class="model-installed" data-installed="tinyasr-ar" {% if not model.languages.ar %}hidden{% endif %}>عربی نصب شده</span>
-                    </div>
+                    <span class="model-installed" data-installed="tinyasr-ar" {% if not model.languages.ar %}hidden{% endif %}>عربی نصب شده</span>
+                    {{ model_sources('tinyasr-ar', catalog['tinyasr-ar'], model.languages.ar) }}
                     {{ model_origin(catalog['tinyasr-ar']) }}
                   </div>
                 </details>

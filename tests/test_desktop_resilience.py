@@ -45,6 +45,41 @@ class DesktopResilienceTests(unittest.TestCase):
             available["nava-ct2"]["ready"] = True
             self.assertEqual(app.selected_default_model(), "nava-ct2")
 
+    def test_only_installed_persian_base_works_without_overwriting_user_choice(self):
+        old, new = app.GOYA_BASES
+        ready = {new}
+        path = self.home / "goya-base.json"
+        with patch.object(app, "goya_base_ready", side_effect=lambda key: key in ready):
+            self.assertEqual(app.goya_base(), new)
+            self.assertFalse(path.exists())
+            self.assertEqual(app.goya_package_for("fa"), new)
+            self.assertEqual(app.goya_package_for("en"), old)
+            ready.add(old)
+            self.assertEqual(app.goya_base(), old)
+            runtime.write_json(path, {"base": new})
+            ready.remove(new)
+            self.assertEqual(app.goya_base(), old)
+            self.assertEqual(runtime.read_json(path), {"base": new})
+            ready.add(new)
+            self.assertEqual(app.goya_base(), new)
+
+    def test_manual_text_for_silent_file_can_be_named_once_and_reopened(self):
+        key = self.upload()
+        app.update_job(key, status="completed", transcript="", finished_at=app.utc_now())
+        self.assertFalse(app.pending_result_title())
+        self.assertFalse(self.client.get("/api/history").json)
+        api = f"/api/jobs/{key}/transcript"
+        self.assertFalse(self.client.put(api, json={"text": " ", "revision": 0}).json["history_saved_at"])
+        self.assertTrue(self.client.put(api, json={"text": "متن", "revision": 1}).json["history_saved_at"])
+        self.assertEqual(app.pending_result_title()["id"], key)
+        title = f"/api/history/{key}/title"
+        self.assertEqual(self.client.put(title, json={"title": "عنوان"}).json["title"], "عنوان")
+        self.assertEqual(self.client.put(api, json={"text": "ادامه", "revision": 2}).status_code, 200)
+        self.reload()
+        self.assertFalse(app.pending_result_title())
+        self.assertEqual(self.client.get("/api/history").json[0]["title"], "عنوان")
+        self.assertEqual(self.client.get(f"/api/jobs/{key}").json["transcript"], "ادامه")
+
     def test_temporary_sharing_violation_does_not_lose_edits(self):
         key = self.upload()
         app.update_job(key, status="completed", transcript="first")

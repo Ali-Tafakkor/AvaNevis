@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
@@ -41,7 +42,13 @@ def run(args):
         work.mkdir(parents=True, exist_ok=False)
     else:
         assert marker.is_file() and profile.is_dir()
-    assert not endpoint.exists()
+    # Windows 2.0.0 leaves its endpoint on disk after the engine has stopped.
+    # Let the new launcher handle it as on a real upgrade and require a new session.
+    stale = None
+    if windows and args.phase == "after" and endpoint.is_file():
+        stale = endpoint.read_text("ascii").splitlines()
+    else:
+        assert not endpoint.exists()
     env = dict(os.environ, XDG_DATA_HOME=str(profile.parent), WHISPER_PRODUCT_HOME=str(profile))
     if windows:
         assert program and program.is_relative_to(work.parent) and program != work.parent
@@ -59,7 +66,7 @@ def run(args):
         def ready():
             if endpoint.exists():
                 data = endpoint.read_text("ascii").splitlines()
-                if len(data) == 2:
+                if len(data) == 2 and data != stale:
                     return data
             if process.poll() is not None and (not windows or process.returncode):
                 raise AssertionError(f"Launcher exited before ready ({process.returncode})")
@@ -132,7 +139,7 @@ def run(args):
     finally:
         if client:
             try:
-                client.post("/api/exit", json={"confirmed": True})
+                client.post("/api/exit", json={"confirmed": True}).raise_for_status()
             finally:
                 client.close()
         if process.poll() is None:
@@ -142,7 +149,14 @@ def run(args):
                 process.terminate()
                 raise
         assert process.returncode == 0
-        wait(lambda: not endpoint.exists(), 20)
+        if windows and args.phase == "before" and client:
+            def engine_stopped():
+                with socket.socket() as sock:
+                    sock.settimeout(1)
+                    return sock.connect_ex(("127.0.0.1", int(address.rsplit(":", 1)[-1]))) != 0
+            wait(engine_stopped, 20)
+        else:
+            wait(lambda: not endpoint.exists(), 20)
 
 
 if __name__ == "__main__":

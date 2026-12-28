@@ -162,6 +162,12 @@ async function review(page, url) {
     assert.equal(await page.getByText("بسته‌های مدل در گیت‌هاب",{exact:true}).count(),0);
     await capture("models-open-" + mode);
     await languages.locator("summary").click();
+    const arabic = page.locator('#settings-models [data-model="tinyasr-ar"]');
+    assert.equal(await arabic.locator('[data-source="online"]').textContent(), "دانلود عربی");
+    if (await arabic.getAttribute("data-ready") === "false") {
+      assert.equal(await arabic.locator('[data-source="upload"]').count(), 1);
+      assert.equal(await arabic.locator('input[accept=".zip"]').count(), 1);
+    }
     await capture("models-language-" + mode);
   }
   async function checkBackup() {
@@ -282,6 +288,36 @@ async function review(page, url) {
     }
     await click("#open-conversion");
     await find("#conversion-content").waitFor();
+    const accept = await find("#file-input").getAttribute("accept");
+    assert.equal(new Set(accept.split(",")).size, 16);
+    // Drop an unrecognized file and an empty one next to a valid uppercase extension.
+    // Simulate the size boundary without allocating a ten-gigabyte Blob.
+    const prevented = await page.evaluate(() => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(["x"], "notes.txt"));
+      transfer.items.add(new File([], "خالی.wav"));
+      transfer.items.add(new File(["x"], "معتبر.OGA"));
+      const drop = target => !target.dispatchEvent(new DragEvent("drop", {
+        bubbles:true, cancelable:true, dataTransfer:transfer,
+      }));
+      return [drop(document.body), drop(document.querySelector("#drop-zone"))];
+    });
+    assert.deepEqual(prevented, [true, true]);
+    assert.deepEqual(await page.locator("#selected-files strong").allTextContents(), ["معتبر.OGA"]);
+    assert.match(await find("#upload-error").innerText(), /notes\.txt.*خالی/);
+    await page.evaluate(() => {
+      const big = new File(["x"], "بزرگ.mkv");
+      Object.defineProperty(big, "size", {value:10*1024**3});
+      const transfer = new DataTransfer();
+      transfer.items.add(big);
+      document.querySelector("#drop-zone").dispatchEvent(new DragEvent("drop", {
+        bubbles:true, cancelable:true, dataTransfer:transfer,
+      }));
+    });
+    assert.match(await find("#upload-error").innerText(), /۱۰ گیگابایت/);
+    assert.equal(await find("#submit-button").isDisabled(), true);
+    await click("#clear-selection");
+    assert.equal(await find("#upload-error").isVisible(), false);
     const picker = page.waitForEvent("filechooser");
     await click("#drop-zone");
     const files = ["جلسهٔ طراحی.wav", "Weekly-" + "review-".repeat(12) + ".wav"];

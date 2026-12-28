@@ -28,12 +28,13 @@ const jobs = [
   ["یادداشت اول", "جلسه امروز ساعت نه آغاز شد.", id(100), 0],
   ["یادداشت دوم", "جلسه دوم حدود نیم ساعت طول کشید.", id(100), 1],
   ["گزارش سوم", "صف جدید و مستقل.", id(101), 0],
+  ["ضبط سکوت", ""],
 ].map(([title, transcript, batch_id, batch_index], i) => ({
   id:id(i+1), batch_id, batch_index, status:"completed", stage:"تکمیل شد", progress:100,
   requested_model:"tinyasr-en-fa", requested_language:"fa", detected_language:"fa",
   history_title:title, original_name:"voice-" + i + ".wav", history_title_pending:false,
   created_at:new Date(Date.UTC(2026,11,28-i)).toISOString(),
-  history_saved_at:new Date(Date.UTC(2026,11,28-i)).toISOString(), live_recording:i===1,
+  history_saved_at:new Date(Date.UTC(2026,11,28-i)).toISOString(), live_recording:i===1 || i===6,
   transcript, duration_seconds:10, processed_seconds:10, eta_seconds:0, preview:transcript,
   error:null, segments:[{text:transcript,start:0,end:10}], transcription_seconds:2
 }));
@@ -180,6 +181,19 @@ async function exercise(page, base, token, wave) {
   if (await get("#permissions-dialog").isVisible()) await click("#permissions-later");
   await home();
   assert.equal(await tabs.count(),0);
+  await history(jobs[6]);
+  assert.ok((await get("#result-warning").textContent()).includes("صدای ضبط‌شده در تاریخچه"));
+  assert.equal(await get("#copy-button").isDisabled(),true);
+  assert.equal(await get("#plain-downloads").isVisible(),false);
+  await get("#transcript").fill("متن دستی");
+  assert.equal(await get("#result-warning").isVisible(),false);
+  assert.equal(await get("#copy-button").isEnabled(),true);
+  assert.equal(await get("#plain-downloads").isVisible(),true);
+  await closeActive();
+  await home();
+  await history(jobs[6],"متن دستی");
+  await closeActive();
+  await home();
   await history(jobs[0]);
   assert.equal(await tabs.count(),1);
   await media.evaluate(el=>{el.muted=true;return el.play();});
@@ -236,7 +250,7 @@ async function exercise(page, base, token, wave) {
   await verifyResult(jobs[3]);
   await get("#batch-files .queue-status").nth(1).click();
   await verifyResult(jobs[4]);
-  await submit(jobs.slice(5));
+  await submit(jobs.slice(5,6));
   await verifyResult(jobs[5]);
   assert.equal(await tabs.count(),5);
   await capture("two-queues");

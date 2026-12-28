@@ -500,8 +500,13 @@ def goya_base():
     pending = saved.get("pending")
     if pending in GOYA_BASES and goya_base_ready(pending):
         return pending
-    base = saved.get("base")
-    return base if base in GOYA_BASES else TINYASR_MODEL_KEY
+    preferred = saved.get("base")
+    base = preferred if preferred in GOYA_BASES else TINYASR_MODEL_KEY
+    if goya_base_ready(base):
+        return base
+    # An offline package or a migrated profile may have only one Persian
+    # engine. Keep the saved preference for when that package returns.
+    return next((key for key in GOYA_BASES if key != base and goya_base_ready(key)), base)
 
 
 def goya_base_state():
@@ -1556,6 +1561,12 @@ def transcript_filename(job: dict[str, Any], extension: str, *, view="plain") ->
 
 @app.errorhandler(RequestEntityTooLarge)
 def file_too_large(_error):
+    if request.endpoint == "receive_live_chunk":
+        return jsonify(error="بستهٔ صوتی ضبط از ۴ ثانیه بلندتر است."), 413
+    if request.endpoint in {"edit_transcript", "job_diarization"}:
+        return jsonify(error="حجم ویرایش از سقف ۱۶ مگابایت بیشتر است. پیش از کوتاه کردن متن از آن کپی بگیرید."), 413
+    if request.endpoint not in {"create_batch", "create_job"}:
+        return jsonify(error="حجم داده برای این درخواست بیش از حد مجاز است."), 413
     return jsonify(error="حجم کل فایل‌های بارگذاری‌شده از سقف ۱۰ گیگابایت بیشتر است."), 413
 
 
@@ -1571,6 +1582,8 @@ def index():
     visual_quality = "light" if hardware.get("ram_mib", 8192) < 7000 or hardware.get("logical_cpus", 4) < 4 else "high"
     return render_template(
         "index.html",
+        media_extensions=sorted(ALLOWED_EXTENSIONS),
+        max_upload_bytes=MAX_UPLOAD_BYTES,
         models=models,
         has_models=any(model["available"] for model in models),
         default_model=selected_default_model(),
@@ -2754,6 +2767,9 @@ def edit_transcript(job_id: str):
             return jsonify(error="این متن در پنجرهٔ دیگری تغییر کرده است. پیش از بارگذاری دوباره، ویرایش خود را کپی کنید."), 409
         saved = dict(job, edited_text=text, edit_revision=current_revision + 1)
         mark_history(saved)
+        if (saved.get("history_saved_at") and not job.get("history_saved_at")
+                and job["status"] == "completed" and not job.get("direct_application")):
+            saved["history_title_pending"] = True
         try:
             persist_job(saved)
         except OSError:

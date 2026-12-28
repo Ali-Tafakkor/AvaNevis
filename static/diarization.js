@@ -112,7 +112,7 @@ function createSpeakerReview() {
     elements.copyFallback.hidden = true;
     if (!current) return;
     elements.copy.disabled = next === "conversation"
-      ? !text(current.id) : !elements.transcript.value;
+      ? !text(current.id) : !elements.transcript.value.trim();
   }
 
   function renderStatus(job) {
@@ -606,6 +606,7 @@ function createSpeakerReview() {
     if (!edit || (edit.saved === edit.value && !edit.request)) {
       transcriptEdits.delete(state.id);
       elements.transcript.value = data.transcript;
+      updateResultActions(current);
     }
     if (view === "conversation") elements.copy.disabled = !text(state.id);
     $("#conversation-detached").hidden = !data.plain_detached;
