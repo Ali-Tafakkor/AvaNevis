@@ -37,6 +37,34 @@ class DesktopResilienceTests(unittest.TestCase):
         app.jobs.clear()
         app.load_saved_jobs()
 
+    def test_clean_profile_ignores_models_missing_from_the_platform_catalog(self):
+        available = {"nava-ct2": {"path": self.home}, "givia-persian-turbo": {"path": self.home}}
+        with patch.object(app, "MODEL_SPECS", available), patch.object(app, "DEFAULT_MODEL_KEY", "givia-persian-turbo"):
+            app.model_is_available.side_effect = lambda key: bool(available[key].get("ready"))
+            self.assertEqual(app.selected_default_model(), "givia-persian-turbo")
+            available["nava-ct2"]["ready"] = True
+            self.assertEqual(app.selected_default_model(), "nava-ct2")
+
+    def test_temporary_sharing_violation_does_not_lose_edits(self):
+        key = self.upload()
+        app.update_job(key, status="completed", transcript="first")
+        previous = Path.replace
+        failures = []
+
+        def guarded(path, destination):
+            if destination == app.job_file(key) and not failures:
+                failures.append(True)
+                raise PermissionError("temporarily locked")
+            return previous(path, destination)
+
+        with patch.object(Path, "replace", guarded):
+            response = self.client.put(f"/api/jobs/{key}/transcript", json={"text": "ویرایش دوم", "revision": 0})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(failures, [True])
+        self.reload()
+        self.assertEqual(app.result_text(app.jobs[key]), "ویرایش دوم")
+        self.assertFalse(list(app.job_file(key).parent.glob("*.tmp")))
+
     def test_interrupted_live_retry_reads_recorded_file_instead_of_reopening_microphone(self):
         key = self.upload()
         stream = runtime.LiveAudio()
@@ -133,6 +161,49 @@ class DesktopResilienceTests(unittest.TestCase):
         self.reload()
         self.assertEqual({job["transcript"] for job in app.jobs.values() if job.get("history_saved_at")},
                          {"قسمت اول", "قسمت بعد"})
+
+    def test_confirmed_exit_preserves_queued_media_without_inventing_a_result(self):
+        queued = self.upload()
+        current = self.upload()
+        app.jobs[current]["pending_segments"] = [{"text": "آغاز", "start": 0.0, "end": 1.0}]
+        with patch.object(app.threading, "Timer"), patch.object(app, "setup_worker_stop"):
+            self.assertEqual(self.client.post("/api/exit").status_code, 409)
+            self.assertEqual(self.client.post("/api/exit", json={"confirmed": True}).status_code, 200)
+        self.reload()
+        app.stopping = False
+        self.assertEqual([row["id"] for row in self.client.get("/api/history").json], [current])
+        for key in (queued, current):
+            job = app.jobs[key]
+            self.assertTrue(app.can_retry_job(job))
+            self.assertEqual(app.job_media(job).read_bytes(), self.content)
+            self.assertEqual(self.client.post(f"/api/jobs/{key}/retry").status_code, 202)
+
+    def test_cancelled_retry_keeps_original_recording_until_explicit_queue_deletion(self):
+        key = self.upload()
+        app.update_job(key, status="interrupted", live_recording=True, transcript="پیش از وقفه")
+        route = f"/api/jobs/{key}"
+        self.assertEqual(self.client.post(route + "/retry").status_code, 202)
+        self.assertEqual(self.client.post(route + "/cancel").status_code, 200)
+        app.run_transcription(key)
+        self.reload()
+        job = app.jobs[key]
+        media = app.job_media(job)
+        self.assertTrue(self.client.get(route).json["can_retry"])
+        self.assertEqual(media.read_bytes(), self.content)
+        self.assertEqual(self.client.delete("/api/batches/" + job["batch_id"]).status_code, 204)
+        self.assertFalse(media.exists())
+        self.assertEqual(len(self.client.get("/api/history").json), 1)
+
+    def test_bad_optional_fields_in_one_saved_job_do_not_break_other_queues(self):
+        valid = self.upload()
+        app.update_job(valid, status="completed", transcript="normal")
+        key = self.upload()
+        app.update_job(key, status="completed", transcript="بازیابی", history_saved_at=42,
+                       created_at={}, batch_index="2", history_title=["damaged"])
+        self.reload()
+        for route in ["/api/history", "/api/batches", "/api/batches/" + app.jobs[valid]["batch_id"]]:
+            self.assertEqual(self.client.get(route).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/jobs/{key}/download/md").data.decode().strip(), "بازیابی")
 
     def test_silent_live_recording_distinguishes_saved_audio_from_recognized_text(self):
         key = self.upload()

@@ -8,7 +8,8 @@ import shutil
 from pathlib import Path
 
 MODULES = (
-    "app.py", "model_setup.py", "desktop_download.py", "runtime_support.py", "inference_worker.py", "tinyasr_engine.py",
+    "app.py", "model_setup.py", "desktop_download.py", "desktop_history.py", "runtime_support.py",
+    "inference_worker.py", "tinyasr_engine.py",
     "tinyasr_native.py", "gpu_projection.py", "support_diagnostics.py", "windows_update.py", "diarization.py",
     "meeting_lab/fusion.py", "meeting_lab/nemotron.py", "meeting_lab/voices.py",
 )

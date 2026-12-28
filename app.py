@@ -30,6 +30,7 @@ from werkzeug.datastructures import FileStorage
 from werkzeug.exceptions import RequestEntityTooLarge
 
 import diarization
+from desktop_history import read_checkpoint, read_job
 from model_setup import (
     CATALOG, DIARIZATION_PACKAGE, DOWNLOAD_SOURCES, ModelSetup, SetupError,
     diarization_package_ready, valid_asset_size,
@@ -258,7 +259,7 @@ model_setup = ModelSetup(
 def selected_default_model() -> str:
     if PRODUCT_HOME and not model_is_available(DEFAULT_MODEL_KEY):
         choices = (NAVA_MODEL_KEY, GIVIA_MODEL_KEY, SHENAVA_MODEL_KEY, runtime.LOMBALO_MODEL_KEY)
-        return next((key for key in choices if model_is_available(key)), DEFAULT_MODEL_KEY)
+        return next((key for key in choices if key in MODEL_SPECS and model_is_available(key)), DEFAULT_MODEL_KEY)
     return DEFAULT_MODEL_KEY
 
 
@@ -347,11 +348,8 @@ def utc_now() -> str:
 
 
 def atomic_json_write(path: Path, payload: dict[str, Any]) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    temporary.replace(path)
+    # Share durable writes and short Windows file-lock retries with settings.
+    runtime.write_json(path, payload)
 
 
 def read_view() -> dict[str, str]:
@@ -411,7 +409,8 @@ def mark_history(job: dict[str, Any]) -> None:
 
 def public_job(job: dict[str, Any]) -> dict[str, Any]:
     hidden = JOB_RUNTIME_FIELDS | {"upload_path", "edited_text", "words", "conversation",
-                                   "duration_samples", "conversation_plain", "diarization_copy", "decode_retry"}
+                                   "duration_samples", "conversation_plain", "diarization_copy", "decode_retry",
+                                   "preserve_input"}
     result = {key: value for key, value in job.items() if key not in hidden}
     if job_has_result(job):
         result["transcript"] = result_text(job)
@@ -424,8 +423,13 @@ def public_job(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def can_retry_job(job: dict[str, Any]) -> bool:
-    return bool(PRODUCT_HOME and job["status"] == "interrupted"
+    stopped = job["status"] == "interrupted" or (job["status"] == "cancelled" and job.get("preserve_input"))
+    return bool(PRODUCT_HOME and stopped
                 and job["requested_model"] in MODEL_SPECS and job_media(job).is_file())
+
+
+def discard_cancelled_input(job: dict[str, Any]) -> bool:
+    return job["status"] == "cancelled" and not job_has_result(job) and not job.get("preserve_input")
 
 
 def job_media(job: dict[str, Any]) -> Path:
@@ -587,25 +591,7 @@ def checkpoint_file(job_id: str) -> Path:
 
 
 def saved_segments(job_id: str) -> list[dict]:
-    result = []
-    try:
-        # A crash can split a multi-byte character. Decode per record so that
-        # a torn final write cannot invalidate the previous lines in the buffer.
-        with checkpoint_file(job_id).open("rb") as stream:
-            for line in stream:
-                try:
-                    item = json.loads(line.decode("utf-8"))
-                except ValueError:
-                    break
-                if (not isinstance(item, dict) or not isinstance(item.get("text"), str)
-                        or any(type(item.get(field)) not in (int, float)
-                               or not 0 <= item[field] < math.inf for field in ("start", "end"))
-                        or item["end"] < item["start"]):
-                    break
-                result.append(item)
-    except OSError:
-        pass
-    return result
+    return read_checkpoint(checkpoint_file(job_id))
 
 
 def interrupted_result(job: dict, segments: list[dict], message: str) -> dict:
@@ -622,9 +608,8 @@ def interrupted_result(job: dict, segments: list[dict], message: str) -> dict:
 def load_saved_jobs() -> None:
     for path in JOBS_DIR.glob("*/job.json"):
         try:
-            job = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(job, dict) or job.get("id") != path.parent.name:
-                # Never apply the contents of a misplaced job to a different directory.
+            job = read_job(path, JOB_RUNTIME_FIELDS)
+            if job is None:
                 continue
             previous = job.copy()
             if job.get("status") in ACTIVE_JOB_STATUSES:
@@ -638,7 +623,7 @@ def load_saved_jobs() -> None:
                                error="اجرای قبلی پیش از پایان بسته شده است. فایل را دوباره ارسال کنید.",
                                finished_at=utc_now())
                     remove_upload(job_media(job))
-            elif job["status"] == "cancelled" and not job_has_result(job):
+            elif discard_cancelled_input(job):
                 remove_upload(job_media(job))
             if (job.get("diarization") or {}).get("status") in diarization.ACTIVE:
                 job["diarization"] = diarization_state(
@@ -972,7 +957,7 @@ def run_transcription(job_id: str) -> None:
         with jobs_lock:
             job.pop("pending_segments", None)
             job.pop("transcription_started", None)
-        if not PRODUCT_HOME or not job_has_result(job):
+        if not PRODUCT_HOME or (not job_has_result(job) and not job.get("preserve_input")):
             remove_upload(upload_path)
         release_model()
 
@@ -1310,7 +1295,7 @@ def run_isolated_transcription(job_id: str) -> None:
                               recorded_ms=live.received // 32)
             remove_upload(active_file)
             remove_upload(checkpoint_file(job_id))
-            if job["status"] == "cancelled" and not job_has_result(job):
+            if discard_cancelled_input(job):
                 remove_upload(media)
 
 
@@ -2133,6 +2118,8 @@ def exit_product():
             if job["status"] == "completed":
                 finish_diarization_cancel(job["id"])
             else:
+                # Closing the desktop must not discard queued media or an unfinished file.
+                job["preserve_input"] = True
                 finish_cancelled_job(job["id"])
         remember_view()
         stopping = True
@@ -2632,7 +2619,7 @@ def retry_job(job_id):
         job = jobs.get(job_id)
         if not job:
             abort(404)
-        if job["status"] != "interrupted" or not job_media(job).is_file():
+        if not can_retry_job(job):
             return jsonify(error="فایل اولیه برای تلاش دوباره در دسترس نیست."), 409
         model = job.get("requested_model")
         language = job.get("requested_language")
@@ -2649,7 +2636,7 @@ def retry_job(job_id):
         # WAV as a file, even if the user retries without restarting the app.
         retry = {key: value for key, value in job.items() if key not in JOB_RUNTIME_FIELDS}
         batch = job.get("batch_id") or uuid.uuid4().hex
-        retry.update(status="queued", stage="در صف پردازش", progress=3, error=None,
+        retry.update(status="queued", stage="در صف پردازش", progress=3, error=None, preserve_input=True,
                      processed_seconds=0, duration_seconds=None, eta_seconds=None, transcript="", segments=[],
                      preview="", history_saved_at=None, started_at=None, finished_at=None, transcription_seconds=None,
                      inference_device=None, inference_backend=None, cancel_event=threading.Event(),

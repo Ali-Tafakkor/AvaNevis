@@ -73,6 +73,26 @@ def verify(program, profile, sample):
         assert retained.read_bytes() == BAD_MEDIA
         assert [item["id"] for item in client.get("/api/history").json()] == [healthy]
         print("Restart and retry: queue, missing transcript and original input safely retained.", flush=True)
+
+        # A confirmed full exit can happen before the second file reaches the worker.
+        data = sample.read_bytes()
+        batch = client.post("/api/batches", data={"language": "fa", "model": GOYA},
+                            files=[("files", (f"queued{i}.wav", data, "audio/wav")) for i in range(3)])
+        batch.raise_for_status()
+        last = batch.json()["jobs"][-1]["id"]
+        assert client.post("/api/exit").status_code == 409
+        client.post("/api/exit", json={"confirmed": True}).raise_for_status()
+        client.close()
+        client = None
+        until(lambda: not (profile / "endpoint").exists(), timeout=20)
+        client, _ = launch(program, profile, program / "models")
+        route = f"/api/jobs/{last}"
+        assert client.get(route).json()["can_retry"]
+        assert client.post(route + "/retry").status_code == 202
+        done = terminal(client, last)
+        assert done["status"] == "completed" and done["transcript"].strip()
+        assert client.get(route + "/media").content == data
+        print("Full exit, relaunch and retry of a queued file with the same bytes passed.", flush=True)
     finally:
         if client is not None:
             stop(client)
