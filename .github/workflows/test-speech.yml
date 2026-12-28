@@ -36,7 +36,7 @@ jobs:
           piper ar ar_JO/kareem 9f2f52fbbbcb3592c554c61dfc5363910691e6dc075ab71ba48e331c8f0da182
           cd samples
           sha256sum *.wav > SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: synthetic-speech
           path: samples/

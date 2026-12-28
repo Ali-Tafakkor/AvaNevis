@@ -266,6 +266,9 @@ def main(sample, mac_app=None, browsers=(), all_models=False):
                     request(client, "PUT", "/api/goya/base", json={"base": GOOYA})
                     check_media(client, sample)
                     if all_models:
+                        from desktop_extended import check_length, check_speakers
+                        check_speakers(client, sample.read_bytes())
+                        check_length(client, sample.read_bytes(), 5)
                         downloads = ["arabic", "rasa", "givia", "v5", "nava"]
                         suites = ["gooya", "persian", *(["rizeh"] if mac_app else []), *downloads]
                         check_models(client, sample.parent, suites, download=downloads)

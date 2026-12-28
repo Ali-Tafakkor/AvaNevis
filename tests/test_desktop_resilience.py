@@ -80,6 +80,59 @@ class DesktopResilienceTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/history").json[0]["title"], "عنوان")
         self.assertEqual(self.client.get(f"/api/jobs/{key}").json["transcript"], "ادامه")
 
+    def test_incomplete_package_backup_needs_confirmation_and_idle_queue(self):
+        key = app.TINYASR_MODEL_KEY
+        folder = self.home / "models" / key
+        folder.mkdir(parents=True)
+        (folder / "en-fa.tzf.gz").write_bytes(b"partial")
+        (folder / "user-note").write_bytes(b"keep")
+        setup = app.ModelSetup({key: folder}, lambda *_: None)
+        self.addCleanup(setup.worker.shutdown)
+        url = "/api/setup/backup"
+        request = {"key": key, "confirmed": True}
+        with patch.object(app, "model_setup", setup):
+            self.assertTrue(setup.catalog()[key]["incomplete"])
+            for value in (False, None, "true", 1):
+                self.assertEqual(self.client.post(url, json=dict(request, confirmed=value)).status_code, 400)
+            self.assertEqual(self.client.post(url, json=dict(request, key="invalid")).status_code, 409)
+            setup.update(state="working")
+            self.assertEqual(self.client.post(url, json=request).status_code, 409)
+            setup.update(state="idle")
+            with patch.object(app, "stopping", True):
+                self.assertEqual(self.client.post(url, json=request).status_code, 409)
+            with patch.object(Path, "rename", side_effect=PermissionError()):
+                self.assertEqual(self.client.post(url, json=request).status_code, 409)
+            self.assertTrue(folder.is_dir())
+            reply = self.client.post(url, json=request)
+            self.assertEqual(reply.status_code, 200)
+            backup = folder.parent / reply.json["backup"]
+            self.assertFalse(folder.exists())
+            self.assertFalse(setup.catalog()[key]["incomplete"])
+            self.assertEqual(backup.parent, folder.parent)
+            self.assertEqual((backup / "en-fa.tzf.gz").read_bytes(), b"partial")
+            self.assertEqual((backup / "user-note").read_bytes(), b"keep")
+            self.assertEqual(self.client.post(url, json=request).status_code, 409)
+
+    def test_complete_or_linked_model_cannot_be_moved_as_incomplete(self):
+        key = app.NAVA_MODEL_KEY
+        folder = self.home / key
+        folder.mkdir()
+        setup = app.ModelSetup({key: folder}, lambda *_: None)
+        self.addCleanup(setup.worker.shutdown)
+        with patch.dict(app.CATALOG, {key: {"files": {"model.bin": (8, "")}}}):
+            blob = folder / "model.bin"
+            blob.write_bytes(b"partial")
+            self.assertFalse(app.catalog_files_ready(folder, key))
+            self.assertEqual(setup.incomplete_directory(key), folder)
+            for method in ("is_symlink", "is_junction"):
+                with patch.object(Path, method, return_value=True), self.assertRaises(app.SetupError):
+                    setup.backup_incomplete(key)
+            blob.write_bytes(b"complete")
+            self.assertTrue(app.catalog_files_ready(folder, key))
+            with self.assertRaises(app.SetupError):
+                setup.backup_incomplete(key)
+            self.assertEqual(blob.read_bytes(), b"complete")
+
     def test_temporary_sharing_violation_does_not_lose_edits(self):
         key = self.upload()
         app.update_job(key, status="completed", transcript="first")

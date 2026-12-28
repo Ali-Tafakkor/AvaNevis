@@ -1,4 +1,5 @@
 import hashlib
+import json
 import tempfile
 import threading
 import unittest
@@ -20,6 +21,16 @@ def release(version="1.6.2", pilot=False, body=b"installer"):
 
 
 class UpdateTests(unittest.TestCase):
+    def test_release_notes_are_visible_on_each_desktop_platform(self):
+        import windows_update
+        root = Path(__file__).resolve().parents[1]
+        metadata = json.loads((root / "release_notes.json").read_text("utf-8-sig"))
+        for system in ("win32", "darwin", "linux"):
+            with self.subTest(system=system), patch.object(windows_update.sys, "platform", system):
+                changes = windows_update.installed_changes(root, metadata["version"])
+                self.assertTrue(changes)
+                self.assertEqual(changes, metadata["changes" if system == "win32" else "unix_changes"])
+
     def test_installed_changes_are_shown_only_for_the_acknowledged_version_after_upgrade(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -156,7 +156,10 @@ function setBusy(value) {
   busy = value;
   if (goyaBase) goyaBase.disabled = value;
   for (const group of actions) {
-    for (const button of group.querySelectorAll("button")) button.disabled = value || group.dataset.ready === "true";
+    const backup = group.querySelector("[data-backup]");
+    for (const button of group.querySelectorAll("button")) {
+      button.disabled = value || group.dataset.ready === "true" || Boolean(backup && button !== backup);
+    }
   }
 }
 
@@ -341,6 +344,36 @@ cancel.addEventListener("click", async () => {
   if (await window.confirmAction("دانلود لغو شود و بخش دریافت‌شده پاک شود؟", "لغو دانلود")) control("cancel");
 });
 
+async function backupIncomplete(group, button) {
+  if (busy || submitting) return;
+  const prompt = "پوشهٔ این بسته در مسیر مدل‌ها با یک نام پشتیبان نگه داشته می‌شود. هیچ فایلی حذف نمی‌شود. پس از آن می‌توانید منبع نصب را انتخاب کنید. ادامه می‌دهید؟";
+  if (!await window.confirmAction(prompt, "تغییر نام و نگهداری پوشه") || busy || submitting) return;
+  const notice = group.querySelector("[data-repair-message]");
+  submitting = true;
+  setBusy(true);
+  try {
+    const response = await setupRequest("/api/setup/backup", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({key: group.dataset.model, confirmed: true}),
+    });
+    if (!response.ok) throw new Error(response.data.error || "نسخهٔ پشتیبان ایجاد نشد.");
+    notice.textContent = "پوشهٔ قبلی با این نام در مسیر مدل‌ها نگهداری شد. اکنون منبع نصب را انتخاب کنید. ";
+    const name = document.createElement("bdi");
+    name.dir = "ltr";
+    name.textContent = response.data.backup;
+    notice.append(name);
+    button.remove();
+  } catch (error) {
+    notice.textContent = error instanceof TypeError || error.name === "AbortError"
+      ? "وضعیت پوشه مشخص نیست. ارتباط را بررسی و صفحه را دوباره باز کنید." : error.message;
+  } finally {
+    submitting = false;
+    setBusy(current?.state === "working");
+    group.querySelector("button:not(:disabled)")?.focus();
+  }
+}
+
 for (const group of actions) {
   const file = group.querySelector("input");
   file?.addEventListener("change", () => {
@@ -349,7 +382,8 @@ for (const group of actions) {
   });
   for (const button of group.querySelectorAll("button")) {
     button.addEventListener("click", () => {
-      if (button.dataset.source === "upload") file.click();
+      if (button.hasAttribute("data-backup")) backupIncomplete(group, button);
+      else if (button.dataset.source === "upload") file.click();
       else start(group.dataset.model, button.dataset.source);
     });
   }
@@ -360,6 +394,11 @@ window.addEventListener("goya-language-requested", ({ detail: key }) => {
   window.openSettingsSection("models");
   group.closest(".model-option").open = true;
   group.closest("details").open = true;
+  if (group.querySelector("[data-backup]")) {
+    group.querySelector("[data-backup]").focus();
+    return;
+  }
   if (!busy && !submitting) start(key, "online");
 });
+setBusy(false);
 poll();

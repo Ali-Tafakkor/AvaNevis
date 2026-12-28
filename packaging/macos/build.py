@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from urllib.request import urlretrieve
@@ -115,10 +116,23 @@ def sign_for_testing(app):
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
 
 
+def detach_build_volume(mount):
+    """Allow Spotlight or the just-completed copy to release this build's volume."""
+    for delay in (0, 2, 5, 10):
+        if delay:
+            time.sleep(delay)
+        try:
+            subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=120)
+            return
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 16 or delay == 10:
+                raise
+
+
 def create_disk_image(work, stage, candidate, architecture):
     if architecture == "arm64":
         subprocess.run(["hdiutil", "create", "-volname", "AvaNevis Pilot", "-srcfolder", str(stage),
-                        "-format", "UDZO", "-fs", "HFS+", str(candidate)], check=True, timeout=180)
+                        "-format", "UDZO", "-fs", "HFS+", str(candidate)], check=True, timeout=480)
     else:
         # Copy to a separately created volume to preserve the signed bundle's metadata on Intel.
         used = sum(path.stat().st_size for path in stage.rglob("*") if not path.is_symlink() and path.is_file())
@@ -131,13 +145,14 @@ def create_disk_image(work, stage, candidate, architecture):
         subprocess.run(["hdiutil", "attach", "-nobrowse", "-owners", "on", "-mountpoint", str(mount),
                         str(writable)], check=True, timeout=120)
         try:
-            subprocess.run(["/usr/bin/ditto", str(stage), str(mount)], check=True, timeout=120)
+            # The many small runtime files can take several minutes on hosted Intel Macs.
+            subprocess.run(["/usr/bin/ditto", str(stage), str(mount)], check=True, timeout=480)
             subprocess.run(["codesign", "--verify", "--deep", "--strict", str(mount / "AvaNevis Pilot.app")],
                            check=True, timeout=120)
         finally:
-            subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=120)
+            detach_build_volume(mount)
         subprocess.run(["hdiutil", "convert", str(writable), "-format", "UDZO", "-o", str(candidate)],
-                       check=True, timeout=180)
+                       check=True, timeout=480)
     subprocess.run(["hdiutil", "verify", str(candidate)], check=True, timeout=120)
 
 

@@ -1,6 +1,7 @@
 """Packaging checks use disposable directories. No download or installer is produced."""
 import hashlib
 import importlib.machinery
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,28 @@ class DesktopPayloadTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return path
+
+    def test_mac_image_detach_retries_only_if_busy(self):
+        with patch.object(sys, "path", [str(ROOT / "packaging"), *sys.path]):
+            from macos import build as mac
+        busy = subprocess.CalledProcessError(16, "hdiutil")
+        mount = self.work / "mount"
+        with patch.object(mac.time, "sleep") as sleep, patch.object(
+            mac.subprocess, "run", side_effect=[busy, busy, None]
+        ) as run:
+            mac.detach_build_volume(mount)
+            self.assertEqual(run.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+            run.assert_called_with(["hdiutil", "detach", str(mount)], check=True, timeout=120)
+        with patch.object(mac.time, "sleep") as sleep, patch.object(
+            mac.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "hdiutil")
+        ), self.assertRaises(subprocess.CalledProcessError):
+            mac.detach_build_volume(mount)
+        sleep.assert_not_called()
+        with patch.object(mac.time, "sleep"), patch.object(mac.subprocess, "run", side_effect=busy) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                mac.detach_build_volume(mount)
+            self.assertEqual(run.call_count, 4)
 
     def test_platform_manifests_and_sourceless_imports(self):
         for platform in ("linux", "macos", "windows"):

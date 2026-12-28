@@ -56,9 +56,19 @@ class AppTests(unittest.TestCase):
         for key in ("nava-ct2", "givia-persian-turbo"):
             directory = models / key
             directory.mkdir()
-            for name in ("config.json", "model.bin", "tokenizer.json", "vocabulary.json"):
+            files = whisper_app.CATALOG[key]["files"]
+            for name in files:
                 (directory / name).write_bytes(b"fixture")
+            self.enterContext(patch.dict(files, {name: (len(b"fixture"), digest)
+                                                 for name, (_, digest) in files.items()}))
             self.enterContext(patch.dict(whisper_app.MODEL_SPECS[key], path=directory))
+
+    def test_installed_ct2_truncated_weight_is_not_offered(self):
+        with patch.object(whisper_app, "PRODUCT_HOME", "isolated-test"):
+            for key, spec in whisper_app.MODEL_SPECS.items():
+                self.assertTrue(whisper_app.model_is_available(key))
+                (spec["path"] / "model.bin").write_bytes(b"short")
+                self.assertFalse(whisper_app.model_is_available(key))
 
     def test_home_and_system_endpoints(self) -> None:
         home = self.client.get("/")

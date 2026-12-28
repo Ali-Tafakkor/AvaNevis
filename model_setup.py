@@ -9,6 +9,7 @@ import re
 import shutil
 import threading
 import time
+import uuid
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -287,6 +288,15 @@ def valid_asset_size(key, name, actual, expected):
                                   and actual == PERSIAN_GITHUB_SIZE)
 
 
+def catalog_files_ready(path: Path, package: str) -> bool:
+    """Fast size check for the installed desktop packages. Downloads also check hashes and load."""
+    try:
+        return all(valid_asset_size(package, name, (path / name).stat().st_size, size) and (path / name).is_file()
+                   for name, (size, _) in CATALOG[package]["files"].items())
+    except OSError:
+        return False
+
+
 @lru_cache(maxsize=4)
 def diarization_files_verified(directory, _fingerprint):
     return all(verify_file(directory / name, size, digest)
@@ -456,6 +466,37 @@ class ModelSetup:
             return None
         return source
 
+    def incomplete_directory(self, key):
+        if key not in self.paths or key not in CATALOG:
+            return None
+        directory = self.paths[key]
+        try:
+            if not directory.is_dir() or directory.is_symlink() or directory.is_junction():
+                return None
+            ready = (diarization_package_ready(directory) if key == DIARIZATION_PACKAGE
+                     else catalog_files_ready(directory, key))
+            return None if ready else directory
+        except OSError:
+            return None
+
+    def backup_incomplete(self, key):
+        # A separate, explicitly confirmed action. Never erase or overwrite the
+        # old directory, even if a subsequent download or verification fails.
+        with self.lock:
+            if self.state["state"] == "working":
+                raise SetupError("ابتدا منتظر پایان آماده‌سازی مدل بمانید.")
+            directory = self.incomplete_directory(key)
+            if directory is None:
+                raise SetupError("پوشهٔ ناقصی برای این بسته پیدا نشد. صفحه را دوباره باز کنید.")
+            backup = directory.with_name(f"{directory.name}.backup-{uuid.uuid4().hex[:12]}")
+            try:
+                if backup.exists() or backup.is_symlink():
+                    raise SetupError("نام پوشهٔ پشتیبان در دسترس نیست. دوباره تلاش کنید.")
+                directory.rename(backup)
+            except OSError as exc:
+                raise SetupError("تغییر نام پوشه ممکن نشد. دسترسی نوشتن و باز بودن فایل‌ها را بررسی کنید.") from exc
+            return backup.name
+
     def catalog(self):
         return {
             key: {
@@ -471,6 +512,7 @@ class ModelSetup:
                 "original_url": info.get("original_url", info["source"]),
                 "companion_model": info.get("companion_model"),
                 "legacy": self.legacy_model(key) is not None,
+                "incomplete": self.incomplete_directory(key) is not None,
                 "license": info["license"],
                 "megabytes": round(sum(size for size, _ in info["files"].values()) / 10**6),
                 "gigabytes": round(sum(size for size, _ in info["files"].values()) / DISPLAY_GB, 2),

@@ -33,7 +33,7 @@ import diarization
 from desktop_history import read_checkpoint, read_job
 from model_setup import (
     CATALOG, DIARIZATION_PACKAGE, DOWNLOAD_SOURCES, ModelSetup, SetupError,
-    diarization_package_ready, valid_asset_size,
+    catalog_files_ready, diarization_package_ready,
 )
 import runtime_support as runtime
 from windows_update import UpdateError, WindowsUpdate
@@ -482,14 +482,6 @@ def finish_diarization_cancel(job_id):
     ))
 
 
-def catalog_files_ready(path: Path, package: str) -> bool:
-    try:
-        return all(valid_asset_size(package, name, (path / name).stat().st_size, size) and (path / name).is_file()
-                   for name, (size, _) in CATALOG[package]["files"].items())
-    except OSError:
-        return False
-
-
 def goya_base_ready(base):
     path = model_paths.get(base)
     return path is not None and catalog_files_ready(path, base)
@@ -540,7 +532,7 @@ def model_is_available(model_key: str, language: str | None = None) -> bool:
         return True
     if model_key == SHENAVA_MODEL_KEY and shenava_rizeh_ready():
         return True
-    if model_key not in {NAVA_MODEL_KEY, GIVIA_MODEL_KEY}:
+    if PRODUCT_HOME or model_key not in {NAVA_MODEL_KEY, GIVIA_MODEL_KEY}:
         return catalog_files_ready(model_path, model_key)
     for name in ("config.json", "model.bin", "tokenizer.json", "vocabulary.json"):
         path = model_path / name
@@ -2047,6 +2039,24 @@ def model_setup_status():
         record_activity("model_setup", "rejected", "request", model=key, source=source, error="rejected")
         return jsonify(error=str(exc)), 400
     return jsonify(model_setup.status()), 202
+
+
+@app.post("/api/setup/backup")
+def backup_incomplete_model():
+    if not PRODUCT_HOME:
+        abort(404)
+    request.max_content_length = 2048
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get("confirmed") is not True or not isinstance(data.get("key"), str):
+        return jsonify(error="برای نگهداری نسخهٔ پشتیبان، بسته را انتخاب و تغییر نام پوشه را تأیید کنید."), 400
+    with jobs_lock:
+        if stopping or any(job_is_active(job) for job in jobs.values()):
+            return jsonify(error="برای تغییر پوشهٔ مدل ابتدا منتظر پایان پردازش بمانید."), 409
+        try:
+            name = model_setup.backup_incomplete(data["key"])
+        except SetupError as exc:
+            return jsonify(error=str(exc)), 409
+    return jsonify(backup=name)
 
 
 @app.post("/api/setup/control")

@@ -27,6 +27,13 @@ const source = `
 import app, os, sys
 from waitress import create_server
 p = sys.argv[1]
+from pathlib import Path
+profile = Path(os.environ["WHISPER_PRODUCT_HOME"])
+assert profile.name.startswith("profile-")
+fixture = profile / "models" / "tinyasr-ar"
+fixture.mkdir(parents=True, exist_ok=False)
+(fixture / "ar.tzf.gz").write_bytes(b"incomplete")
+app.model_setup.paths["tinyasr-ar"] = fixture
 app.WINDOWS_PRODUCT, app.MACOS_PRODUCT, app.LINUX_PRODUCT = p == "windows", p == "macos", p == "linux"
 app.RIZEH_PRODUCT = p in ("windows", "macos")
 if app.RIZEH_PRODUCT:
@@ -81,6 +88,7 @@ async function fixtures(page, origin) {
     if (uri === "/api/history") return respond(url.searchParams.get("mode") === "direct" ? [] : jobs);
     if (uri.startsWith("/api/jobs/")) return respond(jobs.find(j => uri === "/api/jobs/" + j.id) || {});
     if (uri === "/api/workspace") return route.fulfill({status:204});
+    if (!args.exe && !args.url && uri === "/api/setup/backup") return route.continue();
     if (!["GET", "HEAD"].includes(route.request().method()) && !["/api/permissions", "/api/theme"].includes(uri))
       return route.abort();
     return route.continue();
@@ -209,6 +217,26 @@ async function review(page, url) {
       await find("#setup-alternate").waitFor({state:"hidden"});
       await click("#setup-dismiss");
     } finally { await page.unroute(setup); }
+  }
+  async function checkRepair() {
+    if (args.url || args.exe) return;
+    const arabic = page.locator('#settings-models [data-model="tinyasr-ar"]');
+    const backup = arabic.locator("[data-backup]");
+    const upload = arabic.locator('[data-source="upload"]');
+    assert.ok(await upload.isDisabled());
+    await backup.click();
+    await click('#confirm-dialog [value="cancel"]');
+    assert.ok(await upload.isDisabled());
+    await backup.click();
+    const [reply] = await Promise.all([
+      page.waitForResponse(r=>r.url().endsWith("/api/setup/backup")),
+      click("#confirm-submit")
+    ]);
+    assert.equal(reply.status(),200);
+    await backup.waitFor({state:"detached"});
+    assert.ok(await upload.isEnabled());
+    assert.match(await arabic.locator("[data-repair-message] bdi").textContent(),/^tinyasr-ar[.]backup-[a-f0-9]{12}$/);
+    await capture("models-repair");
   }
   page.on("response", r => { if (r.status() >= 400) errors.push(r.status() + " " + new URL(r.url()).pathname); });
 
@@ -405,6 +433,7 @@ async function review(page, url) {
     await capture("settings-light");
     await click(section("models"));
     await checkModelSurfaces("light");
+    await checkRepair();
     await checkBackup();
     await click(section("appearance"));
     await Promise.all([page.waitForResponse(r=>r.url().endsWith("/api/theme") && r.status()===503),

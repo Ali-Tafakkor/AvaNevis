@@ -6,6 +6,11 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 }
 $work = Join-Path $env:RUNNER_TEMP 'avanevis-qa'
 $null = New-Item -ItemType Directory -Path $work
+$framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
+& "$framework/csc.exe" /nologo /codepage:65001 /platform:x64 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll "/reference:$framework\WPF\UIAutomationClient.dll" "/reference:$framework\WPF\UIAutomationTypes.dll" "/reference:$framework\WPF\WindowsBase.dll" "/out:$work/TypingChecks.exe" tests\WindowsTypingChecks.cs packaging\DirectTyping.cs packaging\GlobalShortcut.cs
+if ($LASTEXITCODE) { throw 'Unable to compile the native input checks' }
+& "$work/TypingChecks.exe"
+if ($LASTEXITCODE) { throw 'Native direct typing checks failed' }
 $version = (Get-Content -Raw -Encoding utf8 release_notes.json | ConvertFrom-Json).version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
 $archiveBase = 'https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/v2.0.0'
@@ -135,4 +140,6 @@ Confirm-DesktopLink "AvaNevis $version" "$work\برنامه آزمایشی stabl
 Confirm-DesktopLink "AvaNevis Pilot $version" "$work\برنامه آزمایشی pilot\AvaNevis.exe"
 python -B tests/desktop_models.py --program "$work\برنامه آزمایشی stable" --profile "$work/models-profile" --samples $fixtures --download persian arabic shiva rizeh rasa givia v5 nava
 if ($LASTEXITCODE) { throw 'Installed language and model checks failed' }
+python -B tests/desktop_extended.py --program "$work\برنامه آزمایشی stable" --profile "$work/extended-profile" --sample $sample --minutes 5 --prepare-speakers
+if ($LASTEXITCODE) { throw 'Speaker limits and long input failed' }
 $checksums | Set-Content -LiteralPath (Join-Path $output 'SHA256SUMS.txt') -Encoding ascii

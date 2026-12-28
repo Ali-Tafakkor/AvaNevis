@@ -589,9 +589,10 @@ internal sealed class DirectTyping : IDisposable
             if (element == null || element.Current.IsPassword || !element.Current.IsEnabled ||
                 element.Current.ProcessId != (int)process) return false;
             object pattern;
-            bool editable = element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) &&
-                !((ValuePattern)pattern).Current.IsReadOnly;
-            if (!editable && element.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
+            bool editable = false;
+            if (element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+                editable = !((ValuePattern)pattern).Current.IsReadOnly;
+            else if (element.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
             {
                 object readOnly = ((TextPattern)pattern).DocumentRange.GetAttributeValue(TextPattern.IsReadOnlyAttribute);
                 editable = readOnly is bool && !(bool)readOnly;
@@ -623,7 +624,7 @@ internal sealed class DirectTyping : IDisposable
         {
             IntPtr focused;
             int[] active;
-            if (TryField(target, out focused, out active) && focused == control && field.SequenceEqual(active) &&
+            if (TryField(target, out focused, out active) && SameField(control, field, focused, active) &&
                 GetForegroundWindow() == target && Insert(pending.Peek()))
                 pending.Dequeue();
             else BlockInsertion();
@@ -638,7 +639,13 @@ internal sealed class DirectTyping : IDisposable
         return false;
     }
 
-    private static bool Insert(string text)
+    internal static bool SameField(IntPtr original, int[] expected, IntPtr focused, int[] current)
+    {
+        return original != IntPtr.Zero && focused == original && expected != null && expected.Length != 0 &&
+            current != null && expected.SequenceEqual(current);
+    }
+
+    private static Input[] TextInputs(string text)
     {
         var input = new List<Input>();
         foreach (char character in text)
@@ -647,7 +654,13 @@ internal sealed class DirectTyping : IDisposable
             input.Add(new Input { type = 1, data = new InputData { keyboard = new Keyboard { scan = value, flags = 4 } } });
             input.Add(new Input { type = 1, data = new InputData { keyboard = new Keyboard { scan = value, flags = 6 } } });
         }
-        return input.Count == 0 || SendInput((uint)input.Count, input.ToArray(), Marshal.SizeOf(typeof(Input))) == input.Count;
+        return input.ToArray();
+    }
+
+    private static bool Insert(string text)
+    {
+        var input = TextInputs(text);
+        return input.Length == 0 || SendInput((uint)input.Length, input, Marshal.SizeOf(typeof(Input))) == input.Length;
     }
 
     internal void Reset(bool pageChanging = false)

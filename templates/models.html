@@ -1,5 +1,9 @@
 {% macro model_sources(key, package, ready, goya=false) %}
   <div class="setup-actions" data-model="{{ key }}" data-ready="{{ 'true' if ready else 'false' }}" {% if package.online_backup %}data-online-backup{% endif %}>
+    {% if package.incomplete and not ready %}
+      <p class="field-hint" data-repair-message role="status">یک پوشهٔ ناقص یا ناسازگار از این بسته وجود دارد. برای نصب دوباره، ابتدا پوشه را با نام دیگری نگه دارید.</p>
+      <button class="secondary-button glass" type="button" data-backup>نگهداری پوشهٔ فعلی و آماده‌سازی نصب</button>
+    {% endif %}
     {% if not ready %}
       {% if package.legacy %}<button class="primary-button" data-source="legacy" type="button">کپی مدل از نسخهٔ قبلی</button>{% endif %}
       {% if package.nearby %}<button class="{{ 'secondary-button glass' if package.legacy else 'primary-button' }}" data-source="nearby" type="button">نصب از بستهٔ کنار نصب‌کننده</button>{% endif %}
