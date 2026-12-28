@@ -197,7 +197,7 @@ def check_secondary_browser(address, token, job, engine):
             browser.close()
 
 
-def main(sample, mac_app=None, browsers=()):
+def main(sample, mac_app=None, browsers=(), all_models=False):
     with tempfile.TemporaryDirectory(prefix="avanevis-desktop-smoke-") as work, socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
         busy.listen()
@@ -230,6 +230,9 @@ def main(sample, mac_app=None, browsers=()):
                     prepare(client, GOOYA, "online")
                     prepare(client, SHIVA, "github")
                     prepare(client, DIARIZATION, "github")
+                    if all_models:
+                        from desktop_models import check_models
+                        check_models(client, sample.parent, ["shiva"])
                     batch, job = check_file(client, sample)
                     if mac_app:
                         prepare(client, "shenava-rizeh-v1.6", "github")
@@ -262,6 +265,10 @@ def main(sample, mac_app=None, browsers=()):
                     from desktop_media import check_media
                     request(client, "PUT", "/api/goya/base", json={"base": GOOYA})
                     check_media(client, sample)
+                    if all_models:
+                        downloads = ["arabic", "rasa", "givia", "v5", "nava"]
+                        suites = ["gooya", "persian", *(["rizeh"] if mac_app else []), *downloads]
+                        check_models(client, sample.parent, suites, download=downloads)
                     request(client, "POST", "/api/exit")
                 assert launcher.wait(timeout=15) == 0
                 assert not endpoint.exists()
@@ -285,5 +292,7 @@ if __name__ == "__main__":
     parser.add_argument("sample", type=Path)
     parser.add_argument("--mac-app", type=Path)
     parser.add_argument("--browser", choices=("webkit", "firefox"), action="append", default=[])
+    parser.add_argument("--all-models", action="store_true", help="Also test every model with fa/en/ar.wav")
     options = parser.parse_args()
-    main(options.sample.resolve(), options.mac_app.resolve() if options.mac_app else None, options.browser)
+    main(options.sample.resolve(), options.mac_app.resolve() if options.mac_app else None, options.browser,
+         options.all_models)

@@ -10,7 +10,10 @@ permissions:
   contents: read
 
 jobs:
+  speech:
+    uses: ./.github/workflows/test-speech.yml
   build-and-upgrade:
+    needs: speech
     runs-on: windows-2025
     timeout-minutes: 45
     env:
@@ -23,6 +26,10 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
+      - uses: actions/download-artifact@v5
+        with:
+          name: synthetic-speech
+          path: ${{ runner.temp }}/samples
       - name: Set up clean Windows build and test environments
         shell: pwsh
         run: |

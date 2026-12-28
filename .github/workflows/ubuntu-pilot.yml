@@ -11,13 +11,20 @@ permissions:
   contents: read
 
 jobs:
+  speech:
+    uses: ./.github/workflows/test-speech.yml
   build-and-test:
+    needs: speech
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: synthetic-speech
+          path: ${{ runner.temp }}/samples
       - name: Prepare build tools
         run: |
           python3 -m venv .venv-linux
@@ -25,7 +32,8 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          (cd "$RUNNER_TEMP/samples" && sha256sum -c SHA256SUMS.txt)
       - name: Build and verify the package
         run: |
           .venv-linux/bin/python packaging/linux/build.py --output dist/ubuntu-pilot
@@ -34,14 +42,12 @@ jobs:
           dpkg-deb -f ./avanevis-pilot_*_amd64.deb Package Version Architecture
       - name: Upgrade an isolated 2.0.1 installation and verify saved work
         run: |
-          espeak-ng -v fa -s 125 -w /tmp/avanevis-test-input.wav 'سلام. امروز می‌خواهیم صدای فارسی را به متن تبدیل کنیم. آوانویس گفتار را از میکروفون می‌شنود و متن را در برنامه نشان می‌دهد.'
-          ffmpeg -hide_banner -loglevel error -i /tmp/avanevis-test-input.wav -ar 16000 -ac 1 -c:a pcm_s16le /tmp/avanevis-test.wav
           previous=avanevis-pilot_2.0.1_amd64.deb
           curl --retry 4 -fsSL "https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/linux-v2.0.1/$previous" -o "$previous"
           echo "d2da96546f5988a53c58615531ee0e8b4e4a99f997320aad6bb8f95e0f9e1b24  $previous" | sha256sum -c -
           sudo apt-get install -y "./$previous"
           desktop_upgrade() {
-            .venv-linux/bin/python -B tests/desktop_upgrade.py "$1" --work "$RUNNER_TEMP/upgrade" --sample /tmp/avanevis-test.wav
+            .venv-linux/bin/python -B tests/desktop_upgrade.py "$1" --work "$RUNNER_TEMP/upgrade" --sample "$RUNNER_TEMP/samples/fa.wav"
           }
           desktop_upgrade before
           sudo apt-get install -y ./dist/ubuntu-pilot/avanevis-pilot_*_amd64.deb
@@ -50,7 +56,7 @@ jobs:
       - name: Test installed package in a clean profile with Chromium and Firefox
         run: |
           .venv-linux/bin/python -m playwright install --with-deps chromium firefox
-          .venv-linux/bin/python -B tests/linux_smoke.py /tmp/avanevis-test.wav --browser firefox
+          .venv-linux/bin/python -B tests/linux_smoke.py "$RUNNER_TEMP/samples/fa.wav" --browser firefox --all-models
       - uses: actions/upload-artifact@v4
         with:
           name: avanevis-ubuntu-pilot

@@ -52,19 +52,13 @@ Receive-CheckedFile 'https://raw.githubusercontent.com/jrsoftware/issrc/is-7_1_1
 $quiet = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
 Invoke-SilentSetup $compiler ($quiet + ' /CURRENTUSER /NOICONS /DIR="' + $inno + '"')
 
-# Generate test speech in place, not from a developer's microphone or documents.
-$voice = Join-Path $work 'espeak-ng.msi'
-Receive-CheckedFile 'https://github.com/espeak-ng/espeak-ng/releases/download/1.52.0/espeak-ng.msi' $voice '7f673c709ea5dd579d3b5ebb98688cc575328a6ab7438d2bc405b88cedaeafb9'
-Invoke-SilentSetup 'msiexec.exe' ('/a "' + $voice + '" /qn /norestart TARGETDIR="' + (Join-Path $work 'voice') + '"')
-$synth = (Get-ChildItem (Join-Path $work 'voice') -Recurse -Filter 'espeak-ng.exe' | Select-Object -First 1).FullName
-$raw = Join-Path $work 'voice.wav'
-$sample = Join-Path $work 'sample.wav'
-$line = Join-Path $work 'sample.txt'
-'سلام. امروز می‌خواهیم صدای فارسی را به متن تبدیل کنیم. آوانویس گفتار را از میکروفون می‌شنود و متن را در برنامه نشان می‌دهد.' | Set-Content -LiteralPath $line -Encoding utf8
-& $synth -v fa -s 125 -w $raw -b 1 -f $line
-if ($LASTEXITCODE) { throw 'Test speech synthesis failed' }
-& $env:FFMPEG_BINARY -hide_banner -loglevel error -i $raw -ar 16000 -ac 1 -c:a pcm_s16le $sample
-if ($LASTEXITCODE) { throw 'Test speech resampling failed' }
+# Only the three synthetic inputs from this workflow are used for recognition.
+$fixtures = Join-Path $env:RUNNER_TEMP 'samples'
+$sample = Join-Path $fixtures 'fa.wav'
+foreach ($row in Get-Content -LiteralPath (Join-Path $fixtures 'SHA256SUMS.txt')) {
+    if ($row -notmatch '^([a-f0-9]{64})  ((?:en|ar|fa)[.]wav)$') { throw 'Unexpected speech input' }
+    Confirm-FileDigest (Join-Path $fixtures $Matches[2]) $Matches[1]
+}
 
 $checksums = @()
 foreach ($channel in @('stable', 'pilot')) {
@@ -120,4 +114,6 @@ foreach ($channel in @('stable', 'pilot')) {
 }
 Confirm-DesktopLink "AvaNevis $version" "$work\برنامه آزمایشی stable\AvaNevis.exe"
 Confirm-DesktopLink "AvaNevis Pilot $version" "$work\برنامه آزمایشی pilot\AvaNevis.exe"
+python -B tests/desktop_models.py --program "$work\برنامه آزمایشی stable" --profile "$work/models-profile" --samples $fixtures --download persian arabic shiva rizeh rasa givia v5 nava
+if ($LASTEXITCODE) { throw 'Installed language and model checks failed' }
 $checksums | Set-Content -LiteralPath (Join-Path $output 'SHA256SUMS.txt') -Encoding ascii

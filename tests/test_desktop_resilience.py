@@ -65,6 +65,20 @@ class DesktopResilienceTests(unittest.TestCase):
         self.assertEqual(app.result_text(app.jobs[key]), "ویرایش دوم")
         self.assertFalse(list(app.job_file(key).parent.glob("*.tmp")))
 
+    def test_history_identifies_the_actual_engine_even_after_installing_a_successor(self):
+        with patch.object(app, "RIZEH_PRODUCT", True):
+            for model, package, expected in (
+                (app.GIVIA_MODEL_KEY, app.GIVIA_MODEL_KEY, "جیوا v3"),
+                (app.GIVIA_MODEL_KEY, app.GIVIA_V5_PACKAGE, "جیوا v5"),
+                (app.SHENAVA_MODEL_KEY, app.SHENAVA_MODEL_KEY, "شنوا کوچیک ۱٫۰"),
+                (app.SHENAVA_MODEL_KEY, app.SHENAVA_RIZEH_PACKAGE, "شنوا ریزه ۱٫۶"),
+            ):
+                key = self.upload()
+                app.update_job(key, status="completed", transcript="نمونه", requested_model=model,
+                               inference_package=package)
+                self.reload()
+                self.assertEqual(self.client.get("/api/jobs/" + key).json["model_label"], expected)
+
     def test_interrupted_live_retry_reads_recorded_file_instead_of_reopening_microphone(self):
         key = self.upload()
         stream = runtime.LiveAudio()

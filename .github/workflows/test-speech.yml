@@ -1,0 +1,33 @@
+name: Synthetic desktop speech
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  speech:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Generate the same disposable inputs for every platform
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+          mkdir samples
+          speech() {
+            espeak-ng -v "$1" -s 125 -w "$RUNNER_TEMP/$1.wav" "$2"
+            ffmpeg -hide_banner -loglevel error -i "$RUNNER_TEMP/$1.wav" -ar 16000 -ac 1 -c:a pcm_s16le "samples/$1.wav"
+          }
+          speech fa 'سلام. امروز می‌خواهیم صدای فارسی را به متن تبدیل کنیم. آوانویس گفتار را از میکروفون می‌شنود و متن را در برنامه نشان می‌دهد.'
+          speech en 'Good morning. We are testing the desktop application. The recording will be saved on this computer.'
+          speech ar 'صباح الخير. نريد اليوم تحويل الصوت إلى نص باللغة العربية. هذا اختبار للصوت على هذا الحاسوب.'
+          cd samples
+          sha256sum *.wav > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-speech
+          path: samples/
+          if-no-files-found: error
+          retention-days: 1

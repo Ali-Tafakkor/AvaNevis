@@ -11,7 +11,10 @@ permissions:
   contents: read
 
 jobs:
+  speech:
+    uses: ./.github/workflows/test-speech.yml
   build-and-test:
+    needs: speech
     strategy:
       fail-fast: false
       matrix:
@@ -31,12 +34,16 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+      - uses: actions/download-artifact@v5
+        with:
+          name: synthetic-speech
+          path: ${{ runner.temp }}/samples
       - name: Prepare build tools
         run: |
           test "$(uname -m)" = "${{ matrix.architecture }}"
           python -m pip install packaging Pillow httpx playwright imageio-ffmpeg
           rustup default stable
-          brew install espeak-ng
+          (cd "$RUNNER_TEMP/samples" && shasum -a 256 -c SHA256SUMS.txt)
       - name: Build and verify disk image
         run: |
           python packaging/macos/build.py --output dist/macos-pilot
@@ -44,10 +51,7 @@ jobs:
           shasum -a 256 -c ./*.sha256
       - name: Verify the previous public image and create a real 2.0.1 result
         run: |
-          sample="$RUNNER_TEMP/avanevis-voice.wav"
-          raw_sample="$RUNNER_TEMP/avanevis-voice-raw.wav"
-          espeak-ng -v fa -s 125 -w "$raw_sample" 'سلام. امروز می‌خواهیم صدای فارسی را به متن تبدیل کنیم. آوانویس گفتار را از میکروفون می‌شنود و متن را در برنامه نشان می‌دهد.'
-          afconvert -f WAVE -d LEI16@16000 -c 1 "$raw_sample" "$sample"
+          sample="$RUNNER_TEMP/samples/fa.wav"
           previous="AvaNevis-2.0.1-macOS-${{ matrix.architecture }}-Pilot.dmg"
           curl --retry 4 -fsSL "https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/macos-v2.0.1/$previous" -o "$previous"
           echo "${{ matrix.previous_digest }}  $previous" | shasum -a 256 -c -
@@ -61,7 +65,7 @@ jobs:
           mv "$app" "$RUNNER_TEMP/Previous.app"
       - name: Replace the application and verify the upgraded and fresh profiles
         run: |
-          sample="$RUNNER_TEMP/avanevis-voice.wav"
+          sample="$RUNNER_TEMP/samples/fa.wav"
           mountpoint="$(mktemp -d "$RUNNER_TEMP/avanevis-mounted.XXXXXXXX")"
           hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" dist/macos-pilot/*.dmg
           trap 'hdiutil detach "$mountpoint"' EXIT
@@ -71,7 +75,7 @@ jobs:
             python -B tests/desktop_upgrade.py "$phase" --work "$RUNNER_TEMP/upgrade" --sample "$sample" --program "$RUNNER_TEMP/AvaNevis Pilot.app"
           done
           python -m playwright install chromium webkit
-          python -B tests/linux_smoke.py "$sample" --mac-app "$RUNNER_TEMP/AvaNevis Pilot.app" --browser webkit
+          python -B tests/linux_smoke.py "$sample" --mac-app "$RUNNER_TEMP/AvaNevis Pilot.app" --browser webkit --all-models
       - uses: actions/upload-artifact@v4
         with:
           name: avanevis-macos-pilot-${{ matrix.architecture }}

@@ -29,6 +29,7 @@ COMMON = (
     "tests/test_live_naming.py", "tests/test_workspace_archive.py", "tests/test_desktop_logs.py",
     "tests/desktop_design_qa.cjs", "tests/desktop_workspaces.cjs",
     "tests/desktop_upgrade.py", "tests/desktop_media.py", "tests/test_desktop_resilience.py",
+    "tests/desktop_models.py",
     "tests/test_app.py", "tests/test_live_recovery.cjs",
 )
 WINDOWS = (

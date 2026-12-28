@@ -572,13 +572,24 @@ def public_model_specs() -> list[dict[str, Any]]:
 
 def job_model_label(job: dict[str, Any]) -> str:
     model_key = job.get("requested_model", DEFAULT_MODEL_KEY)
+    package = job.get("inference_package")
+    if model_key == SHENAVA_MODEL_KEY:
+        if package == SHENAVA_RIZEH_PACKAGE:
+            return "شنوا ریزه ۱٫۶"
+        if package == SHENAVA_MODEL_KEY and RIZEH_PRODUCT:
+            return "شنوا کوچیک ۱٫۰"
+    if model_key == GIVIA_MODEL_KEY:
+        if package == GIVIA_V5_PACKAGE:
+            return "جیوا v5"
+        if package == GIVIA_MODEL_KEY:
+            return "جیوا v3"
     if model_key == LEGACY_MODEL_KEY:
         return str(job.get("model_label") or LEGACY_MODEL_LABEL)
     if model_key in {runtime.TARANEH_MODEL_KEY, runtime.NEMOTRON_MODEL_KEY} and model_key not in MODEL_SPECS:
         return "مدل آزمایشی"
     if model_key in runtime.TINYASR_MODELS and model_key in MODEL_SPECS:
         if model_key == TINYASR_MODEL_KEY and job.get("goya_package") == TINYASR_PERSIAN_PACKAGE:
-            return "گویا (فارسی جدید)"
+            return "گویا (فارسی اختصاصی)"
         return MODEL_SPECS[model_key]["label"]
     return str(
         job.get("model_label")
@@ -1103,8 +1114,11 @@ def run_isolated_transcription(job_id: str) -> None:
     try:
         if stop.is_set():
             raise JobCancelled()
+        actual_package = TINYASR_ARABIC_PACKAGE if language == "ar" else package
+        label = job_model_label(dict(job, inference_package=actual_package))
         update_job(job_id, processing=True, status="loading_model",
-                   stage=f"بارگذاری {job_model_label(job)}", progress=7, started_at=utc_now())
+                   inference_package=actual_package, model_label=label,
+                   stage=f"بارگذاری {label}", progress=7, started_at=utc_now())
         observe(phase)
         with checkpoint_file(job_id).open("w", encoding="utf-8", buffering=1) as checkpoint:
             payload = {"action": "live" if live else "convert", "model": package,
@@ -1121,8 +1135,7 @@ def run_isolated_transcription(job_id: str) -> None:
                     payload["model_path"] = str(model_setup.paths[TINYASR_ARABIC_PACKAGE])
             elif package in runtime.UNPACKED_TINYASR_PACKAGES:
                 payload["beam"] = min(4, limits["beam"])
-            trace.settings.update(package=TINYASR_ARABIC_PACKAGE if language == "ar" else package,
-                                  beam=payload.get("beam"))
+            trace.settings.update(package=actual_package, beam=payload.get("beam"))
             if not tinyasr:
                 trace.start_attempt("sherpa_onnx" if model in runtime.LIVE_MODELS else "ctranslate2")
             events = (
