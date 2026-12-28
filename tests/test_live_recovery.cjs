@@ -5,7 +5,7 @@ const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
-const { chromium } = require("../tmp/product-browser/node_modules/playwright-core");
+const { chromium } = require("playwright-core");
 
 const ROOT = path.resolve(__dirname, "..");
 

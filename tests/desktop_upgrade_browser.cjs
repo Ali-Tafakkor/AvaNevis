@@ -43,7 +43,12 @@ const { chromium } = require("playwright-core");
     await page.waitForFunction(async () => (await (await fetch('/api/goya/base')).json()).base === 'tinyasr-fa');
     await page.waitForFunction(() => document.querySelector('#model option[value="tinyasr-en-fa"]').dataset.goyaBase === 'tinyasr-fa');
     await page.locator("#models .sidebar-close").click();
-    const reply = await page.request.post(`${address}/api/batches`, {multipart: {model: "tinyasr-en-fa", language: "fa", files: {name: "ui-fixture.wav", mimeType: "audio/wav", buffer: fs.readFileSync(audio)}}});
+    // Submit through the form so the workspace actually opens and polls the new queue.
+    await page.locator("#model").selectOption("tinyasr-en-fa");
+    await page.locator("#file-input").setInputFiles({name: "ui-fixture.wav", mimeType: "audio/wav", buffer: fs.readFileSync(audio)});
+    const submitted = page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith("/api/batches"));
+    await page.locator("#submit-button").click();
+    const reply = await submitted;
     assert.ok(reply.ok(), await reply.text());
     const job = (await reply.json()).jobs[0].id;
     await page.waitForFunction(async id => (await (await fetch(`/api/jobs/${id}`)).json()).status === "completed", job, {timeout: 60000});

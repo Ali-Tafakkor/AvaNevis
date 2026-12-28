@@ -1,0 +1,47 @@
+name: Windows desktop
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - release/desktop-3.0.0
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-upgrade:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Set up clean Windows build and test environments
+        shell: pwsh
+        run: |
+          python -m pip install uv imageio-ffmpeg httpx
+          $env:FFMPEG_BINARY = python -c "from imageio_ffmpeg import get_ffmpeg_exe; print(get_ffmpeg_exe())"
+          "FFMPEG_BINARY=$env:FFMPEG_BINARY" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          .\install.ps1 -SkipModelCheck
+      - name: Run desktop regression tests
+        shell: pwsh
+        run: |
+          .\.runtime\python.exe -X utf8 -B -m unittest discover -s tests -p 'test_*.py'
+      - name: Build and verify both Windows installers on a disposable machine
+        shell: pwsh
+        run: .\tests\windows_upgrade.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avanevis-windows-x64
+          path: |
+            dist/windows-x64/*.exe
+            dist/windows-x64/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error

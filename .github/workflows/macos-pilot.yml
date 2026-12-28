@@ -34,7 +34,7 @@ jobs:
       - name: Prepare build tools
         run: |
           test "$(uname -m)" = "${{ matrix.architecture }}"
-          python -m pip install packaging Pillow httpx playwright
+          python -m pip install packaging Pillow httpx playwright imageio-ffmpeg
           rustup default stable
           brew install espeak-ng
       - name: Build and verify disk image

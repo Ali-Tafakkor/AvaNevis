@@ -259,6 +259,9 @@ def main(sample, mac_app=None, browsers=()):
                     assert request(client, "GET", f"/api/jobs/{persian}/download/md").content.strip()
                     assert request(client, "GET", f"/api/jobs/{job}/media").content == sample.read_bytes()
                     print("Both Persian models, independent queues, media deletion and history retention passed.", flush=True)
+                    from desktop_media import check_media
+                    request(client, "PUT", "/api/goya/base", json={"base": GOOYA})
+                    check_media(client, sample)
                     request(client, "POST", "/api/exit")
                 assert launcher.wait(timeout=15) == 0
                 assert not endpoint.exists()

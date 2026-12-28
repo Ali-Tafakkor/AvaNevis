@@ -28,7 +28,7 @@ COMMON = (
     "tests/test_model_setup.py", "tests/test_desktop_transfers.py", "tests/test_desktop_speakers.py",
     "tests/test_live_naming.py", "tests/test_workspace_archive.py", "tests/test_desktop_logs.py",
     "tests/desktop_design_qa.cjs", "tests/desktop_workspaces.cjs",
-    "tests/desktop_upgrade.py", "tests/test_desktop_resilience.py",
+    "tests/desktop_upgrade.py", "tests/desktop_media.py", "tests/test_desktop_resilience.py",
     "tests/test_app.py", "tests/test_live_recovery.cjs",
 )
 WINDOWS = (
@@ -39,7 +39,7 @@ WINDOWS = (
     "packaging/Givia-LICENSE.txt", "packaging/Nava-LICENSE.txt",
     "packaging/tinyasr_cuda/build.py", "packaging/tinyasr_cuda/encoder_projection.rs",
     "packaging/tinyasr_cuda/projection.cu", "packaging/tinyasr_cuda/projection.hlsl",
-    "tests/test_windows_update.py",
+    "tests/test_windows_update.py", "tests/windows_upgrade.ps1",
     "tests/test_desktop_recovery.py", "tests/desktop_checkpoint_smoke.py", "tests/desktop_damaged_audio_smoke.py",
     "tests/desktop_model_switch_smoke.py", "tests/desktop_upgrade_browser.cjs", "tests/desktop_queue_pilot.cjs",
     "tests/desktop_live_naming.cjs", "tests/windows_product_smoke.py", "tests/desktop_tray_smoke.py",
