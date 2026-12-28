@@ -142,4 +142,35 @@ python -B tests/desktop_models.py --program "$work\برنامه آزمایشی s
 if ($LASTEXITCODE) { throw 'Installed language and model checks failed' }
 python -B tests/desktop_extended.py --program "$work\برنامه آزمایشی stable" --profile "$work/extended-profile" --sample $sample --minutes 5 --prepare-speakers
 if ($LASTEXITCODE) { throw 'Speaker limits and long input failed' }
+# Exercise actual uninstall in the two disposable installations only. Install
+# again at the same path and prove the edited job can still be opened.
+foreach ($channel in @('pilot', 'stable')) {
+    $pilot = $channel -eq 'pilot'
+    $id = if ($pilot) { 'AvaNevis.Test' } else { 'WhisperLocal.Windows' }
+    $label = if ($pilot) { 'AvaNevis Pilot' } else { 'AvaNevis' }
+    $suffix = if ($pilot) { 'Pilot-' } else { '' }
+    $folder = Join-Path $work "برنامه آزمایشی $channel"
+    $profile = Join-Path $work "$channel-upgrade"
+    $uninstaller = @(Get-ChildItem -LiteralPath $folder -Filter 'unins*.exe' -File)
+    if ($uninstaller.Count -ne 1 -or $uninstaller[0].Directory.FullName -ne $folder) {
+        throw 'Expected a single disposable uninstaller'
+    }
+    $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$($id)_is1"
+    if ((Get-ItemProperty -LiteralPath $key).InstallLocation.TrimEnd('\') -ne $folder) {
+        throw 'Uninstall registration belongs to another installation'
+    }
+    Invoke-SilentSetup $uninstaller[0].FullName '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+    if ((Test-Path -LiteralPath "$folder/AvaNevis.exe") -or (Test-Path -LiteralPath $key) -or
+        (Test-Path -LiteralPath (Join-Path $desktop "$label $version.lnk"))) {
+        throw "Uninstall did not remove the $channel program, shortcut or registration"
+    }
+    Confirm-FileDigest $other $otherHash
+    Confirm-FileDigest "$folder/models/tinyasr-en-fa/en-fa.tzf.gz" '026ec5da9f9eede7619f2c18e1fe2766a389dd6368f998572d2edc7cb9e36411'
+    if ($pilot) { Confirm-DesktopLink "AvaNevis $version" "$work\برنامه آزمایشی stable\AvaNevis.exe" }
+    $setup = Join-Path $output "AvaNevis-$version-Windows-x64-$($suffix)Setup.exe"
+    Invoke-SilentSetup $setup ($quiet + ' /TASKS=desktop /DIR="' + $folder + '"')
+    Confirm-DesktopLink "$label $version" "$folder\AvaNevis.exe"
+    Invoke-UpgradePhase reopen $folder $profile
+    Write-Host "Verified $channel uninstall and fresh installation with preserved user data and models."
+}
 $checksums | Set-Content -LiteralPath (Join-Path $output 'SHA256SUMS.txt') -Encoding ascii

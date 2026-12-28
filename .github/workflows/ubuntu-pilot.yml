@@ -57,6 +57,13 @@ jobs:
         run: |
           .venv-linux/bin/python -m playwright install --with-deps chromium firefox
           .venv-linux/bin/python -B tests/linux_smoke.py "$RUNNER_TEMP/samples/fa.wav" --browser firefox --all-models
+      - name: Verify that removing and reinstalling the DEB preserves the upgraded profile
+        run: |
+          sudo apt-get remove -y avanevis-pilot
+          test ! -e /usr/bin/avanevis-pilot
+          test ! -e /usr/share/applications/avanevis-pilot.desktop
+          sudo apt-get install -y ./dist/ubuntu-pilot/avanevis-pilot_*_amd64.deb
+          .venv-linux/bin/python -B tests/desktop_upgrade.py reopen --work "$RUNNER_TEMP/upgrade" --sample "$RUNNER_TEMP/samples/fa.wav"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: avanevis-ubuntu-pilot

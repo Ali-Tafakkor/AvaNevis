@@ -944,10 +944,8 @@ async function refreshSystem() {
     const data = await response.json();
     if (request.signal.aborted) return;
     offerResultName(data.pending_title);
-    if ($("#history-card")) {
-      elements.lastBatch.hidden = !data.last_batch;
-      if (data.last_batch) elements.lastBatch.href = "?batch="+data.last_batch;
-    }
+    elements.lastBatch.hidden = !data.last_batch;
+    if (data.last_batch) elements.lastBatch.href = "?batch="+data.last_batch;
     const state = data.model_state.state;
     const availableCount = data.models.filter((model) => model.available).length;
     const currentModel = elements.model.value;

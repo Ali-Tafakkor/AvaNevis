@@ -1,3 +1,6 @@
+// Test only a disposable unpacked Windows installation. Arguments are the test
+// launcher, new profile, offline Nava and Givia v3 ZIP folder, Edge executable
+// and optionally a directory containing two non-private Persian WAV files.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -5,7 +8,17 @@ const { execFileSync } = require("node:child_process");
 const { chromium } = require("playwright-core");
 
 async function verify() {
-  const [launcher, profile, models, edge] = process.argv.slice(2).map((value) => path.resolve(value));
+  const [launcher, profile, models, edge] = process.argv.slice(2, 6).map((value) => path.resolve(value));
+  // Use only an unpacked test installation and an empty disposable profile.
+  const input = process.argv[6] || process.env.WHISPER_QA_AUDIO_DIR || path.join(__dirname, "..", "tmp", "persian-asr-benchmark", "audio");
+  const audio = path.resolve(input);
+  const names = fs.readdirSync(audio).filter(name => name.toLowerCase().endsWith(".wav")).sort().slice(0, 2);
+  assert.equal(names.length, 2, "supply two non-private test WAV files");
+  assert.ok(!fs.existsSync(profile), "profile must be new");
+  assert.ok(!fs.existsSync(path.join(path.dirname(launcher), "models")), "need a fresh, unpacked test build");
+  for (const archive of ["Nava-CT2-Windows.zip", "Givia-Persian-Turbo-CT2-Windows.zip"])
+    assert.ok(fs.existsSync(path.join(models, archive)), archive);
+  fs.mkdirSync(profile, { recursive: true });
   const font = process.env.WHISPER_QA_FONT;
   if (font) {
     const fonts = path.join(profile, "fonts");
@@ -17,43 +30,36 @@ async function verify() {
     stdio: "ignore",
   });
   const [address, token] = fs.readFileSync(path.join(profile, "endpoint"), "utf8").trim().split(/\r?\n/);
+  assert.match(address, /^http:\/\/127\.0\.0\.1:\d+$/);
   const browser = await chromium.launch({ executablePath: edge });
-  const context = await browser.newContext({ viewport: { width: 1280, height: 880 } });
+  const context = await browser.newContext({ colorScheme: "dark", viewport: { width: 1280, height: 880 } });
   const page = await context.newPage();
   await page.addInitScript(() => {
-    window.chrome.webview = { postMessage: (message) => { window.lastNativeMessage = message; } };
+    window.chrome ??= {};
+    window.chrome.webview = new EventTarget();
+    window.chrome.webview.postMessage = message => { window.lastNativeMessage = message; };
   });
+  page.setDefaultTimeout(20000);
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
 
   try {
-    await page.route("**/api/reports/pending", route => route.fulfill({ json: {
-      report: { id: "a".repeat(32), code: "interrupted", phase: "startup", at: "2026-11-29T12:00:00Z" },
-      message: "پایان اجرای قبلی ثبت نشده است.", guidance: "", online: false,
-    } }));
     await page.goto(`${address}/open?key=${token}`);
     assert.equal(new URL(page.url()).pathname, "/");
+    if (await page.locator("#whats-new").isVisible()) await page.locator("#whats-new button[type=submit]").click();
+    await page.locator("#permissions-later").click();
+    await page.locator("#permissions-dialog").waitFor({ state: "hidden" });
     const previousSetup = await page.request.get(address + "/setup", { maxRedirects: 0 });
     assert.equal(previousSetup.headers().location, "/#models");
     assert.equal(await page.locator("#install-model-prompt").isVisible(), true);
-    assert.equal(await page.locator("#open-live").isDisabled(), true);
+    assert.ok(await page.locator("#open-live").isDisabled());
+    assert.ok(await page.locator("#live-model-hint").isVisible());
     assert.equal(await page.locator("header #exit-product").isVisible(), true);
     assert.equal(await page.locator("#copy-diagnostics").count(), 0);
-    const reportNotice = page.locator("#report-notice");
-    await reportNotice.waitFor();
-    assert.equal(await page.locator("#fault-report").isVisible(), false);
-    await reportNotice.click();
-    await page.locator("#fault-time").waitFor();
-    await page.locator("#fault-later").click();
-    await page.reload();
-    await reportNotice.waitFor();
-    assert.equal(await page.locator("#fault-report").isVisible(), false);
-    await page.unroute("**/api/reports/pending");
-    await reportNotice.waitFor({ state: "hidden" });
     const system = await (await page.request.get(address + "/api/system")).json();
     assert.equal(await page.locator(".brand-version").textContent(), system.version);
-    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(8, 26, 35)");
-    assert.ok(await page.evaluate(() => document.querySelector(".background-wave").getBoundingClientRect().height >= window.innerHeight));
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
+    assert.match(await page.evaluate(() => getComputedStyle(document.body, "::before").backgroundImage), /eslimi-dark\.webp/);
     await page.getByRole("button", { name: "راهنما", exact: true }).click();
     await page.getByRole("dialog", { name: "راهنمای آوانویس" }).waitFor();
     await page.keyboard.press("Escape");
@@ -92,11 +98,11 @@ async function verify() {
     assert.equal(await threads.inputValue(), "1");
     await threads.selectOption("0");
     await drawer.locator("#cpu-thread-status").getByText(/ذخیره شد/).waitFor();
-    await hardware.click();
+    await drawer.locator('[data-settings-section="models"]').click();
     await page.waitForFunction(() => document.querySelector("#models").getBoundingClientRect().left > 0);
     await page.screenshot({ path: path.join(profile, "drawer.png"), animations: "disabled" });
     const drawerBox = await drawer.boundingBox();
-    await page.mouse.click(drawerBox.x + drawerBox.width + 70, drawerBox.y + 60);
+    await page.mouse.click(Math.max(1, drawerBox.x / 2), 1);
     await drawer.waitFor({ state: "hidden" });
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
@@ -124,6 +130,8 @@ async function verify() {
       else await route.continue();
     });
     await modelButton.click();
+    const nava = drawer.locator('.model-option').filter({ has: page.locator('[data-model="nava-ct2"]') });
+    if (!await nava.evaluate(el => el.open)) await nava.locator(":scope > summary").click();
     await page.locator('[data-model="nava-ct2"] [data-source="github"]').click();
     await page.locator("#setup-pause").waitFor();
     assert.match(await page.locator("#setup-percent").textContent(), /۲۵/);
@@ -154,36 +162,50 @@ async function verify() {
     await page.locator("#setup-dismiss").click();
     await page.unroute(setupApi);
 
+    // Never submit real diagnostic data or suggestions. The preview, later,
+    // revision, local download and saved paths still go to the installed app.
     const reportActions = [];
-    await page.route(/\/api\/reports\/[a-f0-9]{32}$/, async (route) => {
-      reportActions.push(route.request().postDataJSON());
+    await page.route(/\/api\/reports\/[a-f0-9]{32}$/, async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      const action = route.request().postDataJSON();
+      reportActions.push(action);
+      if (action.action === "send") return route.fulfill({ status: 204 });
       await route.continue();
     });
-    await drawer.locator("#support-settings summary").click();
+    await drawer.locator("#support-settings > summary").click();
     await drawer.locator("#open-manual-report").click();
     const reportDialog = page.getByRole("dialog", { name: "گزارش فنی آوانویس" });
     await reportDialog.locator("summary").click();
-    assert.match(await reportDialog.locator("#fault-preview").textContent(), /"code": "manual_report"/);
-    assert.deepEqual(reportActions, []);
+    const preview = await reportDialog.locator("#fault-preview").textContent();
+    assert.equal(JSON.parse(preview).code, "manual_report");
+    assert.ok(!preview.includes(token));
+    assert.deepEqual(reportActions.filter(a => a.action !== "offered"), []);
     await reportDialog.locator("#fault-later").click();
     await drawer.locator("#open-fault-report").click();
-    await reportDialog.locator("#fault-discard").click();
-    await drawer.locator("#support-feedback").getByText("گزارش حذف شد.").waitFor();
-    assert.deepEqual(reportActions, [{ action: "discard", confirmed: false }]);
-
-    await page.unroute(/\/api\/reports\/[a-f0-9]{32}$/);
-    await page.route(/\/api\/reports\/[a-f0-9]{32}$/, async (route) => {
-      reportActions.push(route.request().postDataJSON());
-      const removal = await page.request.post(route.request().url(), { data: { action: "discard" } });
-      assert.equal(removal.status(), 204);
-      await route.fulfill({ status: 204 });
-    });
+    const inbox = page.locator("#report-inbox");
+    await inbox.locator("li button").filter({ hasText: "گزارش فنی" }).first().click();
+    await reportDialog.locator("#fault-time").waitFor();
+    assert.equal(await reportDialog.locator("#fault-preview").textContent(), preview);
+    const [reportDownload] = await Promise.all([page.waitForEvent("download"), reportDialog.locator("#fault-file").click()]);
+    assert.equal(await reportDownload.failure(), null);
+    assert.deepEqual(JSON.parse(fs.readFileSync(await reportDownload.path(), "utf8")), JSON.parse(preview));
+    await reportDialog.locator("#fault-saved").click();
+    await reportDialog.getByText("فایل گزارش ذخیره شد.").waitFor();
+    await reportDialog.getByRole("button", { name: "بستن", exact: true }).click();
+    await inbox.waitFor();
+    await inbox.getByText("گزارشی در انتظار نیست.").waitFor();
+    await page.keyboard.press("Escape");
+    assert.equal(reportActions.at(-1).action, "saved");
+    assert.equal(reportActions.at(-1).confirmed, true);
+    assert.ok(reportActions.at(-1).revision > 0);
     await drawer.locator("#open-manual-report").click();
     await reportDialog.locator("#fault-send").click();
     await reportDialog.getByText("گزارش فنی با موفقیت ارسال شد.").waitFor();
     assert.equal(await reportDialog.locator("#fault-preview").isVisible(), false);
     await reportDialog.getByRole("button", { name: "بستن", exact: true }).click();
-    assert.deepEqual(reportActions.at(-1), { action: "send", confirmed: true });
+    assert.equal(reportActions.at(-1).action, "send");
+    assert.equal(reportActions.at(-1).confirmed, true);
+    assert.ok(reportActions.at(-1).revision > 0);
 
     const suggestions = [];
     await page.route("**/api/reports/feedback", async (route) => {
@@ -223,7 +245,7 @@ async function verify() {
     await confirm.getByText(/تا بازشدن خودکار نسخهٔ جدید صبر کنید/).waitFor();
     assert.deepEqual(updateActions, [{ action: "download", confirmed: true }]);
     await confirm.getByRole("button", { name: "انصراف", exact: true }).click();
-    assert.equal(await page.evaluate(() => window.lastNativeMessage), undefined);
+    assert.notEqual(await page.evaluate(() => window.lastNativeMessage), "close-avanevis");
     await drawer.getByRole("button", { name: "نصب و بازکردن دوبارهٔ آوانویس", exact: true }).click();
     await confirm.getByRole("button", { name: "شروع نصب", exact: true }).click();
     await page.waitForFunction(() => window.lastNativeMessage === "close-avanevis");
@@ -231,13 +253,12 @@ async function verify() {
     await page.unroute("**/api/update");
     await page.reload();
 
-    const audio = path.join(__dirname, "..", "tmp", "persian-asr-benchmark", "audio");
-    const names = fs.readdirSync(audio).filter((name) => name.endsWith(".wav")).slice(0, 2);
     const [picker] = await Promise.all([page.waitForEvent("filechooser"), page.locator("#drop-zone").click()]);
     assert.equal(picker.isMultiple(), true);
     await picker.setFiles(names.map((name) => path.join(audio, name)));
     assert.equal(await page.locator("#submit-button").isDisabled(), true);
     await modelButton.click();
+    if (!await nava.evaluate(el => el.open)) await nava.locator(":scope > summary").click();
     await page.locator('[data-model="nava-ct2"] [data-source="nearby"]').click();
     await page.waitForFunction(() => !document.querySelector("#submit-button").disabled, null, { timeout: 120000 });
     assert.equal(page.url(), address + "/");
@@ -251,8 +272,17 @@ async function verify() {
     const batch = page.url();
     await page.close();
     const reopened = await context.newPage();
+    reopened.on("pageerror", error => errors.push(error.message));
+    reopened.setDefaultTimeout(15000);
     await reopened.goto(`${address}/open?key=${token}`);
     assert.equal(reopened.url(), batch);
+    for (let i = 0; i < 2; i++) {
+      const dialog = reopened.locator("#result-name-dialog");
+      await dialog.waitFor({ timeout: 180000 });
+      const confirmed = reopened.waitForResponse(r => r.url().endsWith("/title") && r.request().method() === "PUT");
+      await dialog.locator("#result-name-default").click();
+      assert.ok((await confirmed).ok());
+    }
     const secondResult = reopened.locator("#batch-files li").filter({ hasText: names[1] })
       .getByText("مشاهدهٔ متن", { exact: true });
     const [saved] = await Promise.all([
@@ -270,11 +300,14 @@ async function verify() {
     assert.equal(await reopened.locator("#result-title").textContent(), names[1]);
     const pdf = await reopened.request.get(new URL(await reopened.locator("#download-pdf").getAttribute("href"), address).href);
     assert.equal(pdf.status(), 200);
-    await reopened.locator("#save-text").click();
-    await reopened.locator("#history-card summary").click();
-    await reopened.locator("#history-list").getByText(names[1], { exact: true }).waitFor();
+    assert.ok(await reopened.locator("#save-text").isDisabled());
+    await reopened.locator("#open-history").click();
+    const oldResult = reopened.locator("#history-list .history-title").filter({hasText:names[1]});
+    await oldResult.click();
+    await reopened.locator("#result-card").waitFor();
     await reopened.getByRole("button", { name: "تنظیمات", exact: true }).click();
-    await reopened.locator(".model-option summary").filter({ hasText: "جیوا" }).click();
+    await reopened.locator(".model-option > summary").filter({ hasText: "جیوا" }).click();
+    await reopened.locator("summary").filter({ hasText: "بستهٔ جیوا v3" }).click();
     await reopened.locator('[data-model="givia-persian-turbo"] input').setInputFiles(path.join(models, "Givia-Persian-Turbo-CT2-Windows.zip"));
     await reopened.waitForFunction(() => !document.querySelector('#model option[value="givia-persian-turbo"]').disabled, null, { timeout: 180000 });
     await reopened.getByRole("button", { name: "بستن تنظیمات" }).click();
@@ -282,13 +315,17 @@ async function verify() {
     await reopened.locator("#delete-batch").click();
     await reopened.locator("#confirm-submit").click();
     await reopened.waitForURL(address + "/");
-    await reopened.locator("#history-list").getByText(names[1], { exact: true }).waitFor();
+    await reopened.locator("#open-history").click();
+    await oldResult.waitFor();
     await reopened.goto(`${address}/open?key=${token}`);
     assert.equal(reopened.url(), address + "/");
     await reopened.locator("header #exit-product").click();
     await reopened.getByRole("status").filter({ hasText: "برنامه بسته شد" }).waitFor();
     assert.deepEqual(errors, []);
-    console.log("Drawer, backdrop, palette, font, version, mobile layout, setup, browser reopen and model import passed.");
+    console.log("Settings, fresh install, diagnostics, simulated feedback and update, queue reopen and two offline models passed.");
+  } catch (error) {
+    console.error("Page errors:", errors);
+    throw error;
   } finally {
     await context.request.post(address + "/api/exit").catch(() => {});
     await browser.close();
@@ -296,6 +333,6 @@ async function verify() {
 }
 
 verify().catch((error) => {
-  console.error(error);
+  console.error(String(error.stack || error).replace(/([?&]key=)[^\s&"']+/g, "$1[redacted]"));
   process.exitCode = 1;
 });

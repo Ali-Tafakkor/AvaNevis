@@ -98,6 +98,69 @@ function fixture() {
     ${ids.map(id => `<button id="${id}">${id}</button>`).join("")}`;
 }
 
+test("live capture requires an installed language, including after an in-place model change", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.WHISPER_QA_CHROME ||
+    "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
+  const errors = [];
+  try {
+    const page = await browser.newPage();
+    page.on("pageerror", error => errors.push(error.message));
+    await page.setContent(fixture());
+    await page.evaluate(() => {
+      const byId = id => document.getElementById(id);
+      byId("live-card").dataset.goyaLive = "true";
+      byId("model").options[0].disabled = true;
+      // The file selector also offers Gooya before installation to allow downloads.
+      const option = new Option("Gooya", "tinyasr-en-fa");
+      option.dataset.goyaLanguages = JSON.stringify({ fa: false, en: false, ar: false });
+      byId("model").add(option);
+      byId("live-model").add(new Option("Choose", ""), 0);
+      byId("live-model").add(new Option("Gooya", "tinyasr-en-fa"));
+      byId("live-model").value = "";
+      const direct = document.createElement("select");
+      direct.id = "direct-model";
+      direct.add(new Option("Gooya", "tinyasr-en-fa"));
+      direct.add(new Option("Shiva", "shenava-koochik"));
+      document.body.appendChild(direct);
+      byId("live-language").add(new Option("EN", "en"));
+      byId("live-language").add(new Option("AR", "ar"));
+    });
+    await page.addScriptTag({path: path.join(ROOT, "static", "live.js")});
+    const open = page.locator("#open-live");
+    const model = page.locator("#live-model");
+    assert.ok(await open.isDisabled());
+    assert.ok(await page.locator("#live-model-hint").isVisible());
+    for (const shiva of [false, true]) {
+      for (const mask of [1, 2, 4, 3, 5, 6, 7, 0]) {
+        const ready = {fa: Boolean(mask & 1), en: Boolean(mask & 2), ar: Boolean(mask & 4)};
+        await page.evaluate(({ready, shiva}) => {
+          const options = document.getElementById("model").options;
+          options[0].disabled = !shiva;
+          options[1].dataset.goyaLanguages = JSON.stringify(ready);
+          // /api/system may complete after the original models-changed event.
+        }, {ready, shiva});
+        assert.equal(await open.isEnabled(), shiva || Boolean(mask));
+        assert.equal(await model.locator('[value="tinyasr-en-fa"]').isEnabled(), Boolean(mask));
+        assert.equal(await model.locator('[value="shenava-koochik"]').isEnabled(), shiva);
+        assert.equal(await page.locator('#direct-model [value="tinyasr-en-fa"]').isEnabled(), ready.fa);
+        assert.equal(await page.locator('#direct-model [value="shenava-koochik"]').isEnabled(), shiva);
+        if (mask) {
+          await model.selectOption("tinyasr-en-fa");
+          const selected = await page.locator("#live-language").inputValue();
+          assert.ok(ready[selected]);
+          for (const [lang, enabled] of Object.entries(ready)) {
+            assert.equal(await page.locator(`#live-language option[value="${lang}"]`).isEnabled(), enabled);
+          }
+        } else {
+          assert.equal(await model.inputValue(), "");
+          assert.ok(await page.locator("#live-model-next").isDisabled());
+        }
+      }
+    }
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 async function prepare(page, behavior) {
   await page.setContent(fixture());
   await page.evaluate(behavior => {

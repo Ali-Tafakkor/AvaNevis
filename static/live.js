@@ -2,6 +2,7 @@
   const get = (id) => document.getElementById(id);
   const liveModel = get("live-model");
   const fileModel = get("model");
+  const directModel = get("direct-model");
   const open = get("open-live");
   const card = get("live-card");
   const chooseModel = get("live-model-control");
@@ -66,13 +67,21 @@
 
   const bars = Array.from({ length: 40 }, () => meter.appendChild(document.createElement("i")));
 
+  function goyaLanguages() {
+    const source = fileModel.querySelector(`option[value="${goya}"]`);
+    return JSON.parse(source?.dataset.goyaLanguages || "{}");
+  }
+
   function syncButton() {
     const available = [];
     for (const option of liveModel.options) {
       if (!option.value) continue;
       const fileOption = fileModel.querySelector(`option[value="${option.value}"]`);
-      const installed = document.querySelector(`[data-installed="${option.value}"]:not([hidden])`);
-      option.disabled = !fileOption || (fileOption.disabled && !installed);
+      // Gooya remains selectable for file downloads even before the first
+      // language is installed. Live capture needs a usable language now.
+      option.disabled = option.value === goya
+        ? !Object.values(goyaLanguages()).some(Boolean)
+        : !fileOption || fileOption.disabled;
       if (!option.disabled) available.push(option);
     }
     if (liveModel.selectedOptions[0]?.disabled && liveModel.value) {
@@ -86,6 +95,10 @@
       syncLanguage();
       modelNext.disabled = selecting || !liveModel.value;
     }
+    for (const option of directModel?.options || []) {
+      const source = available.find(item => item.value === option.value);
+      option.disabled = !source || modelLanguageUnavailable(source);
+    }
     open.disabled = !available.length;
     get("live-model-hint").hidden = !open.disabled;
   }
@@ -94,7 +107,7 @@
     const show = liveModel.value === goya;
     get("live-language-control").hidden = !show;
     if (!show) return;
-    const languages = JSON.parse(fileModel.querySelector(`option[value="${goya}"]`).dataset.goyaLanguages || "{}");
+    const languages = goyaLanguages();
     for (const option of liveLanguage.options) option.disabled = !languages[option.value];
     if (liveLanguage.selectedOptions[0]?.disabled || !liveLanguage.value) {
       liveLanguage.value = [...liveLanguage.options].find(option => !option.disabled)?.value || "";
@@ -591,9 +604,7 @@
     }
   }
   function modelLanguageUnavailable(option) {
-    if (option.value !== goya) return false;
-    const installed = fileModel.querySelector(`option[value="${goya}"]`);
-    return !JSON.parse(installed?.dataset.goyaLanguages || "{}").fa;
+    return option.value === goya && !goyaLanguages().fa;
   }
   start.onclick = () => startCapture();
 
@@ -606,7 +617,7 @@
     const hotkey = get("direct-hotkey");
     const keyField = get("direct-key");
     const directStatus = get("direct-status");
-    const model = get("direct-model");
+    const model = directModel;
     const dialog = get("direct-shortcut-dialog");
     const captureBox = get("direct-shortcut-capture");
     const keyPreview = get("direct-shortcut-preview");
@@ -701,14 +712,6 @@
       if (dialog.open && held.size) resetCapture();
     }
 
-    function syncDirectModels() {
-      syncButton();
-      for (const option of model.options) {
-        const source = [...liveModel.options].find(item => item.value === option.value);
-        option.disabled = !source || source.disabled || modelLanguageUnavailable(source);
-      }
-    }
-
     function showSection(direct) {
       if (window.showAvaNevisSection) window.showAvaNevisSection(direct ? "direct" : "conversion");
       else { panel.hidden = !direct; conversion.hidden = direct; }
@@ -725,8 +728,6 @@
     directButton.onclick = () => showSection(true);
     conversionButton.onclick = () => showSection(false);
     for (const control of [enabled, tray, hotkey, model]) control.onchange = () => saveSettings();
-    syncDirectModels();
-    window.addEventListener("models-changed", syncDirectModels);
     get("direct-change-key").onclick = () => {
       resetCapture();
       native.postMessage({ action: "direct-capture", active: true });
@@ -779,7 +780,7 @@
         hotkey.checked = data.hotkey;
         model.value = data.model;
         keyField.textContent = formatKeys(data.keys);
-        syncDirectModels();
+        syncButton();
       } else if (data?.action === "direct-checked" && data.check === check && dialog.open) {
         approved = ["available", "custom"].includes(data.result);
         keySave.disabled = !approved;

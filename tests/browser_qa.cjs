@@ -1,8 +1,9 @@
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const { chromium } = require("playwright");
+const { chromium } = require("playwright-core");
 
 const address = process.env.WHISPER_QA_ADDRESS || "http://127.0.0.1:7860";
+assert.ok(["localhost", "127.0.0.1"].includes(new URL(address).hostname));
 const sampleAudio = process.env.WHISPER_QA_AUDIO;
 const batchAudio = JSON.parse(process.env.WHISPER_QA_BATCH_AUDIO || "[]");
 const modelKeys = ["givia-persian-turbo", "nava-ct2"];
@@ -59,7 +60,8 @@ async function verifyTranscription(page, model) {
   assert.equal((await pdf.body()).subarray(0, 4).toString(), "%PDF");
   const markdown = await page.request.get(`${address}${await page.locator("#download-md").getAttribute("href")}`);
   assert.equal(markdown.status(), 200);
-  assert.match(await markdown.text(), /\[\d\d:\d\d:\d\d - \d\d:\d\d:\d\d\]/);
+  const plain = value => value.replace(/\s+/gu, " ").trim();
+  assert.equal(plain(await markdown.text()), plain(job.transcript));
   console.log(JSON.stringify({ model, duration: job.duration_seconds, segments: job.segments.length, lastSegmentEnd: job.segments.at(-1).end }));
   await page.locator("#new-job").click();
 }
@@ -100,7 +102,7 @@ async function verifyBatch(page) {
 
     const md = await page.request.get(`${address}${await page.locator("#download-md").getAttribute("href")}`);
     assert.equal(md.status(), 200);
-    assert.ok((await md.text()).includes(job.transcript));
+    assert.equal((await md.text()).replace(/\s+/gu, " ").trim(), job.transcript.replace(/\s+/gu, " ").trim());
     const pdf = await page.request.get(`${address}${await page.locator("#download-pdf").getAttribute("href")}`);
     assert.equal(pdf.status(), 200);
     assert.equal((await pdf.body()).subarray(0, 4).toString(), "%PDF");
