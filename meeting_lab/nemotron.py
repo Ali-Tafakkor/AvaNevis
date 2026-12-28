@@ -81,7 +81,10 @@ def create_engine(weights, threads=4):
                 break
             recent = embeds[0,-len(part)//8:][:step//8]
             previous = np.concatenate([cache,recent])
-            probs = (1/(1+np.exp(-logits[0]))).reshape(-1,8,8).mean(1)
+            # Extreme negative scores on long meetings overflow exp in float32.
+            # Bound only the cache probabilities and retain the original logits.
+            bounded = np.clip(logits[0], -80, 80)
+            probs = (1/(1+np.exp(-bounded))).reshape(-1,8,8).mean(1)
             probs[:len(history)] = history
             cutoff = len(previous)-40
             compressed, history = compress(previous[:cutoff],probs[:cutoff],silence)

@@ -1,11 +1,39 @@
 import re
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
 import app as product
 from diarization import apply_edits, build_conversation, conversation_plain, conversation_lines, single_speaker
 from meeting_lab.fusion import group_words, review_attribution, review_pairs
+from meeting_lab import nemotron
+
+
+class SpeakerCacheTests(unittest.TestCase):
+    def test_strongly_negative_logits_do_not_overflow_the_next_window(self):
+        def inference(_outputs, tensors):
+            size = tensors["attention_mask"].shape[1]
+            logits = np.zeros((1, size * 8, 8), np.float32)
+            logits[:, :, 0] = -1000
+            logits[:, :, 1] = 1000
+            return logits, np.zeros((1, size, 512), np.float32), np.zeros((1, 512), np.float32)
+
+        with patch.object(nemotron.rt, "InferenceSession") as session, \
+                patch.object(nemotron, "compress", wraps=nemotron.compress) as compress:
+            session.return_value.run.side_effect = inference
+            engine = nemotron.create_engine(Path("."), threads=1)
+            with np.errstate(over="raise", invalid="raise"):
+                result = engine(np.zeros(2800 * 160, np.float32))
+        self.assertEqual(result.shape, (2800, 8))
+        self.assertTrue(np.all(result[:, 0] == -1000))
+        self.assertTrue(np.all(result[:, 1] == 1000))
+        compress.assert_called_once()
+        probabilities = compress.call_args.args[1]
+        self.assertTrue(np.all(np.isfinite(probabilities)))
+        self.assertTrue(np.all(probabilities[:, 0] < 1e-30))
+        self.assertTrue(np.all(probabilities[:, 1] == 1))
+        self.assertTrue(np.all(probabilities[:, 2:] == .5))
 
 
 class ConversationTests(unittest.TestCase):

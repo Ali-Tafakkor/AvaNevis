@@ -38,6 +38,7 @@ const jobs = [
   transcript, duration_seconds:10, processed_seconds:10, eta_seconds:0, preview:transcript,
   error:null, segments:[{text:transcript,start:0,end:10}], transcription_seconds:2
 }));
+jobs[0].segments[0].stream_recovered = true;
 
 function seed() {
   // 10 seconds of mono PCM silence. Each result gets its own media endpoint.
@@ -195,6 +196,7 @@ async function exercise(page, base, token, wave) {
   await closeActive();
   await home();
   await history(jobs[0]);
+  assert.ok((await get("#result-warning").textContent()).includes("بازیابی متن"));
   assert.equal(await tabs.count(),1);
   await media.evaluate(el=>{el.muted=true;return el.play();});
   assert.equal(await media.evaluate(el=>el.paused),false);
@@ -216,6 +218,7 @@ async function exercise(page, base, token, wave) {
   const saved = page.waitForResponse(r=>r.url().endsWith("/"+jobs[0].id+"/transcript") && r.request().method()==="PUT");
   await get("#transcript").fill(revised);
   await history(jobs[1]);
+  assert.equal(await get("#result-warning").isVisible(),false);
   assert.ok((await saved).ok());
   assert.equal(await tabs.count(),2);
   assert.equal(await media.evaluate(el=>el.paused),true);

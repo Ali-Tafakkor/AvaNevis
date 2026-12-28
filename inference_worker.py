@@ -12,6 +12,7 @@ import time
 import tempfile
 import wave
 from contextlib import contextmanager, nullcontext
+from itertools import chain
 from pathlib import Path
 
 from support_diagnostics import peak_working_set_mib
@@ -363,6 +364,42 @@ def open_local_media(path):
         yield container
 
 
+def replay_file_window(model, audio, capture_words):
+    """Run the same PCM through the streaming recognizer, without opening a microphone."""
+    from tinyasr_engine import live_word_segment
+
+    def committed(events):
+        for event in events:
+            if event["type"] != "commit":
+                continue
+            words = event["words"]
+            if part := live_word_segment(words):
+                yield (*part, words) if capture_words else part
+
+    # Match the 320 ms live packets, including a final short packet. Never use
+    # preview text: it can be superseded by a later commit or the final flush.
+    width = SAMPLE_RATE * 320 // 1000
+    with model.live_session() as handle:
+        for begin in range(0, len(audio), width):
+            yield from committed(model.live_events(handle, audio[begin:begin + width]))
+        yield from committed(model.live_events(handle))
+
+
+def tinyasr_file_segments(model, audio, key, capture_words):
+    """Keep normal decoding intact. Retry only a wholly missed, non-quiet window."""
+    parts = iter(model.segments(audio, include_words=True) if capture_words else model.segments(audio))
+    first = next(parts, None)
+    if first is not None:
+        return chain((first,), parts), False
+    if key not in TINYASR_LIVE_PACKAGES or len(audio) < SAMPLE_RATE // 4:
+        return (), False
+    # Skip silence, constant offsets and the quantization floor. This is only
+    # a cost guard; the model still decides whether speech was present.
+    if not (float(audio.max()) - float(audio.min()) > 0.001):
+        return (), False
+    return replay_file_window(model, audio, capture_words), True
+
+
 def timed_words(words, offset, duration, floor):
     for word in words:
         start = max(floor, min(word["start"], duration))
@@ -400,6 +437,7 @@ def convert(payload: dict, model, set_phase) -> None:
             window_duration = len(audio) / SAMPLE_RATE
             actual = offset + window_duration
             word_floor = 0.0
+            replayed = False
             set_phase("transcribe")
             if streaming:
                 for begin in range(0, len(audio), NEMOTRON_CHUNK_SAMPLES):
@@ -412,7 +450,7 @@ def convert(payload: dict, model, set_phase) -> None:
             elif key in TINYASR_MODELS:
                 if hasattr(model, "prepare"):
                     model.prepare(audio, remaining_seconds=max(0.0, duration - offset))
-                parts = model.segments(audio, include_words=True) if capture_words else model.segments(audio)
+                parts, replayed = tinyasr_file_segments(model, audio, key, capture_words)
             elif key == "nava-ct2":
                 parts = nava_segments(model, audio)
             elif key in {GIVIA_V5_PACKAGE, TARANEH_MODEL_KEY}:
@@ -428,7 +466,7 @@ def convert(payload: dict, model, set_phase) -> None:
                 end = max(start, min(end, window_duration))
                 if text:
                     prompt = (prompt + " " + text)[-160:]
-                    extra = {}
+                    extra = {"stream_recovered": True} if replayed else {}
                     if details:
                         words = list(timed_words(details[0], offset, window_duration, word_floor))
                         if words:

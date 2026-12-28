@@ -162,6 +162,9 @@ function updateResultActions(result) {
       message += " صدای ضبط‌شده در تاریخچه ذخیره شده است.";
     else if (elements.saveText && !result.history_saved_at)
       message += " اگر اینجا متن بنویسید، در تاریخچه ذخیره می‌شود.";
+  } else if (!empty && !result.edit_revision && Array.isArray(result.segments)
+      && result.segments.some(segment => segment?.stream_recovered)) {
+    message = "برنامه برای بازیابی متن، صدای فایل را با روش پردازش زنده هم بررسی کرد. متن را با پخش صدا بازبینی کنید.";
   }
   if (warning.textContent !== message) warning.textContent = message;
   warning.hidden = !message;

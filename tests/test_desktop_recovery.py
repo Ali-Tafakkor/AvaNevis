@@ -50,6 +50,81 @@ class FakeCudaDriver:
 
 
 class DesktopRecoveryTests(unittest.TestCase):
+    def test_file_text_is_kept_lazily_and_never_duplicated_by_replay(self):
+        audio = np.linspace(-.2, .2, 16000, dtype=np.float32)
+        words = [{"start": .01, "end": .1, "text": "سلام"}]
+        def normal():
+            yield .01, .1, "سلام", words
+            yield .2, .6, "دوباره", []
+            raise RuntimeError("decoder stopped")
+        model = Mock()
+        model.segments.return_value = normal()
+        parts, replayed = worker.tinyasr_file_segments(model, audio, "tinyasr-en-fa", True)
+        self.assertFalse(replayed)
+        self.assertEqual(next(parts), (.01, .1, "سلام", words))
+        self.assertEqual(next(parts), (.2, .6, "دوباره", []))
+        with self.assertRaisesRegex(RuntimeError, "decoder stopped"):
+            next(parts)
+        model.segments.assert_called_once_with(audio, include_words=True)
+        model.live_session.assert_not_called()
+
+    def test_file_replay_commits_only_final_words_and_uses_every_sample_once(self):
+        audio = np.linspace(-.1, .1, 12001, dtype=np.float32)
+        words = [{"start": .01, "end": .15, "text": "می"},
+                 {"start": .15, "end": .3, "text": "روم", "join": True}]
+        final = [{"start": .65, "end": .72, "text": "خانه"}]
+        for key in ("tinyasr-en-fa", "tinyasr-fa", "shenava-rizeh-v1.6"):
+            for capture in (True, False):
+                with self.subTest(key=key, capture=capture):
+                    model = Mock()
+                    model.segments.return_value = iter(())
+                    model.live_session.return_value = nullcontext(123)
+                    model.live_events.side_effect = [
+                        [{"type": "partial", "open": words, "tail": final}],
+                        [{"type": "commit", "words": words}], [{"type": "commit", "words": []}],
+                        [{"type": "commit", "words": final}],
+                    ]
+                    parts, replayed = worker.tinyasr_file_segments(model, audio, key, capture)
+                    expected = [(.01, .3, "میروم", words), (.65, .72, "خانه", final)]
+                    self.assertTrue(replayed)
+                    self.assertEqual(list(parts), expected if capture else [item[:3] for item in expected])
+                    pushes = model.live_events.call_args_list
+                    self.assertEqual(pushes[-1].args, (123,))
+                    chunks = [event.args[1] for event in pushes[:-1]]
+                    self.assertEqual(list(map(len, chunks)), [5120, 5120, 1761])
+                    np.testing.assert_array_equal(np.concatenate(chunks), audio)
+
+    def test_quiet_short_or_file_only_input_does_not_open_stream(self):
+        for key, audio in (
+            ("tinyasr-en-fa", np.zeros(48000)), ("tinyasr-fa", np.full(8000, .05)),
+            ("tinyasr-en-fa", np.linspace(-.0001, .0001, 16000)),
+            ("tinyasr-fa", np.linspace(-1, 1, 3999)), ("lombalo", np.linspace(-1, 1, 16000)),
+        ):
+            model = Mock()
+            model.segments.return_value = iter(())
+            self.assertEqual(worker.tinyasr_file_segments(model, audio, key, False), ((), False))
+            model.live_session.assert_not_called()
+
+    def test_file_replay_is_marked_only_in_the_recovered_window_and_keeps_offsets(self):
+        model = SimpleNamespace(segments=Mock(side_effect=[iter(()), iter([(.1, .3, "بعدی", [])])]),
+                                live_session=Mock(return_value=nullcontext(12)))
+        word = {"start": .3, "end": .8, "text": "آزمون"}
+        model.live_events = lambda handle, packet=None: [] if packet is not None else [{"type": "commit", "words": [word]}]
+        stream = SimpleNamespace(codec_context=SimpleNamespace(thread_count=1), duration=2, time_base=1)
+        source = SimpleNamespace(streams=SimpleNamespace(audio=[stream]))
+        data = np.linspace(-.1, .1, 8000, dtype=np.float32)
+        with patch.object(worker, "emit") as emit, patch.object(worker, "open_local_media", return_value=nullcontext(source)), \
+                patch.object(worker, "recoverable_audio_windows", return_value=[(.5, data), (1., data)]):
+            worker.convert({"media": "local", "model": "tinyasr-en-fa", "capture_words": True,
+                            "threads": 2}, model, lambda phase: None)
+        segments = [c.kwargs for c in emit.call_args_list if c.args == ("segment",)]
+        self.assertEqual(len(segments), 2)
+        self.assertEqual(segments[0], {"start": .8, "end": 1., "text": "آزمون", "stream_recovered": True,
+                                       "words": [{"start": .8, "end": 1., "text": "آزمون"}]})
+        self.assertNotIn("stream_recovered", segments[1])
+        self.assertEqual(segments[1]["start"], 1.1)
+        model.live_session.assert_called_once_with()
+
     def test_cuda_keeps_native_driver_and_diagnostics_separate(self):
         for capability, reject_binary, expected in (
             ((7, 5), False, "sm75"), ((7, 5), True, "ptx"), ((8, 6), False, "ptx"),

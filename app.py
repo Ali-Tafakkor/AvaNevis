@@ -1203,6 +1203,8 @@ def run_isolated_transcription(job_id: str) -> None:
                             raise JobCancelled()
                         part = {"start": round(event["start"], 3), "end": round(event["end"], 3),
                                 "text": event["text"]}
+                        if event.get("stream_recovered"):
+                            part["stream_recovered"] = True
                         checkpoint.write(json.dumps(part, ensure_ascii=False) + "\n")
                         collected.append(part)
                         if capture_words:

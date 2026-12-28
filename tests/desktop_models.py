@@ -98,7 +98,7 @@ def submit_live(client, model, language, data):
     return start["id"]
 
 
-def verify_case(client, model, data, language, live, package, *, difficult=False):
+def verify_case(client, model, data, language, live, package, *, silence=False):
     started = time.monotonic()
     if live:
         key = submit_live(client, model, language, data)
@@ -122,7 +122,12 @@ def verify_case(client, model, data, language, live, package, *, difficult=False
     assert job["duration_seconds"] > 0
     assert job["detected_language"] == language and job["requested_model"] == model
     assert job["inference_package"] == package
-    if difficult and not text:
+    recovered = any(part.get("stream_recovered") for part in job["segments"])
+    if recovered:
+        assert not live and not silence and text
+        print("Recovered missing file speech using final streaming words", language, flush=True)
+    if silence:
+        assert not text and not recovered
         # A silent result should keep reproducible audio. Live recordings
         # remain in history even without text. Files enter it on first edit.
         assert bool(job["history_saved_at"]) == live
@@ -145,6 +150,8 @@ def verify_case(client, model, data, language, live, package, *, difficult=False
     else:
         assert request(client, "GET", route + "/media").content == data
     title = f"آزمون {language} {package} " + ("زنده" if live else "فایل")
+    if silence:
+        title += " سکوت"
     request(client, "PUT", f"/api/history/{key}/title", json={"title": title})
     for extension in ("md", "docx", "pdf"):
         result = request(client, "GET", f"{route}/download/{extension}")
@@ -181,8 +188,15 @@ def check_models(client, samples, suites, *, download=()):
                 history[key] = title
                 challenge = samples / f"{language}-espeak.wav"
                 if language in ("en", "ar") and challenge.is_file():
-                    key, title = verify_case(client, model, challenge.read_bytes(), language, live, package,
-                                             difficult=True)
+                    key, title = verify_case(client, model, challenge.read_bytes(), language, live, package)
+                    assert key not in history
+                    history[key] = title
+                if package == GOYA and language == "fa":
+                    buffer = BytesIO()
+                    with wave.open(buffer, "wb") as silent:
+                        silent.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                        silent.writeframes(bytes(64000))
+                    key, title = verify_case(client, model, buffer.getvalue(), language, live, package, silence=True)
                     assert key not in history
                     history[key] = title
     rows = request(client, "GET", "/api/history").json()
