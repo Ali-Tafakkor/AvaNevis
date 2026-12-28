@@ -56,8 +56,8 @@ SelectDirLabel3=مدل‌ها در زیرپوشهٔ models همین مسیر ذ�
 SelectDirBrowseLabel=برای انتخاب پوشهٔ دیگر روی «تغییر…» بزنید.
 ButtonWizardBrowse=تغییر...
 ButtonBrowse=تغییر...
-DiskSpaceGBLabel=برای برنامه و همهٔ مدل‌ها، ۶ گیگابایت فضای آزاد در نظر بگیرید.
-DiskSpaceMBLabel=برای برنامه و همهٔ مدل‌ها، ۶ گیگابایت فضای آزاد در نظر بگیرید.
+DiskSpaceGBLabel=برای دریافت و نصب همهٔ مدل‌ها ۸ گیگابایت فضای آزاد پیشنهاد می‌شود. نصب یک مدل فضای کمتری می‌خواهد.
+DiskSpaceMBLabel=برای دریافت و نصب همهٔ مدل‌ها ۸ گیگابایت فضای آزاد پیشنهاد می‌شود. نصب یک مدل فضای کمتری می‌خواهد.
 SetupAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج» بزنید و سپس نصب را ادامه دهید.
 UninstallAppRunningError=آوانویس باز است. در صفحهٔ برنامه روی «خروج» بزنید و سپس حذف را ادامه دهید.
 
@@ -175,15 +175,19 @@ end;
 
 function ShortcutTargets(const Link, Target: String): Boolean;
 var
-  Shell, Shortcut: Variant;
+  Shell, Folder, Item, Shortcut: Variant;
   ShortcutTarget: String;
 begin
   Result := False;
   if not FileExists(Link) then Exit;
   try
-    Shell := CreateOleObject('WScript.Shell');
-    Shortcut := Shell.CreateShortcut(Link);
-    ShortcutTarget := Shortcut.TargetPath;
+    { WScript.Shell can replace Persian characters in TargetPath with '?'.
+      Read the Unicode path through Explorer and leave unknown links alone. }
+    Shell := CreateOleObject('Shell.Application');
+    Folder := Shell.NameSpace(ExtractFileDir(Link));
+    Item := Folder.ParseName(ExtractFileName(Link));
+    Shortcut := Item.GetLink;
+    ShortcutTarget := Shortcut.Path;
     Result := (ShortcutTarget <> '') and (CompareText(ExpandFileName(ShortcutTarget), ExpandFileName(Target)) = 0);
   except
     Log('Could not inspect shortcut: ' + Link);

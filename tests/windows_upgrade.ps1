@@ -39,10 +39,12 @@ function Invoke-UpgradePhase([string]$Phase, [string]$Folder, [string]$Profile) 
 }
 
 function Confirm-DesktopLink([string]$Shortcut, [string]$Target) {
-    $link = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) "$Shortcut.lnk"
+    $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+    $link = Join-Path $desktop "$Shortcut.lnk"
     if (!(Test-Path -LiteralPath $link -PathType Leaf)) { throw "Missing $Shortcut" }
-    $shell = New-Object -ComObject WScript.Shell
-    if ($shell.CreateShortcut($link).TargetPath -ne $Target) { throw "Wrong desktop shortcut for $Shortcut" }
+    $shell = New-Object -ComObject Shell.Application
+    $actual = $shell.Namespace($desktop).ParseName("$Shortcut.lnk").GetLink.Path
+    if ($actual -ne $Target) { throw "Wrong desktop shortcut for $Shortcut" }
 }
 
 # Fetch the compiler and its Persian translation at the same reviewed revision.
@@ -66,6 +68,13 @@ foreach ($row in Get-Content -LiteralPath (Join-Path $fixtures 'SHA256SUMS.txt')
 if ($expected.Count) { throw 'Missing speech inputs' }
 
 $checksums = @()
+$desktop = [Environment]::GetFolderPath('DesktopDirectory')
+$other = Join-Path $desktop 'AvaNevis 0.1.0.lnk'
+if (Test-Path -LiteralPath $other) { throw 'Test requires an empty desktop' }
+$fixture = (New-Object -ComObject WScript.Shell).CreateShortcut($other)
+$fixture.TargetPath = $compiler
+$fixture.Save()
+$otherHash = (Get-FileHash -LiteralPath $other).Hash
 foreach ($channel in @('stable', 'pilot')) {
     $pilot = $channel -eq 'pilot'
     $id = if ($pilot) { 'AvaNevis.Test' } else { 'WhisperLocal.Windows' }
@@ -81,6 +90,7 @@ foreach ($channel in @('stable', 'pilot')) {
     $old = Join-Path $work $previous
     Receive-CheckedFile "$archiveBase/$previous" $old $oldHash
     Invoke-SilentSetup $old ($quiet + ' /TASKS=desktop /DIR="' + $folder + '"')
+    Confirm-DesktopLink 'AvaNevis 2.0.0' $launcher
     Invoke-UpgradePhase before $folder $profile
 
     # These are the unchanged TinyASR adapter and shaders from the verified
@@ -105,6 +115,10 @@ foreach ($channel in @('stable', 'pilot')) {
     if ((Get-Item -LiteralPath $launcher).VersionInfo.FileVersion -ne "$version.0") { throw 'Wrong installed version' }
     if ((Get-Content -LiteralPath "$folder/upgraded-version.txt" -Raw) -ne $version) { throw 'No upgrade marker' }
     Confirm-DesktopLink "$label $version" $launcher
+    if (Test-Path -LiteralPath (Join-Path $desktop 'AvaNevis 2.0.0.lnk')) {
+        throw 'Stale shortcut after upgrade in a Persian directory'
+    }
+    Confirm-FileDigest $other $otherHash
     Invoke-UpgradePhase after $folder $profile
     Invoke-UpgradePhase reopen $folder $profile
 
