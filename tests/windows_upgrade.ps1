@@ -52,13 +52,18 @@ Receive-CheckedFile 'https://raw.githubusercontent.com/jrsoftware/issrc/is-7_1_1
 $quiet = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
 Invoke-SilentSetup $compiler ($quiet + ' /CURRENTUSER /NOICONS /DIR="' + $inno + '"')
 
-# Only the three synthetic inputs from this workflow are used for recognition.
+# Use only the five checked synthetic inputs from the shared workflow.
 $fixtures = Join-Path $env:RUNNER_TEMP 'samples'
 $sample = Join-Path $fixtures 'fa.wav'
+$expected = @('ar.wav', 'ar-espeak.wav', 'en.wav', 'en-espeak.wav', 'fa.wav')
 foreach ($row in Get-Content -LiteralPath (Join-Path $fixtures 'SHA256SUMS.txt')) {
-    if ($row -notmatch '^([a-f0-9]{64})  ((?:en|ar|fa)[.]wav)$') { throw 'Unexpected speech input' }
+    if ($row -notmatch '^([a-f0-9]{64})  ([a-z-]+[.]wav)$' -or $Matches[2] -cnotin $expected) {
+        throw 'Unexpected speech input'
+    }
     Confirm-FileDigest (Join-Path $fixtures $Matches[2]) $Matches[1]
+    $expected = @($expected | Where-Object { $_ -cne $Matches[2] })
 }
+if ($expected.Count) { throw 'Missing speech inputs' }
 
 $checksums = @()
 foreach ($channel in @('stable', 'pilot')) {
