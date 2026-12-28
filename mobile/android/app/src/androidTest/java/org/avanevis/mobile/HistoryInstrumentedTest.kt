@@ -28,6 +28,163 @@ class HistoryInstrumentedTest {
     }
 
     @Test
+    fun damagedWorkspaceIsPreservedBeforeWritingANewOne() = isolatedStorage { context, storage ->
+        val directory = context.noBackupFilesDir
+        val workspace = File(directory, "workspace.json")
+        val damaged = """{"version":2,"history":[{"title":"fragment"}"""
+        workspace.writeText(damaged)
+        assertTrue(storage.read().history.isEmpty())
+        assertTrue(storage.unreadable)
+        assertEquals(damaged, workspace.readText())
+        val saved = WorkspaceStorage.Saved(emptyList(), emptyList(), Language.ARABIC)
+        storage.write(saved)
+        assertFalse(storage.unreadable)
+        assertEquals(saved, storage.read())
+        val recovery = directory.listFiles()!!.single { it.name.startsWith("workspace-recovery-") }
+        assertEquals(damaged, recovery.readText())
+        storage.write(saved.copy(language = Language.ENGLISH))
+        assertEquals(damaged, recovery.readText())
+        workspace.writeText("""{"version":2,"history":false}""")
+        storage.read()
+        assertTrue(storage.unreadable)
+    }
+
+    @Test
+    fun damagedRowsDoNotDiscardTheOtherRowsOrLoseTheOriginal() = isolatedStorage { context, storage ->
+        val directory = context.noBackupFilesDir
+        val file = File(directory, "workspace.json")
+        val before = """{"version":2,"queue":false,"history":[{"id":"a","text":"kept"},
+            {"id":"a","text":"second version"},null,{"text":"missing id"},
+            {"id":null,"text":"invalid id"},{"id":"b","text":null},
+            {"id":"c","text":"readable","conversation":{"schema":9}}]}"""
+        file.writeText(before)
+        val saved = storage.read()
+        assertTrue(storage.unreadable)
+        assertEquals(listOf("kept", "readable"), saved.history.map(Transcript::text))
+        assertEquals(before, file.readText())
+        storage.write(saved)
+        assertEquals(saved, storage.read())
+        assertFalse(storage.unreadable)
+        assertEquals(before, directory.listFiles()!!.single { it.name.startsWith("workspace-recovery-") }.readText())
+        for (version in listOf("3", "null", "2.5", "\"unknown\"")) {
+            file.writeText("""{"version":$version,"queue":[]}""")
+            storage.read()
+            assertTrue(storage.unreadable)
+        }
+    }
+
+    @Test
+    fun streamedWorkspaceKeepsUnicodeNumbersAndConversationFields() = isolatedStorage { context, storage ->
+        val filename = File(context.noBackupFilesDir, "workspace.json")
+        val local = Uri.fromFile(File(context.noBackupFilesDir, "media/voice.wav"))
+        val sample = "«آزمون» 🎤\tتوضیحات \"test\" / \\ \nسطر دوم\u0000"
+        val conversation = Conversation(mapOf(0 to "First", 1 to "سارا"),
+            listOf(Conversation.Turn(0.375, 4.875, 1)),
+            listOf(Conversation.Row(0, 0.375, 2.45, sample, 1, true, 3, true),
+                Conversation.Row(1, 2.45, 4.875, "…", null, false, 1)), listOf(0 to 1))
+        val queue = QueueItem("pending", sample, JobStatus.WAITING, source = Uri.parse("content://qa/123"),
+            language = Language.ENGLISH, separateSpeakers = false)
+        val time = 1_798_123_456_789L
+        val item = Transcript("v", "گفت‌وگو", sample.repeat(100), false, time, Language.PERSIAN,
+            "صدای من", 123456L, local, InputKind.LIVE, 4875L, conversation)
+        val recording = SavedRecording(item.id, local, item.kind, item.originalTitle, item.title, time, 4875L)
+        val data = WorkspaceStorage.Saved(listOf(queue), listOf(item) + List(80) { i ->
+            Transcript("entry-$i", "Title $i", sample.repeat(48) + i, true, time - i, Language.ARABIC)
+        }, Language.ENGLISH, listOf(recording))
+        storage.write(data)
+        assertEquals(data, storage.read())
+        assertFalse(storage.unreadable)
+        val legacyReader = JSONObject(filename.readText())
+        assertEquals(2, legacyReader.getInt("version"))
+        assertEquals(item.text, legacyReader.getJSONArray("history").getJSONObject(0).getString("text"))
+        val reordered = JSONObject().put("history", legacyReader.getJSONArray("history"))
+            .put("recordings", legacyReader.getJSONArray("recordings"))
+            .put("other", JSONObject().put("extra", JSONArray().put(true)))
+            .put("queue", legacyReader.getJSONArray("queue"))
+            .put("language", "en").put("version", 2)
+        filename.writeText(reordered.toString())
+        assertEquals(data, storage.read())
+        assertFalse(storage.unreadable)
+    }
+
+    @Test
+    fun retryKeepsTheEditedPartialResultAndItsMediaIndependent() = isolatedStorage { context, storage ->
+        val media = File(context.noBackupFilesDir, "media").apply { mkdir() }
+        val file = File(media, "prior.media").apply { writeText("fixture") }
+        val source = Uri.fromFile(file)
+        val item = QueueItem("prior", "Meeting.m4a", JobStatus.PARTIAL, progress = 42, text = "first",
+            source = source, language = Language.PERSIAN, elapsedMillis = 3500)
+        val record = Transcript(item.id, "My meeting", item.text, true, 1, Language.PERSIAN, item.title,
+            recordingSource = source)
+        storage.write(WorkspaceStorage.Saved(listOf(item), listOf(record), Language.PERSIAN))
+        val store = AppStore::class.java.getDeclaredConstructor(Context::class.java)
+            .apply { isAccessible = true }.newInstance(context)
+        try {
+            assertTrue(store.updateTranscript(item.id, "edited"))
+            store.retry(item.id)
+            val retry = storage.read().queue.single()
+            assertNotEquals(item.id, retry.id)
+            assertEquals(JobStatus.WAITING, retry.status)
+            assertEquals(source, retry.source)
+            assertEquals("", retry.text)
+            assertNull(retry.elapsedMillis)
+            assertEquals(record.copy(text = "edited"), storage.read().history.single())
+            assertTrue(store.deleteTranscript(item.id))
+            assertEquals(retry, storage.read().queue.single())
+            assertTrue(file.exists())
+            store.remove(retry.id)
+            assertFalse(file.exists())
+        } finally {
+            for (name in listOf("recognition", "imports", "workspaceWrites")) {
+                val worker = AppStore::class.java.getDeclaredField(name).apply { isAccessible = true }.get(store)
+                (worker as java.util.concurrent.ExecutorService).shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun failedSaveDoesNotRemoveMediaOrPretendAnEditWasCommitted() = isolatedStorage { context, storage ->
+        val dir = context.noBackupFilesDir
+        val media = File(dir, "media").apply { mkdir() }
+        val source = Uri.fromFile(File(media, "a.media").apply { writeText("fixture") })
+        val item = QueueItem("a", "One", JobStatus.WAITING, source = source)
+        val record = Transcript("other", "Other", "first", false, 1, Language.ENGLISH)
+        val initial = WorkspaceStorage.Saved(listOf(item), listOf(record), Language.ENGLISH)
+        storage.write(initial)
+        val store = AppStore::class.java.getDeclaredConstructor(Context::class.java)
+            .apply { isAccessible = true }.newInstance(context)
+        fun worker(name: String) = AppStore::class.java.getDeclaredField(name).apply { isAccessible = true }
+            .get(store) as java.util.concurrent.ExecutorService
+        val workspace = File(dir, "workspace.json")
+        val backup = File(dir, "qa-original.json")
+        try {
+            worker("imports").submit {}.get()
+            assertTrue(workspace.renameTo(backup))
+            // Block both the old AtomicFile base and the newer .new staging path.
+            for (file in listOf(workspace, File(dir, "workspace.json.new"), File(dir, "workspace.json.bak"))) {
+                file.mkdir()
+                File(file, "occupied").writeText("fixture")
+            }
+            assertFalse(store.updateTranscript("other", "edit"))
+            store.remove("a")
+            store.clearQueue()
+            assertEquals(initial.history, store.snapshot().history)
+            assertEquals(initial.queue, store.snapshot().queue)
+            assertTrue(File(media, "a.media").exists())
+            assertNotNull(store.snapshot().error)
+            for (file in dir.listFiles()!!.filter { it.name.startsWith("workspace.json") }) file.deleteRecursively()
+            assertTrue(backup.renameTo(workspace))
+            assertTrue(store.updateTranscript("other", "edit"))
+            assertEquals("edit", storage.read().history.single().text)
+            store.remove("a")
+            assertTrue(storage.read().queue.isEmpty())
+            assertFalse(File(media, "a.media").exists())
+        } finally {
+            for (name in listOf("recognition", "imports", "workspaceWrites")) worker(name).shutdown()
+        }
+    }
+
+    @Test
     fun keyboardHistoryPersistsAndCanLoseAudioOrTextIndependently() = isolatedStorage { context, storage ->
         val directory = File(context.noBackupFilesDir, "media").apply { mkdir() }
         val uri = Uri.fromFile(File(directory, "keyboard-123.wav").apply { writeBytes(ByteArray(160)) })

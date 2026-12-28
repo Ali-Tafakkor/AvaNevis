@@ -142,16 +142,21 @@ class VoiceKeyboard : InputMethodService() {
                 }
             }
             if (Build.VERSION.SDK_INT >= 35) {
-                // The system can reserve the phone navigation height while showing a
-                // taller tablet taskbar. Only pad the part not reserved by the IME window.
-                var bottomInset = 0
+                // Include the gesture bar in the IME's first wrap-content measurement.
+                // Otherwise switching from another IME can clip the space row until
+                // the editor changes and the window gets measured again.
+                val manager = getSystemService(android.view.WindowManager::class.java)
+                val bars = WindowInsets.Type.navigationBars() or WindowInsets.Type.tappableElement()
+                val initialBottom = manager.currentWindowMetrics.windowInsets.getInsets(bars).bottom
+                var bottomInset = initialBottom
+                setPadding(0, 0, 0, initialBottom)
                 fun fitBottom() {
                     if (height == 0 || !isAttachedToWindow) return
                     val location = IntArray(2)
                     getLocationInWindow(location)
+                    // A tablet can reserve only part of its taller taskbar.
                     val reserved = (rootView.height - location[1] - height).coerceAtLeast(0)
-                    val bars = WindowInsets.Type.navigationBars() or WindowInsets.Type.tappableElement()
-                    val metrics = getSystemService(android.view.WindowManager::class.java).currentWindowMetrics
+                    val metrics = manager.currentWindowMetrics
                     val bottom = maxOf(bottomInset, metrics.windowInsets.getInsets(bars).bottom - reserved)
                     if (paddingBottom != bottom) setPadding(paddingLeft, 0, paddingRight, bottom)
                 }
@@ -163,13 +168,14 @@ class VoiceKeyboard : InputMethodService() {
                     postDelayed(settled, 400)
                 }
                 setOnApplyWindowInsetsListener { _, insets ->
-                    val bars = insets.getInsets(WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout())
-                    bottomInset = bars.bottom
-                    if (paddingLeft != bars.left || paddingRight != bars.right) {
-                        setPadding(bars.left, 0, bars.right, paddingBottom)
+                    val edges = insets.getInsets(WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout())
+                    bottomInset = edges.bottom
+                    if (paddingLeft != edges.left || paddingRight != edges.right) {
+                        setPadding(edges.left, 0, edges.right, paddingBottom)
                         post { if (activeView && this === root) drawKeys() }
                     }
-                    if (height == 0) setPadding(paddingLeft, 0, paddingRight, bottomInset)
+                    // The initial inset dispatch can transiently contain zeroes.
+                    if (height == 0) setPadding(edges.left, 0, edges.right, maxOf(initialBottom, bottomInset))
                     else fitBottom()
                     insets
                 }
@@ -475,9 +481,10 @@ class VoiceKeyboard : InputMethodService() {
             "#emoji" -> if (!field.secret) open(KeyboardPanel.EMOJI)
             "#contrast" -> { options.setFlag("contrast", !options.flag("contrast")); open(KeyboardPanel.KEYS) }
             "#translate", "#share" -> selectedAction(code == "#translate")
-            "#gif" -> if (!field.privateEditor && field.page == KeyPage.LETTERS && !locked()) {
+            "#gif", "#continueGif" -> if (!field.privateEditor && field.page == KeyPage.LETTERS && !locked()) {
+                val info = currentInputEditorInfo ?: return
                 open(KeyboardPanel.KEYS)
-                currentInputEditorInfo?.let { KeyboardGifPicker.choose(this, it, input) }
+                if (code == "#gif" || KeyboardGifPicker.ready(info)) KeyboardGifPicker.choose(this, info, input)
             }
             "#skin" -> {
                 options.skin = if (options.skin == KeyboardSkin.GOOGLE) KeyboardSkin.SAMSUNG else KeyboardSkin.GOOGLE
@@ -673,8 +680,11 @@ class VoiceKeyboard : InputMethodService() {
             else "صفحه قفل شد، اما گفتار ادامه داشت. آیا درج شود؟"
         ask(questionText, "درج", store::forgetPending) {
             if (owner == currentInputEditorInfo?.packageName && !field.privateEditor) {
-                store.pendingFor(owner)?.let { currentInputConnection?.commitText(it, 1) }
-                store.forgetPending()
+                store.pendingFor(owner)?.let { pending ->
+                    if (runCatching { currentInputConnection?.commitText(pending, 1) }.getOrNull() == true) {
+                        store.forgetPending()
+                    } else tell("درج انجام نشد. تا پایان مهلت، با باز کردن دوبارهٔ کیبورد تلاش کنید.")
+                }
             }
         }
     }
@@ -854,7 +864,7 @@ class VoiceKeyboard : InputMethodService() {
             offerPending()
         }
         if (info != null && !field.privateEditor && KeyboardGifPicker.ready(info))
-            tell("برای ادامه، دوباره GIF را بزنید.")
+            tell(GIF_CONTINUE)
     }
 
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,

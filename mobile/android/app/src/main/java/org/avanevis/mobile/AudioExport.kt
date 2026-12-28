@@ -23,12 +23,14 @@ internal object AudioExport {
     private val recording = Regex("[A-Za-z0-9_-]+\\.(wav|m4a)")
     private val invalid = Regex("[\\\\/:*?\"<>|\\p{Cntrl}\\u202A-\\u202E\\u2066-\\u2069]")
 
-    fun fileName(title: String, extension: String): String {
+    fun fileName(title: String, extension: String) = safeStem(title) + "." + extension
+
+    fun safeStem(title: String, maxChars: Int = 110, maxBytes: Int = 230): String {
         val stem = ResultNames.stem(title.replace(invalid, "_").trim().trim('.')).trim().trim('.')
         // Android file systems limit a path component in bytes, not Kotlin characters.
-        var end = minOf(stem.length, 110)
-        while (end > 0 && (stem[end - 1].isHighSurrogate() || stem.substring(0, end).toByteArray().size > 230)) end--
-        return stem.take(end).ifBlank { "آوانویس" } + "." + extension
+        var end = minOf(stem.length, maxChars)
+        while (end > 0 && (stem[end - 1].isHighSurrogate() || stem.substring(0, end).toByteArray().size > maxBytes)) end--
+        return stem.take(end).ifBlank { "آوانویس" }
     }
 
     fun mime(uri: Uri): String = when (uri.lastPathSegment?.substringAfterLast('.')) {
@@ -66,7 +68,17 @@ internal object AudioExport {
         val format get() = uri.lastPathSegment!!.substringAfterLast('.')
     }
 
-    data class Prepared(val output: Output?, val warning: String? = null)
+    data class Prepared(val output: Output?, val warning: String? = null, val textShare: Intent? = null)
+
+    /** A chooser may parcel the message more than once. Keep large transcripts out of Binder. */
+    fun shareTranscript(context: Context, text: String, name: String, title: String): Intent {
+        val intent = if (text.length <= 64 * 1024) {
+            Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+        } else {
+            shareIntent(prepareText(context, text, name))
+        }
+        return intent.putExtra(Intent.EXTRA_SUBJECT, title)
+    }
 
     fun prepareOutput(context: Context, diagnostics: MobileDiagnostics, source: Uri, name: String, kind: InputKind,
         action: Action, useOriginal: Boolean, text: String? = null, textName: String? = null, title: String? = null): Prepared {
@@ -163,7 +175,7 @@ internal object AudioExport {
         }
     }
 
-    private fun createFile(context: Context, name: String): File {
+    internal fun removeExpired(context: Context) {
         val root = File(context.cacheDir, DIRECTORY)
         val cutoff = System.currentTimeMillis() - EXPIRY_MS
         root.listFiles()?.filter { key.matches(it.name) && it.lastModified() < cutoff }
@@ -171,6 +183,11 @@ internal object AudioExport {
                 dir.listFiles()?.forEach(File::delete)
                 dir.delete()
             }
+    }
+
+    private fun createFile(context: Context, name: String): File {
+        removeExpired(context)
+        val root = File(context.cacheDir, DIRECTORY)
         val directory = File(root, UUID.randomUUID().toString())
         if (!directory.mkdirs()) throw IOException("Could not create share cache")
         return File(directory, name)
@@ -185,8 +202,11 @@ internal object AudioExport {
         if (uri.scheme != "content" || uri.authority != "${context.packageName}.audio" ||
             parts.any { invalid.containsMatchIn(it) }) throw FileNotFoundException()
         val file = when {
-            parts.size == 2 && key.matches(parts[0]) && parts[1].substringAfterLast('.') in setOf("mp3", "txt") ->
-                File(File(File(context.cacheDir, DIRECTORY), parts[0]), parts[1])
+            parts.size == 2 && key.matches(parts[0]) && parts[1].substringAfterLast('.') in setOf("mp3", "txt") -> {
+                val dir = File(File(context.cacheDir, DIRECTORY), parts[0])
+                if (dir.lastModified() < System.currentTimeMillis() - EXPIRY_MS) throw FileNotFoundException()
+                File(dir, parts[1])
+            }
             parts.size == 3 && parts[0] == "recording" && recording.matches(parts[1]) &&
                 parts[2].endsWith("." + parts[1].substringAfterLast('.')) ->
                 File(File(context.noBackupFilesDir, "media"), parts[1])
@@ -197,21 +217,7 @@ internal object AudioExport {
     }
 
     fun save(context: Context, audio: Uri, target: Uri) {
-        if (target.scheme != "content" || target.authority == context.packageName + ".audio") throw SecurityException()
-        val resolver = context.contentResolver
-        copy(file(context, audio)) {
-            // Some document providers only implement the basic write mode.
-            val stream = try {
-                resolver.openOutputStream(target, "wt")
-            } catch (_: IllegalArgumentException) {
-                null
-            } catch (_: FileNotFoundException) {
-                null
-            } catch (_: UnsupportedOperationException) {
-                null
-            }
-            stream ?: resolver.openOutputStream(target, "w") ?: throw IOException("No writable stream")
-        }
+        copy(file(context, audio)) { DocumentOutput.open(context, target) }
     }
 
     fun copy(source: File, openTarget: () -> OutputStream) {

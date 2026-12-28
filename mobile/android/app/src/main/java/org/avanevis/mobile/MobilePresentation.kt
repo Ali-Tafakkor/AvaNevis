@@ -40,7 +40,7 @@ internal object MobileColors {
 internal enum class ButtonStyle { PRIMARY, SECONDARY, PLAIN, WARNING }
 
 internal enum class MobileIcon {
-    ADD, FILE, MIC, SPEAKER, QUEUE, HISTORY, SETTINGS, PLAY, PAUSE, STOP, UP, DOWN, DELETE, BACK, FORWARD, COPY, SHARE, EDIT
+    ADD, FILE, MIC, SPEAKER, QUEUE, HISTORY, SETTINGS, PLAY, PAUSE, STOP, UP, DOWN, DELETE, BACK, FORWARD, COPY, SHARE, EDIT, SEARCH
 }
 
 internal class MobileStyle(private val context: Context) {
@@ -64,6 +64,73 @@ internal class MobileStyle(private val context: Context) {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         layoutDirection = UiPrefs.direction
+    }
+
+    /** Keep two or three actions side by side only while each word fits at the user's font size. */
+    fun buttonRow(): LinearLayout = object : LinearLayout(context) {
+        private val rows = mutableMapOf<View, LayoutParams>()
+        private val columns = mutableMapOf<View, LayoutParams>()
+        private var stackedWidth = 0
+
+        init {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutDirection = UiPrefs.direction
+            isBaselineAligned = false
+        }
+
+        override fun onViewAdded(child: View) {
+            super.onViewAdded(child)
+            rows[child] = child.layoutParams as LayoutParams
+            columns[child] = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            stackedWidth = 0
+        }
+
+        override fun onViewRemoved(child: View) {
+            rows.remove(child)
+            columns.remove(child)
+            stackedWidth = 0
+            super.onViewRemoved(child)
+        }
+
+        private fun wordWouldSplit(button: Button): Boolean {
+            val space = button.measuredWidth - button.compoundPaddingLeft - button.compoundPaddingRight
+            if (space <= 0) return true
+            val label = button.text
+            var start = 0
+            for (end in 0..label.length) {
+                if (end < label.length && !label[end].isWhitespace()) continue
+                if (end > start && button.paint.measureText(label, start, end) > space + 1) return true
+                start = end + 1
+            }
+            return false
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val width = MeasureSpec.getSize(widthMeasureSpec)
+            if (orientation == VERTICAL && width > stackedWidth) {
+                orientation = HORIZONTAL
+                for (i in 0 until childCount) {
+                    val child = getChildAt(i)
+                    child.layoutParams = rows.getValue(child)
+                }
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            if (orientation == VERTICAL || childCount < 2 || width == 0) return
+            if ((0 until childCount).none { i ->
+                val child = getChildAt(i)
+                child is Button && wordWouldSplit(child)
+            }) return
+            stackedWidth = width
+            orientation = VERTICAL
+            for (index in 0 until childCount) {
+                val child = getChildAt(index)
+                val params = columns.getValue(child)
+                params.topMargin = if (index > 0) dp(6) else 0
+                child.layoutParams = params
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
     }
 
     fun shape(color: Int, radius: Int, outline: Int? = null): GradientDrawable = GradientDrawable().apply {
@@ -200,6 +267,10 @@ private class LineIcon(private val icon: MobileIcon, color: Int, private val siz
         fun rect(left: Float, top: Float, right: Float, bottom: Float, radius: Float = 2f) =
             canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint)
         when (icon) {
+            MobileIcon.SEARCH -> {
+                canvas.drawCircle(10f, 10f, 6.5f, paint)
+                line(15f, 15f, 21f, 21f)
+            }
             MobileIcon.ADD -> {
                 line(5f, 12f, 19f, 12f); line(12f, 5f, 12f, 19f)
             }

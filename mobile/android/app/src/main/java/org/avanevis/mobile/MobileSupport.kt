@@ -83,13 +83,15 @@ internal class MobileDiagnostics(context: Context) {
     private fun record(key: String, limit: Int, event: JSONObject) {
         val recent = read(key)
         val bounded = JSONArray()
-        for (index in (recent.length() - limit + 1).coerceAtLeast(0) until recent.length()) bounded.put(recent.getJSONObject(index))
+        for (index in (recent.length() - limit + 1).coerceAtLeast(0) until recent.length()) {
+            recent.optJSONObject(index)?.let { bounded.put(it) }
+        }
         bounded.put(event)
         // A dismissed or unsent preview must not hide a later export failure.
         saved.edit().putString(key, bounded.toString()).remove("pending").apply()
     }
 
-    private fun read(key: String) = JSONArray(saved.getString(key, "[]"))
+    private fun read(key: String) = runCatching { JSONArray(saved.getString(key, "[]")) }.getOrElse { JSONArray() }
     private fun modelKey(language: Language) = recognizer.selected.keyFor(language)
     private fun now() = Instant.now().truncatedTo(ChronoUnit.SECONDS).toString().replace("Z", "+00:00")
 }

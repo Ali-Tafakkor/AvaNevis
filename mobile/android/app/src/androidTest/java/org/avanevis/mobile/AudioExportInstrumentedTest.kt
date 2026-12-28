@@ -41,6 +41,97 @@ class AudioExportInstrumentedTest {
     }
 
     @Test
+    fun coldStartCleanupPreservesNewWorkAndOnlyExpiresOldShares() {
+        val cache = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "cleanup-").toFile()
+        val local = object : ContextWrapper(context) {
+            override fun getCacheDir(): File = cache
+        }
+        try {
+            val abandoned = listOf("speaker-audio-125.pcm", "decode-127.media", "ava-model-59.zip", "rizeh-23.zip")
+            val keep = listOf("speaker-audio-project.pcm", "song.media", "qa-model.zip", "model.download")
+            (abandoned + keep).forEach { File(cache, it).writeText("fixture") }
+            val old = AppStore.interruptedFiles(cache)
+            assertEquals(abandoned.toSet(), old.map { it.name }.toSet())
+            val active = File(cache, "speaker-audio-987.pcm").apply { writeText("active") }
+            old.forEach { it.delete() }
+            assertTrue(active.exists())
+            assertTrue(keep.all { File(cache, it).exists() })
+
+            fun share(): Uri = requireNotNull(AudioExport.shareTranscript(local, "X".repeat(68000), "test", "test")
+                .clipData?.getItemAt(0)?.uri)
+            val first = share()
+            val second = share()
+            val expired = AudioExport.file(local, first)
+            assertTrue(requireNotNull(expired.parentFile).setLastModified(System.currentTimeMillis() - 90_000_000L))
+            assertThrows(FileNotFoundException::class.java) { AudioExport.file(local, first) }
+            AudioExport.removeExpired(local)
+            assertFalse(expired.exists())
+            assertTrue(AudioExport.file(local, second).isFile)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun documentPickerSupportsLimitedProvidersWithoutRetryingFailedWrites() {
+        val calls = mutableListOf<String>()
+        val out = ByteArrayOutputStream()
+        for (error in listOf(null, IllegalArgumentException(), FileNotFoundException(), UnsupportedOperationException())) {
+            calls.clear()
+            DocumentOutput.openWith {
+                calls.add(it)
+                if (it == "wt") error?.let { failure -> throw failure } else out
+            }.use { it.write(42) }
+            assertEquals(listOf("wt", "w"), calls)
+        }
+        assertEquals(4, out.size())
+        calls.clear()
+        assertThrows(SecurityException::class.java) {
+            DocumentOutput.openWith { calls.add(it); throw SecurityException() }
+        }
+        assertEquals(listOf("wt"), calls)
+        calls.clear()
+        assertThrows(IOException::class.java) {
+            DocumentOutput.openWith {
+                calls.add(it)
+                object : OutputStream() {
+                    override fun write(b: Int) = throw IOException("Storage full")
+                }
+            }.use { it.write(1) }
+        }
+        assertEquals(listOf("wt"), calls)
+        assertThrows(IOException::class.java) { DocumentOutput.openWith { null } }
+        for (uri in listOf(Uri.parse("file:///nonexistent"), Uri.parse("content://${context.packageName}.audio/a/b"))) {
+            assertThrows(SecurityException::class.java) { DocumentOutput.open(context, uri) }
+        }
+        assertEquals("a".repeat(85), AudioExport.safeStem("a".repeat(85) + "🎙b", maxChars = 86))
+    }
+
+    @Test
+    fun largeTranscriptSharesWithoutPuttingTheBodyInBinder() {
+        val short = "آزمون".repeat(10)
+        val inline = AudioExport.shareTranscript(context, short, "note", "عنوان")
+        assertEquals(Intent.ACTION_SEND, inline.action)
+        assertEquals(short, inline.getStringExtra(Intent.EXTRA_TEXT))
+        assertFalse(inline.hasExtra(Intent.EXTRA_STREAM))
+        val large = "گزارش جلسه 🎙\n".repeat(40000) + "پایان"
+        val share = AudioExport.shareTranscript(context, large, "گزارش".repeat(100), "عنوان")
+        assertNull(share.getStringExtra(Intent.EXTRA_TEXT))
+        assertEquals("text/plain", share.type)
+        assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, share.flags)
+        val uri = requireNotNull(share.clipData?.getItemAt(0)?.uri)
+        val file = AudioExport.file(context, uri)
+        try {
+            assertTrue(file.name.endsWith(".txt"))
+            assertTrue(file.name.toByteArray().size < 256)
+            assertEquals(large, file.readText())
+        } finally {
+            file.delete()
+            file.parentFile?.delete()
+        }
+    }
+
+    @Test
     fun liveWavKeepsEverySampleAndEncodesOlderRecordings() = recording("wav") { file, _ ->
         val pcm = ByteArray(64002) { (it * 17 + 3).toByte() }
         for (old in listOf(false, true)) {

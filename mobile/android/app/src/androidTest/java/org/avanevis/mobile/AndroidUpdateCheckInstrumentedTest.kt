@@ -1,6 +1,7 @@
 package org.avanevis.mobile
 
 import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -58,9 +59,45 @@ class AndroidUpdateCheckInstrumentedTest {
 
     @Test
     fun doesNotRetryAnInvalidReleaseList() {
-        val invalid = failure(Response(200, body = "<html>"))
-        assertEquals("invalid_response", invalid.code)
-        assertFalse(invalid.retryable)
+        for (body in listOf("", "<html>", "[null, {}, 14]", "[{\"tag_name\":false}]", "[{", "[] trailing")) {
+            val invalid = failure(Response(200, body = body))
+            assertEquals("invalid_response", invalid.code)
+            assertFalse(invalid.retryable)
+        }
+        val mixed = Response(200, body = "[null, {\"tag_name\":\"v2.0.0\"}]")
+        assertNull(AndroidReleases.check("1.0.1", null, mixed).release)
+        assertTrue(mixed.disconnected)
+    }
+
+    @Test
+    fun largeResponseIsBoundedEvenIfThereIsNoContentLength() {
+        val spaces = object : InputStream() {
+            var read = 0
+            override fun read(): Int { read++; return 32 }
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                if (read > 5 * 1024 * 1024) return -1
+                buffer.fill(32, offset, offset + length)
+                read += length
+                return length
+            }
+        }
+        assertEquals("invalid_response", failure(Response(200, stream = spaces)).code)
+        assertTrue(spaces.read in 4 * 1024 * 1024..5 * 1024 * 1024)
+    }
+
+    @Test
+    fun streamsTheAndroidAssetAmongOtherPlatformsAndNestedFields() {
+        val name = "AvaNevis-2.0.0-Android-arm64.apk"
+        val url = "https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/android-v2.0.0/$name"
+        val hash = "f".repeat(64)
+        val data = """[{"tag_name":"v2.1.0","assets":[null,{"name":"setup.exe"}]},
+            {"assets":[{},{"name":"$name","browser_download_url":"$url","size":23456,"digest":"sha256:$hash",
+            "uploader":{"id":17},"state":"uploaded"}],"draft":false,"prerelease":false,
+            "body":"${"متن".repeat(1200)}","tag_name":"android-v2.0.0"}]"""
+        val result = AndroidReleases.check("1.0.1", null, Response(200, body = data))
+        assertEquals(AndroidRelease("2.0.0", url, 23456, hash), result.release)
+        val preview = data.replace("\"prerelease\":false", "\"prerelease\":true")
+        assertNull(AndroidReleases.check("1.0.1", null, Response(200, body = preview)).release)
     }
 
     private fun failure(response: Response): UpdateCheckFailure =
@@ -72,6 +109,7 @@ class AndroidUpdateCheckInstrumentedTest {
         private val headers: Map<String, String> = emptyMap(),
         private val body: String = "",
         private val timeout: Boolean = false,
+        private val stream: InputStream? = null,
     ) : HttpURLConnection(URL("https://example.invalid")) {
         var disconnected = false
             private set
@@ -82,7 +120,7 @@ class AndroidUpdateCheckInstrumentedTest {
         }
 
         override fun getHeaderField(name: String): String? = headers[name]
-        override fun getInputStream() = ByteArrayInputStream(body.toByteArray())
+        override fun getInputStream() = stream ?: ByteArrayInputStream(body.toByteArray())
         override fun connect() = Unit
         override fun disconnect() { disconnected = true }
         override fun usingProxy() = false

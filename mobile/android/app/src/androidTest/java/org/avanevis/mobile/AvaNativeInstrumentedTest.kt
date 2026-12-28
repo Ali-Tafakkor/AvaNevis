@@ -153,6 +153,13 @@ class AvaNativeInstrumentedTest {
         val cached = AndroidRelease("0.4.0", old.getString("browser_download_url"), 1_000_000, "f".repeat(64))
         assertEquals(null, AndroidReleases.restore(cached.json().toString(), "0.3.5"))
         assertEquals("0.4.1", AndroidReleases.newest("0.3.5", releases.put(release("0.4.1")))?.version)
+        val stable = release("2.0.0")
+        val assets = stable.getJSONArray("assets")
+        assets.put(1, assets.getJSONObject(0)).put(0, JSONObject.NULL)
+        val mixed = JSONArray().put(JSONObject.NULL).put(release("2.1.0").put("prerelease", true))
+            .put(release("3.0.0", digest = "f".repeat(64))).put(stable)
+        assertEquals("2.0.0", AndroidReleases.newest("1.0.1", mixed)?.version)
+        assertEquals(null, AndroidReleases.newest("2.0.0", mixed))
     }
 
     private fun descendants(view: View): Sequence<View> = sequence {

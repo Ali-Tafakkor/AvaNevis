@@ -5,7 +5,10 @@ internal class ResultNames(audioTitle: String?, textTitle: String) {
     val audio = audioTitle?.let(::stem)
     var transcript = stem(textTitle)
         private set
-    private var linked = audio == transcript
+    var linked = audio == transcript
+        private set
+
+    fun unlink() { linked = false }
 
     fun audioChanged(value: String): String? {
         if (!linked) return null

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="512" android:viewportHeight="512">
+    <!-- A single-colour wave for tinted system surfaces. -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="13"
+        android:strokeLineCap="round"
+        android:pathData="M53,428 C92,412 112,431 141,422 C180,381 55,264 232,268 C302,265 353,184 382,102 Q366,61 411,31
+                          M62,448 C104,422 120,425 141,422 C205,389 91,288 232,268 C347,250 374,180 382,102 Q382,72 421,51
+                          M74,469 C115,444 125,432 141,422 C236,395 124,300 232,268 C379,264 394,180 382,102 Q393,80 432,73
+                          M92,486 Q127,460 141,422 C266,402 157,310 232,268 C410,295 432,189 382,102 Q402,92 441,95" />
+</vector>

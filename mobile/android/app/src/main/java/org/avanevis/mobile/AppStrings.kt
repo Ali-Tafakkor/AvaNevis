@@ -6,6 +6,49 @@ internal const val shortcutDescription = "آیکون میکروفون کنار �
 /** UI copy only. Positional placeholders refer to the displayed values in the source string. */
 internal val appStrings: Map<String, Pair<String, String>> = mapOf(
 
+    // History and recovery
+    "تاریخچه کامل خوانده نشد. فایل قبلی در فضای خصوصی برنامه حفظ شده است." to Pair(
+        "Some or all of your history couldn’t be read. The previous file is still in private app storage.",
+        "تعذّرت قراءة السجل بالكامل. ما زال الملف السابق محفوظًا في مساحة التطبيق الخاصة."),
+    "با تبدیل دوباره، متن قبلی در تاریخچه می‌ماند." to Pair(
+        "Transcribing again keeps the previous text in history.",
+        "عند إعادة النسخ يبقى النص السابق في السجل."),
+    "گفتاری تشخیص داده نشد. صدا و زبان تبدیل را بررسی کنید و دوباره تلاش کنید." to Pair(
+        "No speech detected. Check the audio and recognition language, then try again.",
+        "لم يتم التعرّف على كلام. تحقق من الصوت ولغة التعرّف ثم أعد المحاولة."),
+    "درج انجام نشد. تا پایان مهلت، با باز کردن دوبارهٔ کیبورد تلاش کنید." to Pair(
+        "Couldn’t insert the text. Reopen the keyboard to try again before it expires.",
+        "تعذّر إدراج النص. أعد فتح لوحة المفاتيح للمحاولة قبل انتهاء المهلة."),
+    "جست‌وجو در تاریخچه" to Pair("Search history", "البحث في السجل"),
+    "نام، متن یا گوینده" to Pair("Title, text or speaker", "العنوان أو النص أو المتحدث"),
+    "نوع نتیجه" to Pair("Result type", "نوع النتيجة"),
+    "نمایش نتایج" to Pair("Show results", "عرض النتائج"),
+    "همهٔ متن‌ها" to Pair("All transcripts", "كل النصوص"),
+    "متن‌های ناتمام" to Pair("Partial transcripts", "النصوص غير المكتملة"),
+    "گفت‌وگوها" to Pair("Conversations", "المحادثات"),
+    "جست‌وجو و فیلتر" to Pair("Search & filter", "بحث وتصفية"),
+    "مدیریت تاریخچه" to Pair("Manage history", "إدارة السجل"),
+    "حذف از نتایج جست‌وجو" to Pair("Delete from search results", "حذف من نتائج البحث"),
+    "پاک کردن فیلتر" to Pair("Clear filter", "إزالة التصفية"),
+    "نتیجه‌ای پیدا نشد" to Pair("No results", "لا توجد نتائج"),
+    "عبارت جست‌وجو یا نوع نتیجه را تغییر دهید." to Pair("Try different words or another result type.", "جرب كلمات أو نوع نتائج آخر."),
+    "انتخاب همه  ·  {0} از {1}" to Pair("Select all  ·  {0} of {1}", "تحديد الكل  ·  {0} من {1}"),
+    "نام، متن یا گوینده را جست‌وجو کنید. برای دیدن متن‌های ناتمام یا گفت‌وگوها از فیلتر استفاده کنید." to
+        Pair("Search by title, text or speaker. Filter for partial transcripts or conversations.",
+            "ابحث بالعنوان أو النص أو المتحدث. استخدم التصفية لعرض النصوص غير المكتملة أو المحادثات."),
+    "حفظ پیش‌نویس" to Pair("Keep your draft", "الاحتفاظ بالمسودة"),
+    "مکث در ضبط" to Pair("Pause recording", "إيقاف التسجيل مؤقتًا"),
+    "ضبط میکروفون را مکث کنید و ادامه دهید. در پایان، صدا را برای تبدیل در فرصتی دیگر ذخیره کنید یا همان لحظه به متن تبدیل کنید." to Pair(
+        "Pause and resume microphone recording. When you finish, transcribe right away or save the recording for later.",
+        "أوقف تسجيل الميكروفون مؤقتًا ثم استأنفه. عند الانتهاء، انسخ الصوت فورًا أو احفظه للنسخ لاحقًا."),
+    "با چرخاندن صفحه، ویرایش متن، نام‌ها و گفته‌ها را از همان‌جا ادامه دهید." to
+        Pair("Rotate the screen and keep editing your transcript, names or conversation.",
+            "تابع تعديل النص والأسماء والأقوال من حيث توقفت بعد تدوير الشاشة."),
+    "ترتیب فایل‌ها" to Pair("File order", "ترتيب الملفات"),
+    "فایل‌های یک گروه به ترتیب انتخاب وارد صف می‌شوند. ترتیب فایل‌های منتظر را با پیکان‌ها عوض کنید." to
+        Pair("Files are added in the order sent by the picker. Use the arrows to reorder waiting files.",
+            "تُضاف الملفات بالترتيب الذي يرسله منتقي الملفات. استخدم الأسهم لترتيب الملفات المنتظرة."),
+
     // AndroidUpdates
     "بررسی نسخه موقتاً در دسترس نیست. کمی بعد دوباره تلاش کنید." to Pair("Update checks are temporarily unavailable. Try again later.", "لا يمكن التحقق من التحديثات حاليًا. حاول لاحقًا."),
     "نسخهٔ تازه‌ای پیدا نشد." to Pair("No newer version found.", "لا يتوفر إصدار أحدث."),
@@ -99,6 +142,7 @@ internal val appStrings: Map<String, Pair<String, String>> = mapOf(
 
     // MainActivity
     "تبدیل" to Pair("Transcribe", "نسخ صوتي"),
+    "خانه" to Pair("Home", "الرئيسية"),
     "تاریخچه" to Pair("History", "السجل"),
     "تنظیمات" to Pair("Settings", "الإعدادات"),
     "به‌روزرسانی" to Pair("Update", "تحديث"),
@@ -106,7 +150,9 @@ internal val appStrings: Map<String, Pair<String, String>> = mapOf(
     "ضبط سیستم" to Pair("System audio", "صوت النظام"),
     "صدای در حال پخش را از برنامه‌های سازگار همان لحظه به متن تبدیل کنید. از داخل آوانویس یا اعلان می‌توانید ضبط را پایان دهید و ذخیره کنید." to Pair("Transcribe audio playing in compatible apps as you listen. Finish and save from AvaNevis or the notification.", "انسخ الصوت أثناء تشغيله في التطبيقات المتوافقة. يمكنك إنهاء التسجيل وحفظه من آوانويس أو من الإشعار."),
     "ضبط میکروفون" to Pair("Record mic", "تسجيل الميكروفون"),
-    "با میکروفون گوشی صدا بگیرید. پس از «پایان ضبط»، نام دلخواه را وارد کنید و «ذخیره و تبدیل» را بزنید." to Pair("Record with your microphone. Tap “Stop recording”, enter a name, then tap “Save and transcribe”.", "سجّل بميكروفون الهاتف. اضغط على «إنهاء التسجيل» وأدخل اسمًا ثم اضغط على «حفظ ونسخ»."),
+    "می‌توانید ضبط را مکث کنید و ادامه دهید. پس از «پایان ضبط»، نام دلخواه را وارد کنید و زمان تبدیل را انتخاب کنید." to Pair(
+        "Pause and resume as needed. Tap “Stop recording”, enter a name and choose whether to transcribe now or later.",
+        "يمكنك إيقاف التسجيل مؤقتًا واستئنافه. اضغط على «إنهاء التسجيل»، ثم أدخل اسمًا واختر النسخ الآن أو لاحقًا."),
     "حرف بزنید تا متن آن را هم‌زمان ببینید. می‌توانید ضبط را موقتاً متوقف کنید یا با «اتمام و ذخیره»، صدا و متن را در تاریخچه نگه دارید." to Pair("Speak to see a live transcript. Pause as needed, or tap “Finish and save” to keep both audio and text in History.", "تحدّث لترى النص مباشرة. يمكنك الإيقاف مؤقتًا أو الضغط على «إنهاء وحفظ» لحفظ الصوت والنص في السجل."),
     "فعال‌سازی کامل نشد. تایپ صوتی خاموش است." to Pair("Setup incomplete. Voice typing is off.", "لم يكتمل الإعداد. الكتابة بالصوت متوقفة."),
     "فایل اشتراکی قابل خواندن نیست." to Pair("Can’t read the shared file.", "تعذّرت قراءة الملف المشارَك."),
@@ -347,6 +393,10 @@ internal val appStrings: Map<String, Pair<String, String>> = mapOf(
     "فایل صوتی: {0}" to Pair("Audio file: {0}", "الملف الصوتي: {0}"),
     "تبدیل‌شده با آوانویس" to Pair("Transcribed with AvaNevis", "نُسخ باستخدام آوانويس"),
     "اشتراک‌گذاری متن" to Pair("Share text", "مشاركة النص"),
+    "متن کپی نشد. ذخیرهٔ متن یا اشتراک‌گذاری را امتحان کنید." to Pair(
+        "Couldn’t copy the text. Try saving or sharing it.", "تعذّر نسخ النص. جرّب حفظه أو مشاركته."),
+    "اشتراک‌گذاری متن انجام نشد. ذخیرهٔ متن را امتحان کنید." to Pair(
+        "Couldn’t share the text. Try saving it.", "تعذّرت مشاركة النص. جرّب حفظه."),
     "فایل ضبط‌شده" to Pair("Recording", "التسجيل"),
     "اشتراک‌گذاری صدا" to Pair("Share audio", "مشاركة الصوت"),
     "خروجی قبلی هنوز در حال آماده‌سازی است." to Pair("Previous export is still being prepared.", "لا يزال التصدير السابق قيد التجهيز."),
@@ -414,6 +464,10 @@ internal val appStrings: Map<String, Pair<String, String>> = mapOf(
     "نام فایل صوتی" to Pair("Audio file name", "اسم الملف الصوتي"),
     "نام متن تبدیل‌شده" to Pair("Transcript name", "اسم النص المنسوخ"),
     "ذخیره و تبدیل" to Pair("Save and transcribe", "حفظ ونسخ"),
+    "ذخیره و تبدیل در فرصتی دیگر" to Pair("Save and transcribe later", "حفظ ونسخ لاحقًا"),
+    "ضبط در حالت مکث است." to Pair("Recording is paused.", "التسجيل متوقف مؤقتًا."),
+    "برای تبدیل، مدل را دریافت کنید و سپس صف را شروع کنید." to Pair(
+        "To transcribe, download the model and start the queue.", "للنسخ، نزّل النموذج ثم ابدأ معالجة قائمة الانتظار."),
     "ذخیرهٔ نام‌ها انجام نشد." to Pair("Couldn’t save the names.", "تعذّر حفظ الأسماء."),
     "ارسال اختیاری گزارش فنی" to Pair("Optional technical report", "تقرير فني اختياري"),
     "می‌توانید پیش از ارسال، محتوای گزارش را بررسی کنید." to Pair("You can review the report before sending.", "يمكنك مراجعة التقرير قبل إرساله."),

@@ -122,8 +122,10 @@ class CaptureService : Service() {
             shutdown()
             return
         }
-        val live = store.snapshot().live
+        val snapshot = store.snapshot()
+        val live = snapshot.live
         val next = when {
+            snapshot.recordingPaused -> trf("{0} · مکث", tr("ضبط صدا"))
             live == null -> tr("ضبط صدا")
             live.finishing -> tr("در حال ذخیره")
             live.paused -> trf("{0} · مکث", tr(live.kind.label))

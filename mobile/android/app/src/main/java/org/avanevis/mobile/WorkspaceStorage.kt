@@ -3,45 +3,90 @@ package org.avanevis.mobile
 import android.content.Context
 import android.net.Uri
 import android.util.AtomicFile
+import android.util.JsonReader
+import android.util.JsonToken
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.Writer
 
 internal class WorkspaceStorage(context: Context) {
     data class Saved(val queue: List<QueueItem>, val history: List<Transcript>, val language: Language,
         val recordings: List<SavedRecording> = emptyList())
 
-    private val file = AtomicFile(File(context.noBackupFilesDir, "workspace.json"))
+    private val path = File(context.noBackupFilesDir, "workspace.json")
+    private val file = AtomicFile(path)
     private val mediaDir = File(context.noBackupFilesDir, "media")
+    var unreadable = false
+        private set
 
     fun read(): Saved {
+        unreadable = false
         return try {
-            val root = JSONObject(file.readFully().toString(Charsets.UTF_8))
-            val queue = root.optJSONArray("queue").entries(::readQueue)
-            val queueById = queue.associateBy(QueueItem::id)
-            val legacy = root.optInt("version", 1) == 1
-            val history = root.optJSONArray("history").entries(::readTranscript).map { record ->
-                val oldItem = queueById[record.id]
-                if (legacy && record.recordingSource == null && oldItem?.source != null) {
-                    record.copy(recordingSource = oldItem.source, kind = oldItem.kind)
-                } else record
-            }
-            val recordings = if (legacy) migrateRecordings(queue, history)
-                else root.optJSONArray("recordings").entries(::readRecording)
-            Saved(queue, history, parseLanguage(root.optString("language")) ?: Language.PERSIAN, recordings)
+            JsonReader(file.openRead().reader(Charsets.UTF_8)).use(::readWorkspace)
         } catch (_: FileNotFoundException) {
+            unreadable = path.exists() || File(path.path + ".bak").exists()
             Saved(emptyList(), emptyList(), Language.PERSIAN)
-        } catch (failure: Exception) {
-            Log.w("AvaNevis", "Workspace could not be read", failure)
+        } catch (_: Exception) {
+            unreadable = true
+            Log.w("AvaNevis", "Workspace could not be read")
             Saved(emptyList(), emptyList(), Language.PERSIAN)
         }
     }
 
-    fun write(saved: Saved) {
-        val queue = JSONArray()
-        for (item in saved.queue) queue.put(JSONObject().apply {
+    // Keep only one JSON row in memory alongside the actual domain objects. In
+    // particular, avoid making full UTF-8 and UTF-16 copies of the entire history.
+    private fun readWorkspace(reader: JsonReader): Saved {
+        var version = 1
+        var language = Language.PERSIAN
+        var queue = emptyList<QueueItem>()
+        var history = emptyList<Transcript>()
+        var recordings = emptyList<SavedRecording>()
+        val seen = hashSetOf<String>()
+        reader.beginObject()
+        while (reader.hasNext()) {
+            val name = reader.nextName()
+            if (!seen.add(name)) {
+                unreadable = true
+                reader.skipValue()
+                continue
+            }
+            when (name) {
+                "version" -> {
+                    version = reader.nextString().toInt()
+                    require(version == 1 || version == 2)
+                }
+                "language" -> if (reader.peek() == JsonToken.STRING) {
+                    language = parseLanguage(reader.nextString()) ?: Language.PERSIAN
+                } else reader.skipValue()
+                "queue" -> queue = reader.entries(QueueItem::id, ::readQueue)
+                "history" -> history = reader.entries(Transcript::id, ::readTranscript)
+                "recordings" -> recordings = reader.entries(SavedRecording::id, ::readRecording)
+                else -> reader.skipValue()
+            }
+        }
+        reader.endObject()
+        require(reader.peek() == JsonToken.END_DOCUMENT)
+        if ("queue" !in seen && "history" !in seen && "recordings" !in seen) unreadable = true
+        if (version == 1) {
+            val queueById = queue.associateBy(QueueItem::id)
+            history = history.map { record ->
+                val oldItem = queueById[record.id]
+                if (record.recordingSource == null && oldItem?.source != null) {
+                    record.copy(recordingSource = oldItem.source, kind = oldItem.kind)
+                } else record
+            }
+            recordings = migrateRecordings(queue, history)
+        }
+        return Saved(queue, history, language, recordings)
+    }
+
+    private fun writeWorkspace(out: Writer, saved: Saved) {
+        out.write("{\"version\":2,\"language\":" + JSONObject.quote(saved.language.code))
+        out.rows("queue", saved.queue) { item ->
             put("id", item.id)
             put("title", item.title)
             put("status", item.status.name)
@@ -54,9 +99,8 @@ internal class WorkspaceStorage(context: Context) {
             put("kind", item.kind.name)
             put("durationMillis", item.durationMillis)
             put("separateSpeakers", item.separateSpeakers)
-        })
-        val history = JSONArray()
-        for (item in saved.history) history.put(JSONObject().apply {
+        }
+        out.rows("history", saved.history) { item ->
             put("id", item.id)
             put("title", item.title)
             put("text", item.text)
@@ -70,9 +114,8 @@ internal class WorkspaceStorage(context: Context) {
             put("conversation", item.conversation?.json())
             put("kind", item.kind.name)
             put("durationMillis", item.durationMillis)
-        })
-        val recordings = JSONArray()
-        for (recording in saved.recordings) recordings.put(JSONObject().apply {
+        }
+        out.rows("recordings", saved.recordings) { recording ->
             put("id", recording.id)
             put("source", recording.source.toString())
             put("kind", recording.kind.name)
@@ -80,16 +123,46 @@ internal class WorkspaceStorage(context: Context) {
             put("textTitle", recording.textTitle)
             put("createdAt", recording.createdAt)
             put("durationMillis", recording.durationMillis)
-        })
-        val root = JSONObject()
-            .put("version", 2)
-            .put("language", saved.language.code)
-            .put("queue", queue)
-            .put("history", history)
-            .put("recordings", recordings)
+        }
+        out.write('}'.code)
+        out.flush()
+    }
+
+    private fun <T> Writer.rows(key: String, items: List<T>, populate: JSONObject.(T) -> Unit) {
+        write("," + JSONObject.quote(key) + ":[")
+        for ((index, item) in items.withIndex()) {
+            if (index > 0) write(','.code)
+            val row = JSONObject()
+            row.populate(item)
+            write(row.toString())
+        }
+        write(']'.code)
+    }
+
+    fun write(saved: Saved) {
+        // A failed read must never turn a later preference change into deletion of the original.
+        // Keep the readable portion in place until the replacement succeeds.
+        if (unreadable) {
+            val recovery = File(path.parentFile, "workspace-recovery-${java.util.UUID.randomUUID()}.json")
+            if (!path.isFile || File(path.path + ".bak").exists()) {
+                throw IOException("Could not preserve the previous workspace")
+            }
+            try {
+                path.inputStream().use { input ->
+                    recovery.outputStream().use { copy ->
+                        input.copyTo(copy)
+                        copy.fd.sync()
+                    }
+                }
+            } catch (failure: IOException) {
+                recovery.delete()
+                throw failure
+            }
+            unreadable = false
+        }
         val output = file.startWrite()
         try {
-            output.write(root.toString().toByteArray(Charsets.UTF_8))
+            writeWorkspace(output.bufferedWriter(Charsets.UTF_8), saved)
             file.finishWrite(output)
         } catch (failure: Exception) {
             file.failWrite(output)
@@ -98,8 +171,8 @@ internal class WorkspaceStorage(context: Context) {
     }
 
     private fun readQueue(obj: JSONObject): QueueItem? {
-        val id = obj.optString("id").takeIf { it.isNotBlank() } ?: return null
-        val status = JobStatus.entries.firstOrNull { it.name == obj.optString("status") } ?: JobStatus.WAITING
+        val id = obj.nonBlankString("id") ?: return null
+        val status = JobStatus.entries.firstOrNull { it.name == obj.optString("status") } ?: return null
         val source = obj.source("source")
         val title = obj.optString("title", "فایل رسانه‌ای")
         return QueueItem(
@@ -111,22 +184,24 @@ internal class WorkspaceStorage(context: Context) {
     }
 
     private fun readTranscript(obj: JSONObject): Transcript? {
-        val id = obj.optString("id").takeIf { it.isNotBlank() } ?: return null
-        val text = obj.optString("text").takeIf { it.isNotBlank() } ?: return null
+        val id = obj.nonBlankString("id") ?: return null
+        val text = obj.nonBlankString("text") ?: return null
         val title = obj.optString("title", "فایل رسانه‌ای")
         val original = obj.optString("originalTitle", title)
         val source = obj.source("recordingSource")
+        val conversation = Conversation.read(obj.optJSONObject("conversation"))
+        if (!obj.isNull("conversation") && conversation == null) unreadable = true
         return Transcript(
             id, title, text, obj.optBoolean("partial"),
             obj.optLong("createdAt"), parseLanguage(obj.optString("language")) ?: Language.PERSIAN,
             original, obj.elapsed(), source, obj.kind() ?: legacyKind(source, original), obj.millis("durationMillis"),
-            Conversation.read(obj.optJSONObject("conversation")),
+            conversation,
             obj.optional("modelLabel") ?: "آوا",
         )
     }
 
     private fun readRecording(obj: JSONObject): SavedRecording? {
-        val id = obj.optional("id") ?: return null
+        val id = obj.nonBlankString("id") ?: return null
         val source = obj.source("source") ?: return null
         val kind = obj.kind()?.takeIf { it != InputKind.FILE } ?: return null
         val localFormat = when (kind) {
@@ -168,16 +243,53 @@ internal class WorkspaceStorage(context: Context) {
 
     private fun parseLanguage(code: String): Language? = Language.entries.firstOrNull { it.code == code }
 
+    private fun JSONObject.nonBlankString(key: String) = (opt(key) as? String)?.takeIf(String::isNotBlank)
     private fun JSONObject.optional(key: String) = if (isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }
     private fun JSONObject.elapsed() = millis("elapsedMillis")
     private fun JSONObject.millis(key: String) = optLong(key, -1).takeIf { it >= 0 }
     private fun JSONObject.kind() = InputKind.entries.firstOrNull { it.name == optString("kind") }
     private fun JSONObject.source(key: String) = optional(key)?.let(Uri::parse)?.takeIf { it.scheme == "content" || it.scheme == "file" }
 
-    private fun <T> JSONArray?.entries(transform: (JSONObject) -> T?): List<T> {
-        val array = this ?: return emptyList()
+    private fun <T> JsonReader.entries(id: (T) -> String, transform: (JSONObject) -> T?): List<T> {
+        if (peek() != JsonToken.BEGIN_ARRAY) {
+            skipValue()
+            unreadable = true
+            return emptyList()
+        }
+        val seen = hashSetOf<String>()
         return buildList {
-            for (index in 0 until array.length()) array.optJSONObject(index)?.let(transform)?.let(::add)
+            beginArray()
+            while (hasNext()) {
+                val value = (readValue() as? JSONObject)?.let(transform)
+                if (value == null || !seen.add(id(value))) unreadable = true else add(value)
+            }
+            endArray()
+        }
+    }
+
+    // The existing conversation and migration readers take org.json objects.
+    private fun JsonReader.readValue(depth: Int = 0): Any {
+        if (depth > 12) {
+            skipValue()
+            unreadable = true
+            return JSONObject.NULL
+        }
+        return when (peek()) {
+            JsonToken.BEGIN_OBJECT -> JSONObject().also { obj ->
+                beginObject()
+                while (hasNext()) obj.put(nextName(), readValue(depth + 1))
+                endObject()
+            }
+            JsonToken.BEGIN_ARRAY -> JSONArray().also { array ->
+                beginArray()
+                while (hasNext()) array.put(readValue(depth + 1))
+                endArray()
+            }
+            JsonToken.STRING -> nextString()
+            JsonToken.NUMBER -> nextString().let { it.toLongOrNull() ?: it.toDouble() }
+            JsonToken.BOOLEAN -> nextBoolean()
+            JsonToken.NULL -> { nextNull(); JSONObject.NULL }
+            else -> throw IOException("Missing workspace value")
         }
     }
 }

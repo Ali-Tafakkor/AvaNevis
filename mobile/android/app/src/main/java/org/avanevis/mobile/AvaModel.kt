@@ -57,10 +57,12 @@ internal data class InferenceProfile(val threads: Int, val beam: Int) {
             val memory = ActivityManager.MemoryInfo().also(activity::getMemoryInfo)
             val cores = Runtime.getRuntime().availableProcessors()
             val thermal = if (Build.VERSION.SDK_INT >= 29) power.currentThermalStatus else 0
+            val warm = Build.VERSION.SDK_INT >= 29 && thermal >= PowerManager.THERMAL_STATUS_MODERATE
+            val hot = Build.VERSION.SDK_INT >= 29 && thermal >= PowerManager.THERMAL_STATUS_SEVERE
             val constrained = memory.lowMemory || memory.availMem < 768L * 1024 * 1024 ||
-                power.isPowerSaveMode || thermal >= PowerManager.THERMAL_STATUS_MODERATE
+                power.isPowerSaveMode || warm
             return when {
-                constrained -> InferenceProfile(if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) 1 else cores.coerceIn(1, 2), 2)
+                constrained -> InferenceProfile(if (hot) 1 else cores.coerceIn(1, 2), 2)
                 activity.isLowRamDevice || cores <= 4 -> InferenceProfile(cores.coerceIn(1, 3), 3)
                 else -> InferenceProfile((cores - 2).coerceIn(1, 4), 4)
             }
@@ -119,7 +121,12 @@ internal class AvaModel(context: Context) {
             return rizeh.install(packageUri, cancelled, progress)
         }
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Could not create model directory")
-        val needed = assets(language).filterNot(::hasExpectedLength)
+        // A cancelled or damaged installation can leave a file with the correct length.
+        // Recheck its contents on install, off the UI thread, before reusing shared weights.
+        val needed = assets(language).filterNot { asset ->
+            checkCancelled(cancelled)
+            hasExpectedLength(asset) && modelChecksum(installed(asset)) == asset.decodedSha256
+        }
         val total = needed.sumOf { it.bytes }
         val added = mutableListOf<File>()
         var downloaded = 0L
@@ -270,6 +277,10 @@ internal fun fetchModelFile(url: String, bytes: Long, archive: File, cancelled: 
                     archive.delete()
                     throw IOException("Unexpected model byte range")
                 }
+            }
+            416 -> {
+                if (count > 0) archive.delete()
+                throw IOException("Model range unavailable")
             }
             else -> throw IOException("Model response $status")
         }

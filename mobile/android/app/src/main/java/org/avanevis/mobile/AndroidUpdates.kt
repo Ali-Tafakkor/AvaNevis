@@ -52,18 +52,21 @@ internal object AndroidReleases {
         var best = rank(current)
         var result: AndroidRelease? = null
         for (index in 0 until releases.length()) {
-            val release = releases.getJSONObject(index)
+            val release = releases.optJSONObject(index) ?: continue
             val tag = release.optString("tag_name")
             val version = tag.removePrefix("android-v")
-            if (tag == version || !versionPattern.matches(version) || release.optBoolean("draft")) continue
+            if (tag == version || !versionPattern.matches(version) ||
+                release.optBoolean("draft") || release.optBoolean("prerelease")) continue
             val candidate = rank(version)
             if (candidate <= best) continue
             val assets = release.optJSONArray("assets") ?: continue
             for (assetIndex in 0 until assets.length()) {
-                val asset = assets.getJSONObject(assetIndex)
+                val asset = assets.optJSONObject(assetIndex) ?: continue
                 if (asset.optString("name") != assetName(version) || asset.optString("state") != "uploaded") continue
+                val digest = asset.optString("digest")
+                if (!digest.startsWith("sha256:")) continue
                 val valid = verifiedMetadata(version, asset.optString("browser_download_url"), asset.optLong("size"),
-                    asset.optString("digest").removePrefix("sha256:")) ?: continue
+                    digest.removePrefix("sha256:")) ?: continue
                 best = candidate
                 result = valid
                 break
@@ -100,7 +103,7 @@ internal object AndroidReleases {
             if (etag != null) connection.setRequestProperty("If-None-Match", etag)
             return when (val status = connection.responseCode) {
                 304 -> Check(true, null, etag)
-                200 -> Check(false, newest(current, JSONArray(connection.inputStream.bufferedReader().use { it.readText() })),
+                200 -> Check(false, newest(current, ReleaseFeed.read(connection.inputStream)),
                     connection.getHeaderField("ETag"))
                 else -> throw responseFailure(connection, status, System.currentTimeMillis())
             }
@@ -402,7 +405,7 @@ internal class AndroidUpdates private constructor(private val context: Context) 
                     NotificationManager.IMPORTANCE_DEFAULT))
                 val pending = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE)
                 notifications.notify(27, Notification.Builder(context, channel)
-                    .setSmallIcon(R.drawable.avanevis_icon).setContentTitle(tr("آوانویس به‌روز شد"))
+                    .setSmallIcon(R.drawable.avanevis_wave).setContentTitle(tr("آوانویس به‌روز شد"))
                     .setContentText(tr("برای باز کردن نسخهٔ جدید بزنید.")).setContentIntent(pending).setAutoCancel(true).build())
             }
         }

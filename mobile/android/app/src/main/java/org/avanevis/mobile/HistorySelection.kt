@@ -13,7 +13,7 @@ internal enum class HistorySection(val label: String, val icon: MobileIcon) {
     fun includes(kind: InputKind) = (kind == InputKind.KEYBOARD) == (this == KEYBOARD)
 }
 
-/** The master checkbox affects only enabled rows bound in this particular section. */
+/** The master checkbox covers all eligible results, including other pages of this section. */
 internal class HistorySelection(
     style: MobileStyle,
     private val action: Button,
@@ -35,6 +35,8 @@ internal class HistorySelection(
             val check = isChecked
             changingGroup = true
             try {
+                selected.clear()
+                if (check) selected.addAll(eligible)
                 for (row in rows.values) row.isChecked = check
             } finally {
                 changingGroup = false
@@ -61,6 +63,7 @@ internal class HistorySelection(
 
     private fun update() {
         all.isChecked = eligible.isNotEmpty() && selected.size == eligible.size
+        all.text = trf("انتخاب همه  ·  {0} از {1}", uiNumber(selected.size), uiNumber(eligible.size))
         action.isEnabled = selected.isNotEmpty()
         action.alpha = if (action.isEnabled) 1f else .48f
     }

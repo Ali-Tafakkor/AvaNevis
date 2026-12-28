@@ -64,6 +64,7 @@ internal class MediaPreview(
         thumbTintList = ColorStateList.valueOf(MobileColors.mint)
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(view: SeekBar, position: Int, fromUser: Boolean) {
+                if (fromUser && replaying) pausePlayback()
                 if (fromUser && ready && !scrubbing) runCatching { player?.seekTo(position) }
                 if (ready) showTime(position, view.max)
             }
@@ -79,13 +80,19 @@ internal class MediaPreview(
     private var player: MediaPlayer? = null
     private var ready = false
     private var scrubbing = false
-    private var startAt: Long? = null
+    private data class Excerpt(val start: Long, val end: Long, val onStopped: () -> Unit)
+    private var excerpt: Excerpt? = null
+    private var playWhenReady = false
+    val replaying get() = excerpt != null
     private val tick = object : Runnable {
         override fun run() {
             val current = player ?: return
             if (ready && current.isPlaying) {
-                if (!scrubbing) timeline.progress = current.currentPosition
-                postDelayed(this, 350)
+                val position = current.currentPosition
+                if (!scrubbing) timeline.progress = position
+                val remaining = excerpt?.let { it.end - position }
+                if (remaining != null && remaining <= 0) pausePlayback()
+                else postDelayed(this, remaining?.coerceIn(16L, 120L) ?: 350L)
             }
         }
     }
@@ -116,12 +123,14 @@ internal class MediaPreview(
         when {
             current == null -> load()
             !ready -> Unit
+            replaying -> pausePlayback()
             current.isPlaying -> pausePlayback()
             else -> startPlayback(current)
         }
     }
 
     private fun load() {
+        playWhenReady = true
         play.isEnabled = false
         playbackAction("در حال آماده‌سازی پخش")
         try {
@@ -129,18 +138,21 @@ internal class MediaPreview(
             player = next
             next.setAudioAttributes(attributes)
             next.setOnPreparedListener { current ->
+                if (current !== player) return@setOnPreparedListener
                 ready = true
                 play.isEnabled = true
                 val duration = current.duration.coerceAtLeast(0)
                 timeline.max = duration
                 timeline.visibility = if (duration > 0) View.VISIBLE else View.GONE
-                val target = startAt?.coerceIn(0L, duration.toLong()) ?: 0L
-                startAt = null
-                if (target > 0) current.seekTo(target, MediaPlayer.SEEK_CLOSEST)
-                timeline.progress = target.toInt()
-                showTime(target.toInt(), duration)
+                timeline.progress = 0
+                showTime(0, duration)
                 if (current.videoWidth > 0 && current.videoHeight > 0) configureVideo(current)
-                if (hasWindowFocus()) startPlayback(current) else playbackAction("پخش فایل اصلی")
+                val segment = excerpt
+                when {
+                    !playWhenReady || !hasWindowFocus() -> pausePlayback()
+                    segment != null -> seekToExcerpt(current, segment)
+                    else -> startPlayback(current)
+                }
             }
             next.setOnCompletionListener {
                 pausePlayback()
@@ -171,6 +183,7 @@ internal class MediaPreview(
 
     private fun startPlayback(current: MediaPlayer) {
         if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            pausePlayback()
             playerStatus.text = tr("صدا فعلاً در دسترس نیست.")
             playerStatus.visibility = View.VISIBLE
             playbackAction("پخش فایل اصلی")
@@ -186,33 +199,50 @@ internal class MediaPreview(
         post(tick)
     }
 
-    fun playFrom(seconds: Double) {
-        val target = (seconds * 1000).toLong().coerceAtLeast(0)
+    fun replay(row: Conversation.Row, onStopped: () -> Unit) {
+        pausePlayback()
+        val start = (row.start * 1000).toLong().coerceAtLeast(0)
+        val end = (row.end * 1000).toLong()
+        if (end <= start) return onStopped()
+        val segment = Excerpt(start, end, onStopped)
+        excerpt = segment
+        playWhenReady = true
         val current = player
-        if (current == null || !ready) {
-            startAt = target
-            if (current == null) load()
-            return
+        if (current == null) load() else if (ready) seekToExcerpt(current, segment)
+    }
+
+    // A previous position can be beyond the new segment. Wait for the asynchronous
+    // seek to finish before starting playback or checking the end time.
+    private fun seekToExcerpt(current: MediaPlayer, segment: Excerpt) {
+        if (segment.start >= current.duration) return pausePlayback()
+        current.setOnSeekCompleteListener {
+            if (it === player && excerpt === segment) {
+                it.setOnSeekCompleteListener(null)
+                if (hasWindowFocus()) startPlayback(it) else pausePlayback()
+            }
         }
-        val position = target.coerceAtMost(current.duration.coerceAtLeast(0).toLong())
-        runCatching { current.seekTo(position, MediaPlayer.SEEK_CLOSEST) }.onFailure { showError(); return }
-        timeline.progress = position.toInt()
-        startPlayback(current)
+        runCatching { current.seekTo(segment.start, MediaPlayer.SEEK_CLOSEST) }.onFailure { showError(); return }
+        timeline.progress = segment.start.toInt()
     }
 
     fun pausePlayback() {
+        playWhenReady = false
+        val segment = excerpt
+        excerpt = null
+        player?.setOnSeekCompleteListener(null)
         if (ready) {
             runCatching { player?.let { if (it.isPlaying) it.pause() } }
             playbackAction("پخش فایل اصلی")
         }
         removeCallbacks(tick)
         audio.abandonAudioFocusRequest(focus)
+        segment?.onStopped?.invoke()
     }
 
     private fun showTime(position: Int, duration: Int) {
         if (duration <= 0) return
         playerStatus.visibility = View.VISIBLE
-        playerStatus.text = "${time(position)} / ${time(duration)}"
+        playerStatus.text = String.format(Locale.ROOT, "%s / %s", time(position), time(duration))
         playerStatus.textDirection = View.TEXT_DIRECTION_LTR
     }
 
@@ -234,8 +264,7 @@ internal class MediaPreview(
     }
 
     private fun releasePlayer() {
-        removeCallbacks(tick)
-        audio.abandonAudioFocusRequest(focus)
+        pausePlayback()
         ready = false
         player?.release()
         player = null

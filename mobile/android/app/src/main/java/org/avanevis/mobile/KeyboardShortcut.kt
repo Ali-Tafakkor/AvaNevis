@@ -63,7 +63,7 @@ class KeyboardShortcut : AccessibilityService() {
             getSystemService(KeyguardManager::class.java).isKeyguardLocked ||
             Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) == voiceId() ||
             !voiceEnabled()) return hide()
-        val size = style.dp(44)
+        val size = style.dp(48)
         val bounds = manager.currentWindowMetrics.bounds
         val width = (bounds.width() - size).coerceAtLeast(1)
         val height = (bounds.height() - keyboard - size - style.dp(4)).coerceAtLeast(0)
@@ -77,32 +77,39 @@ class KeyboardShortcut : AccessibilityService() {
         }
         val icon = button ?: ImageButton(this).apply {
             contentDescription = getString(R.string.voice_name)
-            background = style.touch(MobileColors.deepGreen, 22, MobileColors.mint)
+            background = style.touch(MobileColors.deepGreen, 24, MobileColors.mint)
             setImageDrawable(style.glyph(MobileIcon.MIC, MobileColors.mint, 24))
             alpha = .92f
             setOnClickListener {
                 if (!voiceActive() || getSystemService(KeyguardManager::class.java).isKeyguardLocked) return@setOnClickListener
                 if (runCatching { softKeyboardController.switchToInputMethod(voiceId()) }.getOrDefault(false)) hide()
-        else Toast.makeText(context, tr("تایپ صوتی را از فهرست صفحه‌کلیدها انتخاب کنید."), Toast.LENGTH_SHORT).show()
+                else Toast.makeText(context, tr("تایپ صوتی را از فهرست صفحه‌کلیدها انتخاب کنید."), Toast.LENGTH_SHORT).show()
             }
         }
         var down = 0f
+        var downY = 0f
         var left = 0
         var moved = false
         val slop = ViewConfiguration.get(this).scaledTouchSlop
         icon.setOnTouchListener { v, e ->
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { down = e.rawX; left = params.x; moved = false }
+                MotionEvent.ACTION_DOWN -> { down = e.rawX; downY = e.rawY; left = params.x; moved = false }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - down
-                    if (abs(dx) > slop) moved = true
+                    if (abs(dx) > slop || abs(e.rawY - downY) > slop) moved = true
                     if (moved) {
                         params.x = (left + dx).roundToInt().coerceIn(0, width)
                         runCatching { manager.updateViewLayout(v, params) }
                     }
                 }
-                MotionEvent.ACTION_UP -> if (moved) prefs.edit().putFloat("position", params.x.toFloat() / width).apply()
-                    else v.performClick()
+                MotionEvent.ACTION_UP -> {
+                    if (moved) prefs.edit().putFloat("position", params.x.toFloat() / width).apply()
+                    else if (abs(e.rawX - down) <= slop && abs(e.rawY - downY) <= slop) v.performClick()
+                }
+                MotionEvent.ACTION_CANCEL -> if (moved) {
+                    params.x = left
+                    runCatching { manager.updateViewLayout(v, params) }
+                }
             }
             true
         }

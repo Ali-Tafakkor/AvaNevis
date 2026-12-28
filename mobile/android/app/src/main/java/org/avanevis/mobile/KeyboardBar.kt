@@ -165,6 +165,10 @@ internal class KeyboardBar(context: Context, private val style: MobileStyle, pri
             val notice = caption(14).apply {
                 text = tr(message)
                 accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+                if (message == GIF_CONTINUE && !field.privateEditor && field.page == KeyPage.LETTERS) {
+                    background = style.touch(bubble, 14)
+                    setOnClickListener { press("#continueGif") }
+                }
             }
             addView(notice, LayoutParams(0, -1, weight))
         }

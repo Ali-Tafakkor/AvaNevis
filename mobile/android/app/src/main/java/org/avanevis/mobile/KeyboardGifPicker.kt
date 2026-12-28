@@ -2,6 +2,7 @@ package org.avanevis.mobile
 
 import android.app.Activity
 import android.app.KeyguardManager
+import android.app.Service
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ContentResolver
@@ -10,6 +11,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.view.inputmethod.EditorInfo
@@ -94,7 +96,7 @@ class KeyboardGifPicker : Activity() {
             main.post {
                 main.removeCallbacks(timeout)
                 if (current()?.id == state.id && !locked(app)) {
-                    if (valid) {
+                    if (valid && GifReadGrant.hold(this, uri, TTL)) {
                         pending = state.copy(uri = uri, expires = SystemClock.elapsedRealtime() + TTL)
                         scheduleClear()
                         message(app, if (state.acceptsGif) "برای درج در همین برنامه، دوباره GIF را بزنید."
@@ -123,7 +125,7 @@ class KeyboardGifPicker : Activity() {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 try {
-                startActivity(Intent.createChooser(share, tr("اشتراک‌گذاری GIF")))
+                    startActivity(Intent.createChooser(share, tr("اشتراک‌گذاری GIF")))
                 } catch (_: RuntimeException) {
                     message(this, "اشتراک‌گذاری این تصویر ممکن نشد.")
                 }
@@ -154,7 +156,7 @@ class KeyboardGifPicker : Activity() {
         private const val MIME = "image/gif"
         private const val PICK = 371
         private const val SHARE = "org.avanevis.mobile.SHARE_CHOSEN_GIF"
-        private const val TTL = 60_000L
+        internal const val TTL = 60_000L
         private val main = Handler(Looper.getMainLooper())
         private var pending: Request? = null
         private var nextId = 0L
@@ -219,5 +221,43 @@ class KeyboardGifPicker : Activity() {
                 message(context, "باز کردن انتخابگر GIF ممکن نشد.")
             }
         }
+    }
+}
+
+/**
+ * The picker's document grant normally dies when the picker task finishes. Keep a
+ * temporary, read-only grant for the second tap and the recipient's requestPermission().
+ * No persistable permission, extra copy, or saved URI. Android also revokes the grant
+ * when this service dies, including if the process is stopped early.
+ */
+class GifReadGrant : Service() {
+    private val main = Handler(Looper.getMainLooper())
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val until = intent?.getLongExtra(EXPIRES, 0) ?: 0
+        val remaining = (until - SystemClock.elapsedRealtime()).coerceIn(0, KeyboardGifPicker.TTL)
+        // Keep the start item (and its grant owner) until stopSelf(startId). A new
+        // process has no pending keyboard selection, so release any redelivery at once.
+        val restarted = flags and (START_FLAG_REDELIVERY or START_FLAG_RETRY) != 0
+        main.postDelayed({ stopSelf(startId) }, if (restarted) 0 else remaining)
+        return START_REDELIVER_INTENT
+    }
+
+    override fun onDestroy() {
+        main.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val EXPIRES = "expires"
+
+        internal fun hold(context: Context, uri: Uri, duration: Long): Boolean = runCatching {
+            val intent = Intent(context, GifReadGrant::class.java).setData(uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .putExtra(EXPIRES, SystemClock.elapsedRealtime() + duration)
+            context.startService(intent) != null
+        }.getOrDefault(false)
     }
 }

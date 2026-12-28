@@ -30,6 +30,9 @@ internal class KeyboardSession(
     @Volatile var detached = false
     @Volatile var stoppedBySilence = false
     @Volatile var savedFrames = 0L
+    // Installed before starting the microphone. The disk writer reports a usable
+    // header separately from recognition, including a flush at every pause.
+    @Volatile var onAudioReady: ((paused: Boolean) -> Unit)? = null
     var lastCheckpoint = 0L
     var text = ""
     var displayed = ""
@@ -140,8 +143,14 @@ internal class KeyboardPcmWriter(private val context: Context, private val entry
                 while (!cancelled) {
                     val block = blocks.take()
                     if (block === end) break
-                    if (block === checkpoint) wav.checkpoint()
-                    else wav.append(block, 0, block.size)
+                    if (block === checkpoint) {
+                        wav.checkpoint()
+                        entry.onAudioReady?.invoke(true)
+                    } else {
+                        val first = entry.savedFrames == 0L
+                        wav.append(block, 0, block.size)
+                        if (first) entry.onAudioReady?.invoke(false)
+                    }
                 }
             }
         } catch (_: Exception) {

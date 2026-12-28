@@ -226,6 +226,8 @@ internal val keyboardStrings = mapOf(
     "میکروفون یا مدل مشغول است." to Pair("Microphone or model is busy.", "الميكروفون أو النموذج مشغول."),
     "پیش از گفتار، انتخاب متن بلند را بردارید." to Pair("Clear the long selection before dictating.", "ألغِ تحديد النص الطويل قبل الإملاء."),
     "گفتار متوقف شد." to Pair("Dictation stopped.", "توقف الإملاء."),
-    "برای ادامه، دوباره GIF را بزنید." to Pair("Tap GIF again to continue.", "اضغط على GIF مجدداً للمتابعة."),
+    GIF_CONTINUE to Pair("Tap here to continue with the GIF", "اضغط هنا لمتابعة استخدام صورة GIF"),
     "مکان‌نما تغییر کرد. گفتار متوقف شد." to Pair("The cursor moved. Dictation stopped.", "تحرك المؤشر. توقف الإملاء."),
 )
+
+internal const val GIF_CONTINUE = "برای ادامه با GIF اینجا بزنید"

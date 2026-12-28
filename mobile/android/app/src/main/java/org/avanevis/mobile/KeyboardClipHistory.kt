@@ -32,7 +32,10 @@ internal data class ClipPage(
 /** Only the IME's private, credential-protected no-backup directory, never the workspace or diagnostics.
  * All database access, including reboot cleanup, is serialized off the UI thread. */
 internal class KeyboardClipStore(context: Context, file: File?, private val boot: Int) :
-    SQLiteOpenHelper(context, file?.absolutePath, null, 1) {
+    SQLiteOpenHelper(context, file?.absolutePath, null, 1), AutoCloseable {
+    // Older Android versions expose close() but their SQLiteOpenHelper is not AutoCloseable.
+    override fun close() = super.close()
+
     override fun onConfigure(db: SQLiteDatabase) {
         db.rawQuery("PRAGMA secure_delete=ON", null).use { it.moveToFirst() }
     }

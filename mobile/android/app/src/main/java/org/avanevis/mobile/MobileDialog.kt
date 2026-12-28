@@ -25,8 +25,9 @@ internal class MobileDialog(
     icon: MobileIcon? = null,
 ) : Dialog(activity) {
     val body = style.column()
+    var captureDraft: (() -> EditorDraft)? = null
     private val primaryActions = style.column()
-    private val secondaryActions = style.row()
+    private val secondaryActions = style.buttonRow()
     private val card = style.card()
 
     init {
@@ -50,17 +51,27 @@ internal class MobileDialog(
         val heading = style.text(title, 20, emphasis = true)
         if (android.os.Build.VERSION.SDK_INT >= 28) heading.isAccessibilityHeading = true
         header.addView(heading, LinearLayout.LayoutParams(0, WRAP, 1f))
-        card.addView(header)
-        with(style) { card.space(12) }
-
         val viewport = ScrollView(activity).apply {
             isFillViewport = false
             clipToPadding = false
-            addView(body, ViewGroup.LayoutParams(MATCH, WRAP))
         }
-        card.addView(viewport, LinearLayout.LayoutParams(MATCH, WRAP, 1f))
-        card.addView(primaryActions)
-        card.addView(secondaryActions)
+        // A fixed heading and two actions can consume the whole window when the
+        // IME is open. Let all three scroll with the focused field in small windows.
+        val config = activity.resources.configuration
+        val compact = config.screenHeightDp <= 640 || config.fontScale >= 1.3f
+        val column = if (compact) style.column() else card
+        column.addView(header)
+        with(style) { column.space(12) }
+        if (compact) {
+            column.addView(body, LinearLayout.LayoutParams(MATCH, WRAP))
+            viewport.addView(column, ViewGroup.LayoutParams(MATCH, WRAP))
+            card.addView(viewport, LinearLayout.LayoutParams(MATCH, WRAP))
+        } else {
+            viewport.addView(body, ViewGroup.LayoutParams(MATCH, WRAP))
+            card.addView(viewport, LinearLayout.LayoutParams(MATCH, WRAP, 1f))
+        }
+        column.addView(primaryActions)
+        column.addView(secondaryActions)
         setContentView(card)
     }
 

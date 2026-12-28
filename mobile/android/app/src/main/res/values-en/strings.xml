@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="launcher_name">AvaNevis 1.0.1</string>
+    <string name="launcher_name">AvaNevis 2.0.0</string>
     <string name="app_name">AvaNevis</string>
     <string name="voice_name">AvaNevis Keyboard</string>
     <string name="ime_fa">Persian</string>

@@ -4,4 +4,7 @@
     <foreground>
         <inset android:drawable="@drawable/avanevis_icon" android:inset="19%" />
     </foreground>
+    <monochrome>
+        <inset android:drawable="@drawable/avanevis_wave" android:inset="19%" />
+    </monochrome>
 </adaptive-icon>
