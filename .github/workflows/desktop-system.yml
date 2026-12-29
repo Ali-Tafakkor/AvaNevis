@@ -1,0 +1,76 @@
+name: Check browser audio capture in installed desktops
+on:
+  push:
+    branches:
+      - qa/unix-3.0.0-j-safari
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installed:
+    timeout-minutes: 22
+    name: Unix desktop on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+            build: 52481985793
+            artifact: avanevis-macos-pilot-arm64
+            package: AvaNevis-3.0.0-macOS-arm64-Pilot.dmg
+            digest: 362a423c928a8041e136f82093f8479265b529640d7b47eb0c599b1c20c535b1
+          - runner: macos-15
+            arch: arm64
+            build: 52481985793
+            artifact: avanevis-macos-pilot-arm64
+            package: AvaNevis-3.0.0-macOS-arm64-Pilot.dmg
+            digest: 362a423c928a8041e136f82093f8479265b529640d7b47eb0c599b1c20c535b1
+    runs-on: ${{ matrix.runner }}
+    env:
+      PACKAGE: ${{ matrix.package }}
+      VERIFIED: ${{ matrix.digest }}
+      SE_AVOID_STATS: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.build }}
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52481985719
+          name: synthetic-speech
+          path: ${{ runner.temp }}/samples
+      - name: Verify the exact release and synthetic speech
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          test "$(git rev-parse HEAD^)" = "c097c052b166290ac1901f53fdb2223f1cc4acc2"
+          (cd "$RUNNER_TEMP/samples" && shasum -a 256 -c SHA256SUMS.txt)
+          (cd "$RUNNER_TEMP/release" && echo "$VERIFIED  $PACKAGE" | shasum -a 256 -c -)
+          python3 -m pip install httpx packaging selenium Pillow pypdfium2
+      - name: Check Safari in a temporary macOS account
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          /usr/bin/safaridriver --version
+          sudo /usr/bin/safaridriver --enable
+          python3 -B tests/desktop_unix_system.py
+      - name: Check Firefox on Ubuntu with synthetic WebAudio
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth pulseaudio pulseaudio-utils dbus-x11 libreoffice-writer fonts-noto-core "$RUNNER_TEMP/release/$PACKAGE"
+          xvfb-run -a dbus-run-session -- bash -e -c 'pulseaudio --start --exit-idle-time=-1; python3 -B tests/desktop_unix_system.py'
