@@ -1,5 +1,5 @@
 const actions = [...document.querySelectorAll(".setup-actions[data-model]")];
-const cpuThreads = document.querySelector("#cpu-threads");
+let cpuThreads = document.querySelector("#cpu-threads");
 const cpuThreadStatus = document.querySelector("#cpu-thread-status");
 const statusPanel = document.querySelector("#setup-status");
 const progress = document.querySelector("#setup-progress");
@@ -19,10 +19,27 @@ let current = null;
 let dismissedError = "";
 let requestNumber = 0;
 let pollTimer;
-const goyaBase = document.querySelector("#goya-base");
+let goyaBase = document.querySelector("#goya-base");
 const goyaBaseStatus = document.querySelector("#goya-base-status");
 let lastBase;
 let baseRequest = 0;
+
+// Safari can remember the last user-selected index after a programmatic reset,
+// even if all options have been rebuilt. A retry of that index then emits
+// neither input nor change. Refresh the select only when overriding its value.
+// Change listeners live on the stable containers.
+function showChoice(control, value, options) {
+  const choice = String(value);
+  const next = control.value === choice ? control : control.cloneNode(options === undefined);
+  if (options) next.replaceChildren(...options);
+  next.value = choice;
+  if (next !== control) {
+    const focused = document.activeElement === control;
+    control.replaceWith(next);
+    if (focused && !next.disabled) next.focus({ preventScroll: true });
+  }
+  return next;
+}
 
 async function refreshBase() {
   if (!goyaBase || submitting) return;
@@ -31,7 +48,7 @@ async function refreshBase() {
     const { ok, data } = await setupRequest("/api/goya/base");
     if (!ok) throw new Error();
     if (submitting || revision !== baseRequest) return;
-    goyaBase.value = data.base;
+    goyaBase = showChoice(goyaBase, data.base);
     const label = data.base === "tinyasr-fa" ? "فارسی اختصاصی جدید" : "فارسی و انگلیسی قبلی";
     goyaBaseStatus.textContent = `مدل فعال: ${label}${data.ready[data.base] ? " (آماده)" : " (نصب نشده)"}.`;
     if (data.pending && current?.state === "working") goyaBaseStatus.textContent += " نسخهٔ انتخابی پس از پایان بررسی فعال می‌شود.";
@@ -46,8 +63,8 @@ async function refreshBase() {
   }
 }
 
-goyaBase?.addEventListener("change", async () => {
-  if (busy || submitting) return;
+goyaBase?.parentElement.addEventListener("change", async event => {
+  if (event.target !== goyaBase || busy || submitting) return;
   const choice = goyaBase.value;
   baseRequest += 1;
   clearTimeout(pollTimer);
@@ -60,7 +77,7 @@ goyaBase?.addEventListener("change", async () => {
     if (!response.ok) throw new Error(data.error || "انتخاب مدل انجام نشد.");
     goyaBaseStatus.textContent = response.status === 202 ? "در حال دریافت و بررسی نسخهٔ انتخابی…" : "مدل پایه تغییر کرد.";
   } catch (error) {
-    goyaBase.value = lastBase || "tinyasr-en-fa";
+    goyaBase = showChoice(goyaBase, lastBase || "tinyasr-en-fa");
     showStatus(error.message || "انتخاب مدل انجام نشد.", 0);
     dismiss.hidden = false;
   } finally {
@@ -72,7 +89,8 @@ goyaBase?.addEventListener("change", async () => {
 
 if (cpuThreads) {
   let saved = cpuThreads.value;
-  cpuThreads.addEventListener("change", async () => {
+  cpuThreads.parentElement.addEventListener("change", async event => {
+    if (event.target !== cpuThreads) return;
     cpuThreads.disabled = true;
     cpuThreadStatus.textContent = "در حال ذخیره…";
     try {
@@ -86,7 +104,7 @@ if (cpuThreads) {
       saved = String(data.threads);
       cpuThreadStatus.textContent = `ذخیره شد. تعداد فعلی برای اجرای بعدی: ${numbers.format(data.effective)} رشته.`;
     } catch (error) {
-      cpuThreads.value = saved;
+      cpuThreads = showChoice(cpuThreads, saved);
       cpuThreadStatus.textContent = error instanceof TypeError ? "ارتباط با برنامه برقرار نشد. دوباره تلاش کنید." : error.message;
     } finally {
       cpuThreads.disabled = false;
@@ -96,10 +114,10 @@ if (cpuThreads) {
 
 const goyaPerformance = document.querySelector("#goya-performance");
 if (goyaPerformance) {
-  const controls = [...goyaPerformance.querySelectorAll("[data-goya-field]")];
+  const controls = () => [...goyaPerformance.querySelectorAll("[data-goya-field]")];
   const status = document.querySelector("#goya-status");
   const effective = document.querySelector("#goya-effective");
-  const saved = new Map(controls.map((control) => [control, control.value]));
+  const saved = new Map(controls().map(control => [control.id, control.value]));
 
   let displayedBase = goyaBase.value;
   let loading = false;
@@ -107,12 +125,12 @@ if (goyaPerformance) {
 
   function displayProfile(profile) {
     displayedBase = profile.base;
-    for (const control of controls) {
+    for (const control of controls()) {
       const { choice, limit, auto } = profile[control.dataset.goyaField];
-      control.replaceChildren(new Option(`خودکار (${numbers.format(auto)})`, "0"));
-      for (let value = 1; value <= limit; value++) control.add(new Option(numbers.format(value), String(value)));
-      control.value = String(choice);
-      saved.set(control, control.value);
+      const options = [new Option(`خودکار (${numbers.format(auto)})`, "0")];
+      for (let value = 1; value <= limit; value++) options.push(new Option(numbers.format(value), String(value)));
+      const current = showChoice(control, choice, options);
+      saved.set(current.id, current.value);
     }
     const label = displayedBase === "tinyasr-fa" ? "پایهٔ فارسی اختصاصی" : "پایهٔ فارسی و انگلیسی";
     effective.textContent = `${label} در اجرای بعدی با ${numbers.format(profile.threads.effective)} رشته و Beam ${numbers.format(profile.beam.effective)}.`;
@@ -125,7 +143,7 @@ if (goyaPerformance) {
     if (!goyaPerformance.open) return;
     if (loading) { refreshRequested = true; return; }
     loading = true;
-    for (const control of controls) control.disabled = true;
+    for (const control of controls()) control.disabled = true;
     let message = "";
     try {
       // Coalesce refreshes while waiting, but never replay an edit against a new base.
@@ -150,7 +168,7 @@ if (goyaPerformance) {
             }
           }
         } catch (error) {
-          for (const control of controls) control.value = saved.get(control);
+          for (const control of controls()) showChoice(control, saved.get(control.id));
           message = error instanceof TypeError || error.name === "AbortError" ?
             "ارتباط با برنامه برقرار نشد. دوباره تلاش کنید." : error.message;
         }
@@ -159,7 +177,7 @@ if (goyaPerformance) {
       status.textContent = message;
     } finally {
       loading = false;
-      for (const control of controls) control.disabled = false;
+      for (const control of controls()) control.disabled = false;
     }
   }
 
@@ -176,9 +194,9 @@ if (goyaPerformance) {
     }
   });
 
-  for (const control of controls) {
-    control.addEventListener("change", () => syncProfile({ [control.dataset.goyaField]: Number(control.value) }));
-  }
+  goyaPerformance.addEventListener("change", ({ target }) => {
+    if (target.matches("[data-goya-field]")) syncProfile({ [target.dataset.goyaField]: Number(target.value) });
+  });
 }
 
 function setBusy(value) {

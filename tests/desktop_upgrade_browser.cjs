@@ -58,13 +58,26 @@ const { chromium } = require("playwright-core");
       await page.waitForFunction(() => !document.getElementById("goya-beam").disabled);
       assert.equal((await page.request.put(address + "/api/goya/base", {data: {base: "tinyasr-en-fa"}})).status(), 200);
       const commonChoice = await choice();
+      const setBeam = beam => page.request.put(hardware, {data: {beam, expected_base: "tinyasr-en-fa"}});
+      const retryBeam = persianChoice ? 0 : 1;
+      const resetBeam = commonChoice === retryBeam ? persianChoice : commonChoice;
+      if (commonChoice !== resetBeam) assert.ok((await setBeam(resetBeam)).ok());
       const stale = page.waitForResponse(r => r.url() === hardware && r.request().method() === "PUT");
-      await page.locator("#goya-beam").selectOption(persianChoice ? "0" : "1");
+      const beam = page.locator("#goya-beam");
+      await beam.selectOption(String(retryBeam));
       assert.equal((await stale).status(), 409);
       await page.waitForFunction(() => document.getElementById("goya-base").value === "tinyasr-en-fa"
         && !document.getElementById("goya-beam").disabled && document.getElementById("goya-status").textContent.includes("ذخیره نشد"));
-      assert.equal(await choice(), commonChoice);
-      assert.equal(await page.locator("#goya-beam").inputValue(), String(commonChoice));
+      assert.equal(await choice(), resetBeam);
+      assert.equal(await beam.inputValue(), String(resetBeam));
+      // Repeating the rejected index must emit a fresh edit, including in Safari.
+      const retry = page.waitForResponse(r => r.url() === hardware && r.request().method() === "PUT");
+      await beam.selectOption(String(retryBeam));
+      assert.equal((await retry).status(), 200);
+      await page.waitForFunction(() => !document.getElementById("goya-beam").disabled);
+      assert.equal(await choice(), retryBeam);
+      assert.equal(await beam.inputValue(), String(retryBeam));
+      if (retryBeam !== commonChoice) assert.ok((await setBeam(commonChoice)).ok());
       await page.locator('[data-settings-section="models"]').click();
       await page.locator("#goya-base").selectOption("tinyasr-fa");
       await page.waitForFunction(() => document.querySelector('#model option[value="tinyasr-en-fa"]').dataset.goyaBase === "tinyasr-fa"

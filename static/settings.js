@@ -79,6 +79,9 @@
   });
 
   function selectResult({key, target}) {
+    // A settings rollback can renew a select with the same accessible label.
+    if (!target.isConnected && target.id) target = get(target.id);
+    if (!target) return;
     activate(key);
     const category = target.closest(".settings-category");
     for (let parent = target; parent !== category; parent = parent.parentElement) {
