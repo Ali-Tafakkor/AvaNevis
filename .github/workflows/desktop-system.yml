@@ -1,0 +1,65 @@
+name: Check two virtual microphones with PulseAudio and Chromium
+on:
+  push:
+    branches:
+      - qa/unix-3.0.0-c
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installed:
+    timeout-minutes: 22
+    name: Unix desktop on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            build: 52428501794
+            artifact: avanevis-ubuntu-pilot
+            package: avanevis-pilot_3.0.0_amd64.deb
+            digest: 36deb232516bd146d56ff49e65db59c2f2549a9e39d095aa8489e74578cca8a9
+    runs-on: ${{ matrix.runner }}
+    env:
+      PACKAGE: ${{ matrix.package }}
+      VERIFIED: ${{ matrix.digest }}
+      SE_AVOID_STATS: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.build }}
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52428501794
+          name: synthetic-speech
+          path: ${{ runner.temp }}/samples
+      - name: Verify the exact release and synthetic speech
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          test "$(git rev-parse HEAD^)" = "c3d0b0bfe1fee1664e37d4b50acf735bc38723fc"
+          (cd "$RUNNER_TEMP/samples" && shasum -a 256 -c SHA256SUMS.txt)
+          (cd "$RUNNER_TEMP/release" && echo "$VERIFIED  $PACKAGE" | shasum -a 256 -c -)
+          python3 -m pip install httpx packaging Pillow
+      - name: Record synthetic speech through virtual OS microphones on Ubuntu
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth pulseaudio pulseaudio-utils dbus-x11 "$RUNNER_TEMP/release/$PACKAGE"
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+          xvfb-run -a dbus-run-session -- bash -e -c 'pulseaudio --start --exit-idle-time=-1; python3 -B tests/desktop_unix_system.py'
