@@ -1,9 +1,11 @@
+import base64
 from contextlib import nullcontext
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import wave
 
 import av
 import inference_worker as worker
@@ -50,6 +52,71 @@ class FakeCudaDriver:
 
 
 class DesktopRecoveryTests(unittest.TestCase):
+    def test_quiet_input_ignores_silence_offsets_and_normal_peaks(self):
+        for data, active in (
+            (np.zeros(16000), True), (np.full(2000, .003), True),
+            (np.linspace(-.0003, .0003, 5120), True),
+            (np.array([.01, -.002]), False), (np.array([.002, -.01]), False),
+            (np.array([-1., .15]), False), (np.array([np.nan, 0.]), False),
+        ):
+            result, keep_checking = worker.quiet_english_input(data)
+            self.assertIs(data, result)
+            self.assertIs(active, keep_checking)
+        data = np.linspace(-.0099, .0099, 5120, dtype=np.float32)
+        original = data.copy()
+        result, active = worker.quiet_english_input(data)
+        self.assertTrue(active)
+        self.assertIsNot(data, result)
+        self.assertEqual(result.dtype, data.dtype)
+        np.testing.assert_array_equal(data, original)
+        np.testing.assert_array_equal(result, original * 16)
+        self.assertLess(float(np.max(np.abs(result))), .16)
+
+    def test_file_gain_is_scoped_to_english_goya_and_passed_to_both_inference_steps(self):
+        for key, lang, gain in (
+            ("tinyasr-en-fa", "en", 16), ("tinyasr-en-fa", "ar", 1),
+            ("tinyasr-en-fa", "fa", 1), ("tinyasr-fa", "fa", 1), ("shenava-rizeh-v1.6", "en", 1),
+        ):
+            with self.subTest(model=key, language=lang):
+                source = SimpleNamespace(segments=Mock(return_value=iter([(.05, .2, "test")])), prepare=Mock())
+                stream = SimpleNamespace(codec_context=SimpleNamespace(thread_count=1), duration=1, time_base=1)
+                container = SimpleNamespace(streams=SimpleNamespace(audio=[stream]))
+                audio = np.linspace(-.006, .004, 16000, dtype=np.float32)
+                original = audio.copy()
+                with patch.object(worker, "emit") as emit, \
+                        patch.object(worker, "open_local_media", return_value=nullcontext(container)), \
+                        patch.object(worker, "recoverable_audio_windows", return_value=[(0., audio)]):
+                    worker.convert({"media": "local", "model": key, "language": lang, "threads": 2},
+                                   source, lambda phase: None)
+                np.testing.assert_array_equal(audio, original)
+                np.testing.assert_array_equal(source.segments.call_args.args[0], original * gain)
+                self.assertIs(source.segments.call_args.args[0], source.prepare.call_args.args[0])
+                emit.assert_any_call("segment", start=.05, end=.2, text="test")
+                emit.assert_any_call("done", duration=1.)
+
+    def test_live_gain_latches_off_on_normal_speech_and_wav_keeps_every_sample(self):
+        quiet = np.tile(np.array([128, -154], dtype="<i2"), 2560)
+        packets = [np.zeros_like(quiet), quiet, quiet * 32, quiet, quiet[:35]]
+        for lang, gain in (("en", 16), ("fa", 1), ("ar", 1)):
+            with self.subTest(language=lang), tempfile.TemporaryDirectory() as work:
+                path = str(Path(work) / "raw.wav")
+                model = SimpleNamespace(live_session=lambda: nullcontext(123), live_events=Mock(return_value=[]))
+                lines = [base64.b64encode(x.tobytes()).decode("ascii") for x in packets]
+                with patch.object(worker.sys, "stdin", lines), patch.object(worker, "emit") as emit:
+                    worker.convert_live({"media": path, "model": "tinyasr-en-fa", "language": lang},
+                                        model, lambda phase: None)
+                count = sum(map(len, packets))
+                with wave.open(path) as wav:
+                    self.assertEqual(wav.getnframes(), count)
+                    self.assertEqual(wav.readframes(count), b"".join(x.tobytes() for x in packets))
+                calls = model.live_events.call_args_list
+                self.assertEqual(len(calls), len(packets) + 1)
+                self.assertEqual(calls[-1].args, (123,))
+                for i, x in enumerate(packets):
+                    expected = x.astype(np.float32) / 32768 * (gain if i == 1 else 1)
+                    np.testing.assert_array_equal(calls[i].args[1], expected)
+                emit.assert_any_call("done", duration=count / 16000)
+
     def test_file_text_is_kept_lazily_and_never_duplicated_by_replay(self):
         audio = np.linspace(-.2, .2, 16000, dtype=np.float32)
         words = [{"start": .01, "end": .1, "text": "سلام"}]

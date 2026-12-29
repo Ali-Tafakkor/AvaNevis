@@ -19,8 +19,8 @@ from support_diagnostics import peak_working_set_mib
 from model_setup import DIARIZATION_PACKAGE
 from runtime_support import (
     GIVIA_V5_PACKAGE, LIVE_CHUNK_BYTES, LIVE_MODELS, NEMOTRON_MODEL_KEY,
-    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_LIVE_PACKAGES, TINYASR_MODELS, TINYASR_PERSIAN_PACKAGE,
-    UNPACKED_TINYASR_PACKAGES, fault_code, fault_location,
+    SHENAVA_MODEL_KEY, TARANEH_MODEL_KEY, TINYASR_LIVE_PACKAGES, TINYASR_MODEL_KEY,
+    TINYASR_MODELS, TINYASR_PERSIAN_PACKAGE, UNPACKED_TINYASR_PACKAGES, fault_code, fault_location,
 )
 
 
@@ -364,6 +364,16 @@ def open_local_media(path):
         yield container
 
 
+def quiet_english_input(audio):
+    """Return recognizer input and whether a live stream is still below normal level."""
+    low, high = float(audio.min()), float(audio.max())
+    if not (-0.01 < low <= high < 0.01):
+        return audio, False
+    # Leave digital silence, constant offsets and the quantization floor alone.
+    # A fixed gain keeps even the largest eligible peak below 0.16 of full scale.
+    return (audio * 16 if high - low > 0.001 else audio), True
+
+
 def replay_file_window(model, audio, capture_words):
     """Run the same PCM through the streaming recognizer, without opening a microphone."""
     from tinyasr_engine import live_word_segment
@@ -448,6 +458,8 @@ def convert(payload: dict, model, set_phase) -> None:
             elif key == SHENAVA_MODEL_KEY:
                 parts = shenava_segments(model, audio)
             elif key in TINYASR_MODELS:
+                if key == TINYASR_MODEL_KEY and payload.get("language") == "en":
+                    audio, _ = quiet_english_input(audio)
                 if hasattr(model, "prepare"):
                     model.prepare(audio, remaining_seconds=max(0.0, duration - offset))
                 parts, replayed = tinyasr_file_segments(model, audio, key, capture_words)
@@ -566,6 +578,7 @@ def convert_live(payload: dict, model, set_phase) -> None:
     key = payload["model"]
     streaming = NemotronStream(model) if key == NEMOTRON_MODEL_KEY else None
     goya_session = model.live_session() if key in TINYASR_LIVE_PACKAGES else nullcontext()
+    quiet_english = key == TINYASR_MODEL_KEY and payload.get("language") == "en"
     device = "cpu"
     with goya_session as goya, wave.open(payload["media"], "wb") as recording:
         recording.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
@@ -587,6 +600,10 @@ def convert_live(payload: dict, model, set_phase) -> None:
                 emit_segments(streaming.accept(audio))
                 emit("preview", start=streaming.start, end=streaming.duration, text=streaming.preview)
             elif goya is not None:
+                # Never alter the WAV. Once we receive a normal-level packet,
+                # leave subsequent pauses and quiet syllables at their own level.
+                if quiet_english:
+                    audio, quiet_english = quiet_english_input(audio)
                 emit_goya_live(model.live_events(goya, audio), samples / SAMPLE_RATE)
                 if (used := getattr(model, "device", "cpu")) != device:
                     device = used
