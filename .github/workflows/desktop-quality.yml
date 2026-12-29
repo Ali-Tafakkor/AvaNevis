@@ -1,0 +1,87 @@
+name: Finish the installed desktop comparison with 248 paired Persian recordings
+on:
+  push:
+    branches:
+      - qa/desktop-quality-3.0.0-x
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installed:
+    timeout-minutes: 345
+    name: Paired accuracy on ${{ matrix.runner }} part ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            shard: b
+            arch: x86_64
+            build: 52456922126
+            artifact: avanevis-ubuntu-pilot
+            package: avanevis-pilot_3.0.0_amd64.deb
+            digest: 87abbc6597386544d81b0711417b204f308574daf3ab9c805f9a7aacea9b85eb
+          - runner: macos-26
+            shard: b
+            arch: arm64
+            build: 52456922150
+            artifact: avanevis-macos-pilot-arm64
+            package: AvaNevis-3.0.0-macOS-arm64-Pilot.dmg
+            digest: ea599b9dd12b36c9239cdd869f9832abb172d84f248f12ea5fc26337a65e979f
+          - runner: ubuntu-24.04
+            shard: c
+            arch: x86_64
+            build: 52456922126
+            artifact: avanevis-ubuntu-pilot
+            package: avanevis-pilot_3.0.0_amd64.deb
+            digest: 87abbc6597386544d81b0711417b204f308574daf3ab9c805f9a7aacea9b85eb
+          - runner: macos-26
+            shard: c
+            arch: arm64
+            build: 52456922150
+            artifact: avanevis-macos-pilot-arm64
+            package: AvaNevis-3.0.0-macOS-arm64-Pilot.dmg
+            digest: ea599b9dd12b36c9239cdd869f9832abb172d84f248f12ea5fc26337a65e979f
+    runs-on: ${{ matrix.runner }}
+    env:
+      PACKAGE: ${{ matrix.package }}
+      SHARD: ${{ matrix.shard }}
+      VERIFIED: ${{ matrix.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.build }}
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/release
+      - name: Verify the release package and platform
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          test "$(git rev-parse HEAD^)" = "9e98ac4b963328c7fc2bb72ac93a12b89df76136"
+          (cd "$RUNNER_TEMP/release" && echo "$VERIFIED  $PACKAGE" | shasum -a 256 -c -)
+          python3 -m pip install httpx packaging Pillow
+      - name: Install the Ubuntu package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "$RUNNER_TEMP/release/$PACKAGE"
+      - name: Check paired public speech on the installed application
+        shell: bash
+        run: python3 -B tests/desktop_paired_quality.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: counts-${{ matrix.runner }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/counts.json
+          retention-days: 1
