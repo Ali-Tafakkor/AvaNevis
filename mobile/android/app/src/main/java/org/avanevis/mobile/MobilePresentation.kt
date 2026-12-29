@@ -25,6 +25,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 internal object MobileColors {
+    fun surface(color: Int) = (color and 0x00ffffff) or 0xda000000.toInt()
     val background get() = if (UiPrefs.light) 0xffeaf1f5.toInt() else 0xff081a23.toInt()
     val panel get() = if (UiPrefs.light) 0xffffffff.toInt() else 0xff102934.toInt()
     val raised get() = if (UiPrefs.light) 0xffe1eff1.toInt() else 0xff15343e.toInt()
@@ -226,7 +227,7 @@ internal class MobileStyle(private val context: Context) {
         }
 
     fun card(outerColor: Int = MobileColors.panel): LinearLayout = column().apply {
-        background = shape(outerColor, 22, MobileColors.border)
+        background = shape(MobileColors.surface(outerColor), 22, MobileColors.border)
         setPadding(dp(16), dp(14), dp(16), dp(14))
     }
 

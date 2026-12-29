@@ -126,6 +126,66 @@ class AvaNativeInstrumentedTest {
     }
 
     @Test
+    fun keepsRepeatedSpeechAtDistinctTimesInFilesAndLive() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val model = AvaModel(context)
+        val language = Language.ENGLISH
+        val offline = File(context.cacheDir, "qa-model.zip").takeIf(File::isFile)?.let(Uri::fromFile)
+        if (!model.ready(language)) model.install(language, { false }, offline) {}
+        val fixture = File.createTempFile("native-repeat-", ".wav", context.cacheDir)
+        try {
+            instrumentation.context.assets.open("jfk-inaugural-sample.wav").use { input ->
+                fixture.outputStream().use { output -> input.copyTo(output) }
+            }
+            val speech = mutableListOf<FloatArray>()
+            AudioDecoder(context).process(Uri.fromFile(fixture), { false }) { pcm, _, _ -> speech.add(pcm) }
+            val sample = speech.single()
+            val repeat = FloatArray(3 * sample.size)
+            for (i in 0..2) sample.copyInto(repeat, i * sample.size)
+            val engine = model.open(language, 2)
+            try {
+                // Narrow search on this fixture used to emit just the first phrase.
+                val file = NativeAva.start(engine, repeat, language.code, 2)
+                val starts = mutableListOf<Double>()
+                try {
+                    while (true) {
+                        val words = JSONArray(NativeAva.next(file) ?: break)
+                        for (i in 0 until words.length()) {
+                            val word = words.getJSONObject(i)
+                            if (word.getString("text").startsWith("fellow", ignoreCase = true)) {
+                                starts += word.getDouble("start")
+                            }
+                        }
+                    }
+                } finally {
+                    NativeAva.closeFile(file)
+                }
+                assertEquals(3, starts.size)
+                starts.forEachIndexed { index, start ->
+                    val period = sample.size / 16000.0
+                    assertTrue("Wrong occurrence time: $starts", start >= index * period && start < (index + 1) * period)
+                }
+                val session = NativeAva.openLive(engine, language.code, 2)
+                val live = LiveWords()
+                try {
+                    for (i in repeat.indices step 5120) {
+                        live.accept(NativeAva.pushLive(session, repeat.copyOfRange(i, minOf(i + 5120, repeat.size))))
+                    }
+                    live.accept(NativeAva.finishLive(session))
+                    assertEquals(3, Regex("fellow americans", RegexOption.IGNORE_CASE).findAll(live.finalText()).count())
+                } finally {
+                    NativeAva.closeLive(session)
+                }
+            } finally {
+                NativeAva.close(engine)
+            }
+        } finally {
+            fixture.delete()
+        }
+    }
+
+    @Test
     fun exportsEditedTextAndSelectsAndroidUpdatesOnly() {
         val text = "یک. دو. سه. چهار. پنج. شش\nبند دستی & متن <ویرایش‌شده>"
         val paragraphs = TranscriptExport.paragraphs(text)

@@ -20,13 +20,19 @@ find_program(CARGO_EXECUTABLE NAMES cargo
     NO_CMAKE_FIND_ROOT_PATH REQUIRED)
 set(RUST_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo")
 set(RUST_ARCHIVE "${RUST_BUILD_DIR}/${RUST_TARGET}/release/libtinyasr.a")
+set(ANDROID_TINYASR "${CMAKE_CURRENT_BINARY_DIR}/tinyasr")
+get_filename_component(AVA_NATIVE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../../native" ABSOLUTE)
+set(TINYASR_OVERLAY "${AVA_NATIVE_DIR}/TinyAsrOverlay.cmake")
 file(GLOB_RECURSE TINYASR_SOURCES CONFIGURE_DEPENDS "${TINYASR_ROOT}/src/*.rs")
 add_custom_command(
     OUTPUT "${RUST_ARCHIVE}"
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE=${TINYASR_ROOT}" "-DDEST=${ANDROID_TINYASR}"
+        -P "${TINYASR_OVERLAY}"
     COMMAND "${CARGO_EXECUTABLE}" build --release --offline --features c-api
         --target "${RUST_TARGET}" --target-dir "${RUST_BUILD_DIR}"
-        --manifest-path "${TINYASR_ROOT}/Cargo.toml"
+        --manifest-path "${ANDROID_TINYASR}/Cargo.toml"
     DEPENDS "${TINYASR_ROOT}/Cargo.toml" ${TINYASR_SOURCES}
+        "${TINYASR_OVERLAY}" "${AVA_NATIVE_DIR}/repeat_recovery.rs"
     VERBATIM USES_TERMINAL)
 add_custom_target(tinyasr_build DEPENDS "${RUST_ARCHIVE}")
 add_library(tinyasr STATIC IMPORTED)

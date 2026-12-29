@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">آوانویس</string>
-    <string name="launcher_name">AvaNevis 2.0.0</string>
+    <string name="launcher_name">AvaNevis 2.0.1</string>
     <string name="voice_name">کیبورد آوانویس</string>
     <string name="ime_fa">فارسی</string>
     <string name="ime_en">English</string>

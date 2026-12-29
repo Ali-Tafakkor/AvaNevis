@@ -122,6 +122,52 @@ class AvaLiveCaptureInstrumentedTest {
     }
 
     @Test
+    fun liveRecordingDrainsAllShortReadsAndPreservesTailOnInputFailure() {
+        val instrument = InstrumentationRegistry.getInstrumentation()
+        val context = instrument.targetContext
+        val model = AvaModel(context)
+        val language = Language.ENGLISH
+        val offline = File(context.cacheDir, "qa-model.zip").takeIf(File::isFile)?.let(Uri::fromFile)
+        if (!model.ready(language)) model.install(language, { false }, offline) {}
+        val wav = instrument.context.assets.open("jfk-inaugural-sample.wav").use { it.readBytes() }
+        val pcm = ByteBuffer.wrap(wav, 44, wav.size - 44).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val samples = ShortArray(pcm.remaining()).also { pcm.get(it) }
+        for (fail in listOf(false, true)) {
+            val saved = File.createTempFile("live-tail", ".wav", context.cacheDir)
+            var cursor = 0
+            var closed = false
+            lateinit var capture: LiveCapture
+            capture = LiveCapture("live-tail", saved) {
+                object : LiveInput {
+                    override fun start() = Unit
+                    override fun stop() = Unit
+                    override fun close() { closed = true }
+                    override fun read(buffer: ShortArray, offset: Int): Int {
+                        if (fail && cursor == samples.size) throw java.io.IOException("Interrupted input")
+                        val n = minOf(samples.size - cursor, buffer.size - offset, 319)
+                        samples.copyInto(buffer, offset, cursor, cursor + n)
+                        cursor += n
+                        // More than one full packet is already buffered at the time of saving.
+                        if (!fail && cursor >= samples.size - 6_400) capture.action = LiveCapture.Action.SAVE
+                        return n
+                    }
+                }
+            }
+            try {
+                val result = capture.run(context, model, language) {}
+                assertEquals(fail, result.interrupted)
+                assertTrue(closed)
+                assertEquals(samples.size.toLong(), result.samples)
+                assertTrue(result.text.contains("fellow Americans", ignoreCase = true))
+                val actual = saved.readBytes()
+                assertTrue(wav.copyOfRange(44, wav.size).contentEquals(actual.copyOfRange(44, actual.size)))
+            } finally {
+                saved.delete()
+            }
+        }
+    }
+
+    @Test
     fun mixesAvailableMicrophoneFramesWithoutOverwritingThePlaybackTail() {
         val playback = shortArrayOf(123, 30_000, -30_000, 900, 1_234, 567)
         val mic = shortArrayOf(9_000, -9_000, -200)

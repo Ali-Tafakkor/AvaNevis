@@ -119,64 +119,116 @@ internal class LiveCapture(val id: String, private val file: File?, private val 
     data class Result(val text: String, val samples: Long, val interrupted: Boolean,
         val error: String? = null, val failurePhase: String? = null)
 
-    private var inputQueue: DictationQueue? = null
+    private var inputQueue: CaptureQueue? = null
 
     // Called only after the store has granted exclusive use of the mic. Reserve the audio
     // path immediately, independently of the recognition executor, model and archive.
     internal fun beginDictation(context: Context) {
         check(file == null && inputQueue == null)
-        inputQueue = DictationQueue(context.applicationContext).also { it.start() }
+        inputQueue = CaptureQueue(context.applicationContext).also { it.start() }
     }
 
-    /** Two minutes of bounded headroom (750 × 160 ms, 3.7 MiB) for a cold or slow model.
-     * The final slot is reserved for the last, possibly incomplete packet. */
-    private inner class DictationQueue(context: Context) {
-        private val blocks = ArrayBlockingQueue<ShortArray>(751)
+    /**
+     * Read on the audio thread even while the model is loading or busy. Dictation has
+     * two minutes of bounded RAM headroom and an optional independent archive. In-app
+     * recordings already have a private WAV. Its published prefix doubles as the queue,
+     * so even a long recognition backlog cannot fill the AudioRecord ring or the heap.
+     */
+    private inner class CaptureQueue(context: Context) {
+        private val blocks = if (file == null) ArrayBlockingQueue<ShortArray>(751) else null
+        private val size = AudioDecoder.SAMPLE_RATE * (if (file == null) 160 else 320) / 1000
+        private var reader: RandomAccessFile? = null
+        private var consumed = 0L
+        @Volatile var stored = 0L
+            private set
+        var hasAudio = false
+            private set
+        var ioFailure = false
+            private set
         private val writer = keyboard?.takeIf { it.archive }?.let { KeyboardPcmWriter(context, it) }
         @Volatile private var closed = false
         @Volatile private var done = false
         @Volatile var failure: Exception? = null
             private set
-        private val worker = Thread({ record() }, "ime-microphone")
+        private val worker = Thread({ record() }, if (file == null) "ime-microphone" else "live-audio")
 
         fun start() = worker.start()
 
         fun next(): ShortArray? {
             while (action != Action.CANCEL) {
-                if (done) return blocks.poll()
-                blocks.poll(40, TimeUnit.MILLISECONDS)?.let { return it }
+                if (blocks != null) {
+                    if (done) return blocks.poll()
+                    blocks.poll(40, TimeUnit.MILLISECONDS)?.let { return it }
+                } else {
+                    // Acquire done first, then the frame count, including any last short write.
+                    val finished = done
+                    val count = minOf(stored - consumed, size.toLong()).toInt()
+                    if (count > 0) {
+                        val wav = reader ?: RandomAccessFile(requireNotNull(file), "r").also {
+                            reader = it
+                            it.seek(LiveWav.HEADER_SIZE.toLong())
+                        }
+                        val bytes = ByteArray(count * 2)
+                        wav.readFully(bytes)
+                        consumed += count
+                        return ShortArray(count).also {
+                            ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(it)
+                        }
+                    }
+                    if (finished) return null
+                    SystemClock.sleep(20)
+                }
             }
             throw CancellationException()
         }
 
         fun close() {
             closed = true
-            try {
-                worker.join()
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+            var interrupted = false
+            while (worker.isAlive) {
+                try { worker.join() } catch (_: InterruptedException) { interrupted = true }
             }
-            blocks.clear()
+            if (interrupted) Thread.currentThread().interrupt()
+            runCatching { reader?.close() }
+            blocks?.clear()
         }
 
         private fun record() {
             val rate = AudioDecoder.SAMPLE_RATE
-            val size = rate * 160 / 1000
             var pcm = ShortArray(size)
             var buffered = 0
+            val packet = file?.let { ByteBuffer.allocate(size * 2).order(ByteOrder.LITTLE_ENDIAN) }
+            var wav: RandomAccessFile? = null
+            var sourceRef: LiveInput? = null
             fun publish() {
                 if (buffered == 0) return
-                val complete = if (buffered == size) pcm else pcm.copyOf(buffered)
+                val count = buffered
                 buffered = 0
-                writer?.append(complete)
-                blocks.add(complete)
-                if (blocks.remainingCapacity() == 0) throw IOException("Dictation buffer full")
-                pcm = ShortArray(size)
+                if (blocks != null) {
+                    val complete = if (count == size) pcm else pcm.copyOf(count)
+                    writer?.append(complete)
+                    blocks.add(complete)
+                    if (blocks.remainingCapacity() == 0) throw IOException("Dictation buffer full")
+                    pcm = ShortArray(size)
+                } else {
+                    ioFailure = true
+                    requireNotNull(packet).asShortBuffer().put(pcm, 0, count)
+                    requireNotNull(wav).write(packet.array(), 0, count * 2)
+                    stored += count
+                    ioFailure = false
+                }
             }
             try {
                 if (closed || action == Action.CANCEL || action == Action.SAVE) return
+                if (file != null) {
+                    ioFailure = true
+                    wav = RandomAccessFile(file, "rw")
+                    LiveWav.begin(wav)
+                    ioFailure = false
+                }
                 runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
                 inputFactory().use { source ->
+                    sourceRef = source
                     var recording = false
                     var lastData = SystemClock.elapsedRealtime()
                     var draining = 0
@@ -197,7 +249,8 @@ internal class LiveCapture(val id: String, private val file: File?, private val 
                             // READ_NON_BLOCKING. A final read can fill a nearly complete block and
                             // leave several more packets in the hardware buffer. Drain up to its
                             // capacity, without waiting for any new speech, before releasing it.
-                            val read = source.read(pcm, buffered)
+                            val read = if (command == Action.RECORD) source.read(pcm, buffered)
+                                else source.drain(pcm, buffered)
                             if (read < 0) throw IOException("Audio input ended")
                             if (read == 0 && keyboard?.detached == true &&
                                 SystemClock.elapsedRealtime() - lastData >= 10_000) {
@@ -208,11 +261,13 @@ internal class LiveCapture(val id: String, private val file: File?, private val 
                                 lastData = SystemClock.elapsedRealtime()
                                 if (keyboard?.silent(pcm, buffered, read) == true && action == Action.RECORD)
                                     action = Action.SAVE
-                                var maximum = 0
-                                for (i in buffered until buffered + read) {
-                                    maximum = maxOf(maximum, kotlin.math.abs(pcm[i].toInt()))
+                                if (file == null) {
+                                    var maximum = 0
+                                    for (i in buffered until buffered + read) {
+                                        maximum = maxOf(maximum, kotlin.math.abs(pcm[i].toInt()))
+                                    }
+                                    peak = maxOf(maximum, peak * 4 / 5)
                                 }
-                                peak = maxOf(maximum, peak * 4 / 5)
                                 samplesRead += read
                                 buffered += read
                             }
@@ -238,14 +293,29 @@ internal class LiveCapture(val id: String, private val file: File?, private val 
             } catch (error: Exception) {
                 failure = error
             } finally {
-                if (action == Action.CANCEL) blocks.clear()
-                else if (buffered > 0) {
-                    val tail = pcm.copyOf(buffered)
-                    writer?.append(tail)
-                    blocks.offer(tail)
+                try {
+                    if (action == Action.CANCEL) blocks?.clear()
+                    else if (buffered > 0) publish()
+                } catch (error: Exception) {
+                    failure = error
                 }
-                writer?.finish(action == Action.CANCEL)
-                done = true
+                try {
+                    wav?.use {
+                        // A failed disk write can leave a fraction of a packet in the file.
+                        if (ioFailure) it.setLength(LiveWav.HEADER_SIZE + stored * 2)
+                        LiveWav.finish(it, stored)
+                    }
+                    writer?.finish(action == Action.CANCEL)
+                } catch (error: Exception) {
+                    if (file != null) {
+                        ioFailure = true
+                        stored = 0L
+                    }
+                    failure = error
+                } finally {
+                    hasAudio = sourceRef?.hasAudio == true
+                    done = true
+                }
             }
         }
     }
@@ -257,17 +327,15 @@ internal class LiveCapture(val id: String, private val file: File?, private val 
         var frames = 0L
         var failure: String? = null
         var phase = "load"
-        var input: LiveInput? = null
-        var capturing = false
         var modelHandle = 0L
         var session = 0L
-        val rate = AudioDecoder.SAMPLE_RATE
         if (file == null && inputQueue == null) beginDictation(context)
-        val dictation = inputQueue
+        val queue = inputQueue ?: CaptureQueue(context.applicationContext)
         var retain = false
         var modelKey = ""
         try {
-            if (action == Action.CANCEL || (action == Action.SAVE && dictation == null)) throw CancellationException()
+            if (action == Action.CANCEL || (action == Action.SAVE && file != null)) throw CancellationException()
+            if (file != null) queue.start()
             // InferenceProfile selects beam 2 under memory, battery and thermal pressure.
             retain = cache != null && keyboard != null && profile.beam > 2 &&
                 !context.getSystemService(android.app.ActivityManager::class.java).isLowRamDevice
@@ -276,99 +344,29 @@ internal class LiveCapture(val id: String, private val file: File?, private val 
             modelHandle = cache?.take(modelKey, profile.threads) ?: model.open(language, profile.threads)
             if (action == Action.CANCEL) throw CancellationException()
             session = NativeAva.openLive(modelHandle, language.code, profile.beam)
-            if (action == Action.CANCEL || (dictation == null && action == Action.SAVE)) throw CancellationException()
-            phase = "capture"
-            if (dictation != null) {
-                var previous = ""
-                while (true) {
-                    val pcm = dictation.next() ?: break
-                    if (action == Action.CANCEL) throw CancellationException()
-                    frames += pcm.size
-                    phase = "transcribe"
-                    words.accept(NativeAva.pushLive(session, FloatArray(pcm.size) { pcm[it] / 32768f }))
-                    val text = words.text()
-                    if (action != Action.CANCEL && text.isNotBlank() && text != previous) {
-                        previous = text
-                        update(text)
-                    }
-                    phase = "capture"
-                }
-            } else {
-                val source = inputFactory()
-                input = source
-                val pcm = ShortArray(rate * 320 / 1000)
-                val packet = file?.let { ByteBuffer.allocate(pcm.size * 2).order(ByteOrder.LITTLE_ENDIAN) }
-                phase = "finish"
-                file?.let { RandomAccessFile(it, "rw") }.use { wav ->
-                    wav?.let(LiveWav::begin)
-                    var buffered = 0
-                    fun writeAudio(count: Int) {
-                        if (count == 0) return
-                        phase = "finish"
-                        if (wav != null && packet != null) {
-                            packet.clear()
-                            for (index in 0 until count) packet.putShort(pcm[index])
-                            wav.write(packet.array(), 0, count * 2)
-                        }
-                        frames += count
-                        phase = "transcribe"
-                        words.accept(NativeAva.pushLive(session, FloatArray(count) { pcm[it] / 32768f }))
-                        phase = "capture"
-                    }
-                    try {
-                        while (true) {
-                            val command = action
-                            if (command == Action.CANCEL || command == Action.SAVE) break
-                            phase = "capture"
-                            if (command == Action.PAUSE) {
-                                if (capturing) {
-                                    source.stop()
-                                    capturing = false
-                                }
-                                SystemClock.sleep(40)
-                                continue
-                            }
-                            if (!capturing) {
-                                source.start()
-                                capturing = true
-                            }
-                            val read = source.read(pcm, buffered)
-                            if (read < 0) {
-                                writeAudio(buffered)
-                                throw IOException("Audio input ended")
-                            }
-                            if (read == 0) {
-                                SystemClock.sleep(12)
-                                continue
-                            }
-                            buffered += read
-                            if (buffered < pcm.size) continue
-                            writeAudio(buffered)
-                            update(words.text())
-                            buffered = 0
-                            if (frames >= rate * 7200L && action == Action.RECORD) action = Action.SAVE
-                        }
-                        if (action == Action.SAVE) {
-                            phase = "capture"
-                            if (capturing && buffered < pcm.size) {
-                                buffered += source.read(pcm, buffered).coerceAtLeast(0)
-                            }
-                            writeAudio(buffered)
-                        }
-                    } finally {
-                        wav?.let { LiveWav.finish(it, frames) }
-                    }
+            var previous = ""
+            while (true) {
+                phase = if (file == null) "capture" else "finish"
+                val pcm = queue.next() ?: break
+                if (action == Action.CANCEL) throw CancellationException()
+                frames += pcm.size
+                phase = "transcribe"
+                words.accept(NativeAva.pushLive(session, FloatArray(pcm.size) { pcm[it] / 32768f }))
+                val text = words.text()
+                if (action != Action.CANCEL && text.isNotBlank() && text != previous) {
+                    previous = text
+                    update(text)
                 }
             }
-            if (action != Action.CANCEL && (action == Action.SAVE || dictation?.failure != null) && frames > 0) {
+            if (action != Action.CANCEL && (action == Action.SAVE || queue.failure != null) && frames > 0) {
                 phase = "transcribe"
                 words.accept(NativeAva.finishLive(session))
-                if (dictation != null && action != Action.CANCEL) {
+                if (file == null && action != Action.CANCEL) {
                     words.finalText().takeIf { it.isNotBlank() }?.let(update)
                 }
             }
-            if (action != Action.CANCEL) dictation?.failure?.let {
-                phase = "capture"
+            if (action != Action.CANCEL) queue.failure?.let {
+                phase = if (queue.ioFailure) "finish" else "capture"
                 throw it
             }
         } catch (_: CancellationException) {
@@ -383,14 +381,14 @@ internal class LiveCapture(val id: String, private val file: File?, private val 
         } catch (_: UnsatisfiedLinkError) {
             failure = "model_error"
         } finally {
-            dictation?.close()
-            runCatching { input?.close() }.onFailure { Log.w("AvaNevis", "Could not release audio input", it) }
+            queue.close()
+            if (file != null) frames = queue.stored
             if (session != 0L) NativeAva.closeLive(session)
         }
         try {
             var text = words.finalText()
             if (file != null && action != Action.CANCEL && text.isBlank() && frames > 0 &&
-                modelHandle != 0L && input?.hasAudio == true) {
+                modelHandle != 0L && queue.hasAudio) {
                 // Short clips and interrupted sessions can leave no streaming result. The WAV is already complete.
                 val recovered = StringBuilder()
                 try {
@@ -427,7 +425,7 @@ internal class LiveCapture(val id: String, private val file: File?, private val 
 
 /** Only the mono PCM files written by LiveCapture. Imported media uses AudioDecoder. */
 internal object LiveWav {
-    private const val HEADER_SIZE = 44
+    const val HEADER_SIZE = 44
 
     fun begin(wav: RandomAccessFile) {
         wav.setLength(HEADER_SIZE.toLong())
@@ -487,6 +485,8 @@ internal interface LiveInput : AutoCloseable {
     fun start()
     fun stop()
     fun read(buffer: ShortArray, offset: Int): Int
+    // Pause and save may drain already captured samples, but must not reopen an input.
+    fun drain(buffer: ShortArray, offset: Int): Int = read(buffer, offset)
 }
 
 @SuppressLint("MissingPermission") // The activity obtains RECORD_AUDIO before starting the capture.

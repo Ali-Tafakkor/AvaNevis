@@ -996,7 +996,7 @@ class AppStore private constructor(private val context: Context) {
         val input = SystemAudioSession(includeMicrophone)
         startLive(InputKind.SYSTEM, input) { id, file ->
             LiveCapture(id, file) {
-                SystemAudioInput(projection, context.applicationInfo.uid, input) { audio ->
+                SystemAudioInput(context, projection, input) { audio ->
                     main.post {
                         val current = liveStatus ?: return@post
                         if (current.id != id || current.finishing || current.paused) return@post

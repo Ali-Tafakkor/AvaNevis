@@ -2,12 +2,15 @@ AvaNevis for Android
 
 Copyright 2026 Ali Tafakkor and the AvaNevis contributors.
 AvaNevis is licensed under the GNU GPL version 3 or later.
-Source and build instructions for Android 2.0.0:
-https://github.com/Ali-Tafakkor/AvaNevis/tree/android-v2.0.0/mobile/android
+Source and build instructions for Android 2.0.1:
+https://github.com/Ali-Tafakkor/AvaNevis/tree/android-v2.0.1/mobile/android
 
 The Ava transcription engine is based on TinyASR under the GNU GPL version 3 or
 later. Native engine source:
 https://github.com/dkaraush/tinyasr/tree/9511b37225efa610c9b7c7740d735c81f3fd03aa
+Modified by AvaNevis contributors on 2026-12-29 to recover repeated speech.
+Build overlay and corresponding source (GPL-3.0-or-later):
+https://github.com/Ali-Tafakkor/AvaNevis/tree/android-v2.0.1/mobile/android/native
 Model weights are pinned to:
 https://github.com/dkaraush/tinyasr/tree/fd5849b95a9bc7512f0c834158451aae219191fe
 

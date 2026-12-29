@@ -66,7 +66,7 @@ class MainActivity : Activity() {
         MICROPHONE("ضبط میکروفون", MobileIcon.MIC,
             "می‌توانید ضبط را مکث کنید و ادامه دهید. پس از «پایان ضبط»، نام دلخواه را وارد کنید و زمان تبدیل را انتخاب کنید."),
         LIVE("تبدیل در لحظه", MobileIcon.MIC,
-            "حرف بزنید تا متن آن را هم‌زمان ببینید. می‌توانید ضبط را موقتاً متوقف کنید یا با «اتمام و ذخیره»، صدا و متن را در تاریخچه نگه دارید."),
+            "این گزینه صدای میکروفون را به متن تبدیل می‌کند. برای تبدیل صدای در حال پخش روی گوشی، حتی وقتی هدفون وصل است، «ضبط سیستم» را انتخاب کنید."),
     }
 
     private data class ResultDetails(
@@ -349,7 +349,7 @@ class MainActivity : Activity() {
             }
         }
         applyBarContrast()
-        val root = style.column().apply { setBackgroundColor(MobileColors.background) }
+        val root = style.column().apply { background = GardenBackground(resources, UiPrefs.light) }
         val body = style.column()
         val maxWidth = minOf(resources.displayMetrics.widthPixels, style.dp(700))
         root.addView(body, LinearLayout.LayoutParams(maxWidth, MATCH).apply { gravity = Gravity.CENTER_HORIZONTAL })
@@ -397,7 +397,7 @@ class MainActivity : Activity() {
         body.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
         navigator = style.row().apply {
             setPadding(style.dp(12), style.dp(5), style.dp(12), style.dp(7))
-            setBackgroundColor(MobileColors.panel)
+            setBackgroundColor(MobileColors.surface(MobileColors.panel))
         }
         body.addView(navigator, LinearLayout.LayoutParams(MATCH, WRAP))
         setContentView(root)
@@ -651,7 +651,7 @@ class MainActivity : Activity() {
     private fun drawHero(snapshot: AppSnapshot) {
         val hero = style.column().apply {
             background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                intArrayOf(MobileColors.green, MobileColors.panel)).apply {
+                intArrayOf(MobileColors.surface(MobileColors.green), MobileColors.surface(MobileColors.panel))).apply {
                 cornerRadius = style.dp(25).toFloat()
                 setStroke(style.dp(1), MobileColors.border)
             }
@@ -2393,10 +2393,10 @@ class MainActivity : Activity() {
         val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         val dialog = popup("تازه‌های آوانویس", MobileIcon.HISTORY)
         val cards = listOf(
-            Triple(MobileIcon.SEARCH, "جست‌وجو در تاریخچه", "نام، متن یا گوینده را جست‌وجو کنید. برای دیدن متن‌های ناتمام یا گفت‌وگوها از فیلتر استفاده کنید."),
-            Triple(MobileIcon.MIC, "مکث در ضبط", "ضبط میکروفون را مکث کنید و ادامه دهید. در پایان، صدا را برای تبدیل در فرصتی دیگر ذخیره کنید یا همان لحظه به متن تبدیل کنید."),
-            Triple(MobileIcon.EDIT, "حفظ پیش‌نویس", "با چرخاندن صفحه، ویرایش متن، نام‌ها و گفته‌ها را از همان‌جا ادامه دهید."),
-            Triple(MobileIcon.QUEUE, "ترتیب فایل‌ها", "فایل‌های یک گروه به ترتیب انتخاب وارد صف می‌شوند. ترتیب فایل‌های منتظر را با پیکان‌ها عوض کنید."),
+            Triple(MobileIcon.SPEAKER, "ضبط با هدفون", "هنگام تغییر مسیر صدا، آوانویس برای اتصال دوباره تلاش می‌کند. در ضبط سیستم، وضعیت دریافت صدا را زیر موج ببینید."),
+            Triple(MobileIcon.MIC, "تکرارها در گفتار", "تشخیص جمله‌های تکراری در فایل و تبدیل زنده بهبود یافته است."),
+            Triple(MobileIcon.EDIT, "ادامهٔ تایپ با حروف", "بعد از تایپ نشانه و رفتن به خط بعد، کیبورد به حروف برمی‌گردد. اشتراک متن انتخابی هم بازبینی شده است."),
+            Triple(MobileIcon.SETTINGS, "پس‌زمینه‌های تازه", "طرح گل‌وبوته با تم روشن و تیره و جهت صفحه هماهنگ می‌شود."),
         )
         dialog.body.addView(style.status(trf("نسخهٔ {0}", fa(version))), LinearLayout.LayoutParams(WRAP, WRAP))
         with(style) { dialog.body.space(10) }
@@ -2609,11 +2609,19 @@ class MainActivity : Activity() {
             return
         }
         val dialog = popup(trf("راهنمای {0}", tr(guide.title)), guide.icon)
-        dialog.message(guide.explanation)
+        if (guide == InputGuide.LIVE && Build.VERSION.SDK_INT < 29) {
+            dialog.message("حرف بزنید تا متن آن را هم‌زمان ببینید. می‌توانید ضبط را موقتاً متوقف کنید یا با «اتمام و ذخیره»، صدا و متن را در تاریخچه نگه دارید.")
+        } else dialog.message(guide.explanation)
         addGuidePreference(dialog, guide)
-        dialog.primary("ادامه") {
+        dialog.primary(if (guide == InputGuide.LIVE) "شروع با میکروفون" else "ادامه") {
             dialog.dismiss()
             start()
+        }
+        if (guide == InputGuide.LIVE && Build.VERSION.SDK_INT >= 29) {
+            dialog.secondary("ضبط سیستم") {
+                dialog.dismiss()
+                chooseSystemAudio()
+            }
         }
         dialog.secondary("انصراف")
         showDialog(dialog)
@@ -2650,6 +2658,8 @@ class MainActivity : Activity() {
         dialog.message("آوانویس صدای پخش‌های مجاز دستگاه را روی گوشی تبدیل می‌کند. در پنجرهٔ بعدی، اندروید اجازهٔ اشتراک صفحه می‌خواهد. آوانویس تصویر صفحه را دریافت نمی‌کند.")
         with(style) { dialog.body.space(6) }
         dialog.message("بعضی برنامه‌های تماس یا کلاس آنلاین اجازهٔ ضبط صدا نمی‌دهند. پیش از ضبط جلسه، اجازهٔ شرکت‌کنندگان را بگیرید.")
+        with(style) { dialog.body.space(6) }
+        dialog.message("اگر بعد از اتصال هدفون صدا قطع شد، پخش را در برنامهٔ مبدأ از سر بگیرید. برای اتصال دوبارهٔ ورودی، ضبط را مکث کنید و ادامه دهید.")
         val microphone = dialog.selection("افزودن صدای میکروفون",
             "میکروفون آوانویس برای این ضبط جداگانه روشن می‌شود. بی‌صدا کردن میکروفون در برنامهٔ دیگر آن را خاموش نمی‌کند. اندروید ممکن است هنگام تماس دسترسی را قطع کند.")
         if (showGuide) addGuidePreference(dialog, guide)

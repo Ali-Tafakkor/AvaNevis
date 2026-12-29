@@ -5,6 +5,26 @@ internal const val shortcutDescription = "آیکون میکروفون کنار �
 
 /** UI copy only. Positional placeholders refer to the displayed values in the source string. */
 internal val appStrings: Map<String, Pair<String, String>> = mapOf(
+    "ضبط با هدفون" to Pair("Recording with headphones", "التسجيل مع سماعات الرأس"),
+    "هنگام تغییر مسیر صدا، آوانویس برای اتصال دوباره تلاش می‌کند. در ضبط سیستم، وضعیت دریافت صدا را زیر موج ببینید." to Pair(
+        "AvaNevis tries to reconnect when the audio route changes. Check the system recording status below the waveform.",
+        "يحاول آوانويس إعادة الاتصال عند تغيّر مسار الصوت. تحقّق من حالة تسجيل صوت النظام أسفل الموجة."
+    ),
+    "تکرارها در گفتار" to Pair("Repeated speech", "الكلام المتكرر"),
+    "تشخیص جمله‌های تکراری در فایل و تبدیل زنده بهبود یافته است." to Pair(
+        "Recognition of repeated phrases has improved for files and live transcription.",
+        "تحسّن تعرّف العبارات المتكررة في الملفات والنسخ المباشر."
+    ),
+    "ادامهٔ تایپ با حروف" to Pair("Back to letters", "العودة إلى الحروف"),
+    "بعد از تایپ نشانه و رفتن به خط بعد، کیبورد به حروف برمی‌گردد. اشتراک متن انتخابی هم بازبینی شده است." to Pair(
+        "After punctuation, starting a new line brings back the letter keys. Sharing selected text has also been updated.",
+        "تعود لوحة المفاتيح إلى الحروف عند بدء سطر جديد بعد علامة ترقيم. حُدّثت أيضًا مشاركة النص المحدد."
+    ),
+    "پس‌زمینه‌های تازه" to Pair("New backgrounds", "خلفيات جديدة"),
+    "طرح گل‌وبوته با تم روشن و تیره و جهت صفحه هماهنگ می‌شود." to Pair(
+        "The floral background follows the light or dark theme and adapts to screen orientation.",
+        "تتكيّف الخلفية الزهرية مع المظهر الفاتح أو الداكن واتجاه الشاشة."
+    ),
 
     // History and recovery
     "تاریخچه کامل خوانده نشد. فایل قبلی در فضای خصوصی برنامه حفظ شده است." to Pair(
@@ -153,6 +173,11 @@ internal val appStrings: Map<String, Pair<String, String>> = mapOf(
     "می‌توانید ضبط را مکث کنید و ادامه دهید. پس از «پایان ضبط»، نام دلخواه را وارد کنید و زمان تبدیل را انتخاب کنید." to Pair(
         "Pause and resume as needed. Tap “Stop recording”, enter a name and choose whether to transcribe now or later.",
         "يمكنك إيقاف التسجيل مؤقتًا واستئنافه. اضغط على «إنهاء التسجيل»، ثم أدخل اسمًا واختر النسخ الآن أو لاحقًا."),
+    "این گزینه صدای میکروفون را به متن تبدیل می‌کند. برای تبدیل صدای در حال پخش روی گوشی، حتی وقتی هدفون وصل است، «ضبط سیستم» را انتخاب کنید." to Pair(
+        "This uses the microphone. To transcribe audio playing on your phone, including through headphones, choose System audio.",
+        "يستخدم هذا الخيار الميكروفون. لنسخ الصوت الذي يُشغّله هاتفك، حتى عبر سماعات الرأس، اختر «صوت النظام»."
+    ),
+    "شروع با میکروفون" to Pair("Start with microphone", "بدء التسجيل بالميكروفون"),
     "حرف بزنید تا متن آن را هم‌زمان ببینید. می‌توانید ضبط را موقتاً متوقف کنید یا با «اتمام و ذخیره»، صدا و متن را در تاریخچه نگه دارید." to Pair("Speak to see a live transcript. Pause as needed, or tap “Finish and save” to keep both audio and text in History.", "تحدّث لترى النص مباشرة. يمكنك الإيقاف مؤقتًا أو الضغط على «إنهاء وحفظ» لحفظ الصوت والنص في السجل."),
     "فعال‌سازی کامل نشد. تایپ صوتی خاموش است." to Pair("Setup incomplete. Voice typing is off.", "لم يكتمل الإعداد. الكتابة بالصوت متوقفة."),
     "فایل اشتراکی قابل خواندن نیست." to Pair("Can’t read the shared file.", "تعذّرت قراءة الملف المشارَك."),
@@ -484,6 +509,10 @@ internal val appStrings: Map<String, Pair<String, String>> = mapOf(
     "برای ضبط و تبدیل صدای سیستم، ابتدا مدل انتخابی را دریافت کنید." to Pair("Download the selected model before recording and transcribing system audio.", "نزّل النموذج المحدد قبل تسجيل صوت النظام ونسخه."),
     "راهنمای ضبط سیستم" to Pair("System audio guide", "دليل تسجيل النظام"),
     "تنظیم ضبط سیستم" to Pair("System recording settings", "إعدادات تسجيل النظام"),
+    "اگر بعد از اتصال هدفون صدا قطع شد، پخش را در برنامهٔ مبدأ از سر بگیرید. برای اتصال دوبارهٔ ورودی، ضبط را مکث کنید و ادامه دهید." to Pair(
+        "If audio stops when you connect headphones, resume playback in the source app. Pause and resume recording to reconnect the input.",
+        "إذا انقطع الصوت عند توصيل سماعات الرأس، استأنف التشغيل في التطبيق المصدر. أوقف التسجيل مؤقتًا ثم استأنفه لإعادة توصيل مصدر الصوت."
+    ),
     "آوانویس صدای پخش‌های مجاز دستگاه را روی گوشی تبدیل می‌کند. در پنجرهٔ بعدی، اندروید اجازهٔ اشتراک صفحه می‌خواهد. آوانویس تصویر صفحه را دریافت نمی‌کند." to Pair("AvaNevis transcribes permitted audio on your device. Android will request screen sharing next. AvaNevis doesn’t capture your screen image.", "ينسخ آوانويس الصوت المسموح بتسجيله على جهازك. سيطلب أندرويد إذن مشاركة الشاشة في الخطوة التالية. لا يلتقط آوانويس صورة الشاشة."),
     "بعضی برنامه‌های تماس یا کلاس آنلاین اجازهٔ ضبط صدا نمی‌دهند. پیش از ضبط جلسه، اجازهٔ شرکت‌کنندگان را بگیرید." to Pair("Some call and classroom apps block recording. Get permission from participants before recording a meeting.", "تمنع بعض تطبيقات المكالمات والدروس التسجيل. احصل على موافقة المشاركين قبل تسجيل الاجتماع."),
     "افزودن صدای میکروفون" to Pair("Include microphone", "إضافة صوت الميكروفون"),

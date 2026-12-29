@@ -28,7 +28,7 @@ internal class MobileDialog(
     var captureDraft: (() -> EditorDraft)? = null
     private val primaryActions = style.column()
     private val secondaryActions = style.buttonRow()
-    private val card = style.card()
+    private val card = style.card().apply { background = style.shape(MobileColors.panel, 22, MobileColors.border) }
 
     init {
         requestWindowFeature(Window.FEATURE_NO_TITLE)

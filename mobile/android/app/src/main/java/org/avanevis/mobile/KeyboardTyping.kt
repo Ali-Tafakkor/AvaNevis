@@ -1,7 +1,36 @@
 package org.avanevis.mobile
 
 import android.os.SystemClock
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+
+/** Enter can be a host action, a newline, or the end of dictation. Only a newline
+ * immediately after punctuation from the symbol pages returns to letters. */
+internal class KeyboardEnter {
+    private var punctuation = false
+
+    fun reset() { punctuation = false }
+
+    fun typed(page: KeyPage, value: String) {
+        punctuation = (page == KeyPage.SYMBOLS || page == KeyPage.MORE) && when (value.singleOrNull()?.category) {
+            CharCategory.OTHER_PUNCTUATION, CharCategory.DASH_PUNCTUATION, CharCategory.START_PUNCTUATION,
+            CharCategory.END_PUNCTUATION, CharCategory.INITIAL_QUOTE_PUNCTUATION,
+            CharCategory.FINAL_QUOTE_PUNCTUATION -> true
+            else -> false
+        }
+    }
+
+    fun press(input: InputConnection, field: KeyboardField, info: EditorInfo?, newline: () -> Unit): Boolean {
+        val restore = punctuation && field.page == KeyPage.LETTERS && !field.raw
+        reset()
+        val action = if (info?.actionLabel != null && field.options and EditorInfo.IME_FLAG_NO_ENTER_ACTION == 0)
+            info.actionId else field.action
+        if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED &&
+            input.performEditorAction(action)) return false
+        newline()
+        return restore
+    }
+}
 
 /**
  * Only the fragment typed by this keyboard in the current editor is kept. The host editor

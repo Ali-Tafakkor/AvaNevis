@@ -50,6 +50,9 @@ class VoiceKeyboard : InputMethodService() {
     private var platformSubtype: String? = null
     private val lexicon by lazy { KeyboardLexicon(this) }
     private val typing by lazy { KeyboardTyping(lexicon, options) }
+    private val selection = KeyboardSelection()
+    private var restartingSelection: KeyboardSelection.Restart? = null
+    private val enter = KeyboardEnter()
     private val loader = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val warmed = mutableSetOf<Language>()
     private lateinit var style: MobileStyle
@@ -350,6 +353,8 @@ class VoiceKeyboard : InputMethodService() {
     }
 
     private fun open(next: KeyboardPanel, nextPage: KeyPage = field.page) {
+        selection.cancel()
+        enter.reset()
         root.removeCallbacks(clearMessage)
         message = ""
         if (panel != KeyboardPanel.KEYS || next != KeyboardPanel.KEYS || page == nextPage) typing.reset()
@@ -407,6 +412,8 @@ class VoiceKeyboard : InputMethodService() {
 
     private fun press(code: String) {
         if (!activeView || question.visibility == View.VISIBLE) return
+        selection.cancel()
+        if (code != "#enter") enter.reset()
         val input = currentInputConnection ?: return
         capture?.let { return dictateKey(code, input, it) }
         if (options.flag("sound")) getSystemService(android.media.AudioManager::class.java)
@@ -415,6 +422,7 @@ class VoiceKeyboard : InputMethodService() {
             options.rememberLanguage(currentInputEditorInfo?.packageName, field, language)
             if (field.raw && code.length == 1) sendKeyChar(code[0])
             else typing.insert(input, code, language, field)
+            enter.typed(page, code)
             if (shift == 1 && (code.firstOrNull()?.isLetter() == true || language != Language.ENGLISH)) { shift = 0; drawKeys() }
             words()
             return
@@ -436,11 +444,10 @@ class VoiceKeyboard : InputMethodService() {
             "#enter" -> {
                 typing.reset()
                 words()
-                val info = currentInputEditorInfo
-                val action = if (info?.actionLabel != null && field.options and EditorInfo.IME_FLAG_NO_ENTER_ACTION == 0)
-                    info.actionId else field.action
-                if (action == EditorInfo.IME_ACTION_NONE || action == EditorInfo.IME_ACTION_UNSPECIFIED ||
-                    !input.performEditorAction(action)) sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+                val restore = enter.press(input, field, currentInputEditorInfo) {
+                    sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+                }
+                if (restore && activeView && input === currentInputConnection) open(KeyboardPanel.KEYS)
             }
             "#shift" -> {
                 val now = android.os.SystemClock.uptimeMillis()
@@ -480,7 +487,7 @@ class VoiceKeyboard : InputMethodService() {
             "#extend" -> { extend = !extend; drawKeys() }
             "#emoji" -> if (!field.secret) open(KeyboardPanel.EMOJI)
             "#contrast" -> { options.setFlag("contrast", !options.flag("contrast")); open(KeyboardPanel.KEYS) }
-            "#translate", "#share" -> selectedAction(code == "#translate")
+            "#translate", "#share" -> selectedAction(input, code == "#translate")
             "#gif", "#continueGif" -> if (!field.privateEditor && field.page == KeyPage.LETTERS && !locked()) {
                 val info = currentInputEditorInfo ?: return
                 open(KeyboardPanel.KEYS)
@@ -559,10 +566,21 @@ class VoiceKeyboard : InputMethodService() {
         currentInputConnection?.commitText(text, 1)
     }
 
-    private fun selectedAction(translate: Boolean) {
+    private fun selectedAction(input: InputConnection, translate: Boolean, retryAllowed: Boolean = true) {
         if (field.privateEditor || locked()) return
-        val text = currentInputConnection?.getSelectedText(0)?.toString()
+        val info = currentInputEditorInfo ?: return
         open(KeyboardPanel.KEYS)
+        selection.request(input, field, current = {
+            if (activeView && isInputViewShown && currentInputEditorInfo === info &&
+                info.inputType == field.type && info.imeOptions == field.options &&
+                !field.privateEditor && !locked() && capture == null) currentInputConnection else null
+        }, defer = {
+            selection.remember(currentInputBinding, info, translate)
+            root.postDelayed(it, 64)
+        }, retryAllowed = retryAllowed) { text -> shareSelection(text, translate) }
+    }
+
+    private fun shareSelection(text: String?, translate: Boolean) {
         if (text.isNullOrBlank()) return tell("اول متن را انتخاب کنید.")
         if (text.length > 32_000) return tell("متن کوتاه‌تری را انتخاب کنید.")
         val intent = if (translate) {
@@ -823,8 +841,10 @@ class VoiceKeyboard : InputMethodService() {
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        val retry = selection.restart(currentInputBinding, attribute, restarting)
         clearEditor()
         super.onStartInput(attribute, restarting)
+        restartingSelection = retry
         clipMonitor.privateEditor = KeyboardField(attribute?.inputType ?: 0, attribute?.imeOptions ?: 0, locked()).privateEditor
     }
 
@@ -847,6 +867,7 @@ class VoiceKeyboard : InputMethodService() {
         (voiceRow.getChildAt(1) as Button).text = tr("حروف")
         voiceRow.layoutDirection = UiPrefs.direction
         field = KeyboardField(info?.inputType ?: 0, info?.imeOptions ?: 0, locked())
+        selection.update(info?.initialSelStart ?: -1, info?.initialSelEnd ?: -1)
         if (field.privateEditor) screenshots.stop() else screenshots.start()
         clipMonitor.privateEditor = field.privateEditor
         clips.observe(!field.privateEditor)
@@ -865,12 +886,19 @@ class VoiceKeyboard : InputMethodService() {
         }
         if (info != null && !field.privateEditor && KeyboardGifPicker.ready(info))
             tell(GIF_CONTINUE)
+        val retry = restartingSelection
+        restartingSelection = null
+        if (retry != null && retry.matches(currentInputBinding, info, restarting) &&
+            question.visibility != View.VISIBLE && !field.privateEditor && !locked()) {
+            currentInputConnection?.let { selectedAction(it, retry.translate, retryAllowed = false) }
+        }
     }
 
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
                                    candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         if (!activeView) return
+        selection.update(newSelStart, newSelEnd)
         val moved = oldSelStart != newSelStart || oldSelEnd != newSelEnd
         val unexpected = if (composed && preview.isNotEmpty())
             candidatesEnd < 0 || newSelStart != candidatesEnd || newSelEnd != candidatesEnd
@@ -886,6 +914,10 @@ class VoiceKeyboard : InputMethodService() {
 
     private fun clearEditor() {
         activeView = false
+        restartingSelection = null
+        enter.reset()
+        selection.cancel()
+        selection.update(-1, -1)
         val hadScreenshot = screenshots.offer != null
         screenshots.stop()
         if (hadScreenshot && ::bar.isInitialized) bar.removeAllViews()
