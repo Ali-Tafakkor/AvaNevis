@@ -375,6 +375,23 @@ class DesktopResilienceTests(unittest.TestCase):
         self.assertIsNone(ppr.find(ns+"bidi"))
         self.assertEqual(ppr.find(ns+"jc").get(ns+"val"), "left")
 
+    def test_latin_sentences_in_persian_or_arabic_documents_keep_final_punctuation_with_text(self):
+        ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        for language in ("fa", "ar"):
+            with self.subTest(language=language):
+                lines = ["نتیجهٔ جلسه", "The recorder ran for 45 minutes. Then we saved the text and audio.",
+                         "Did they save the final file?", "بخش بعدی (Part 2)"]
+                job = dict(original_name="test.wav", requested_language=language, transcript="\n".join(lines))
+                with ZipFile(BytesIO(app.docx_for(job))) as archive:
+                    doc = ElementTree.fromstring(archive.read("word/document.xml"))
+                paragraphs = doc.findall(f".//{ns}p")
+                self.assertEqual(["".join(p.itertext()) for p in paragraphs], lines)
+                for index, p in enumerate(paragraphs):
+                    rtl = index in (0, 3)
+                    props = p.find(ns+"pPr")
+                    self.assertEqual(props.find(ns+"bidi") is not None, rtl)
+                    self.assertEqual(props.find(ns+"jc").get(ns+"val"), "start" if rtl else "right")
+
     def test_word_keeps_persian_layout_and_unbroken_latin_phrases(self):
         phrase = "در اتاق Main Hall 5 ساعت 09:45 نتیجهٔ جلسه را در Meeting-2026.pdf دیدیم."
         job = dict(original_name="test.wav", requested_language="fa", transcript=phrase)

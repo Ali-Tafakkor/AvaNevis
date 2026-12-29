@@ -311,8 +311,12 @@ class AppTests(unittest.TestCase):
                 paragraphs = body.findall("w:body/w:p", ns)
                 self.assertEqual(["".join(node.itertext()) for node in paragraphs], text.split("\n\n"))
                 for paragraph, expected_font in zip(paragraphs, ("B Lotus", "Times New Roman"), strict=True):
-                    self.assertIsNotNone(paragraph.find("w:pPr/w:bidi", ns))
-                    self.assertEqual(paragraph.find("w:pPr/w:jc", ns).get(f"{{{ns['w']}}}val"), "start")
+                    # Preserve the right margin for both lines. The Latin line
+                    # needs LTR reading order to keep its punctuation in place.
+                    rtl = expected_font == "B Lotus"
+                    self.assertEqual(paragraph.find("w:pPr/w:bidi", ns) is not None, rtl)
+                    self.assertEqual(paragraph.find("w:pPr/w:jc", ns).get(f"{{{ns['w']}}}val"),
+                                     "start" if rtl else "right")
                     properties = paragraph.find("w:r/w:rPr", ns)
                     self.assertEqual(set(properties.find("w:rFonts", ns).attrib.values()), {expected_font})
                     self.assertEqual(properties.find("w:sz", ns).get(f"{{{ns['w']}}}val"), "28")

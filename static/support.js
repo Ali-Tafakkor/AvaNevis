@@ -67,7 +67,8 @@
     backTo = previous;
     const { id, revision, report, message, guidance, online, destination, unavailable } = info;
     const manual = report.code === "manual_report";
-    get("fault-title").textContent = manual ? "گزارش فنی آوانویس" : "گزارش خطای آوانویس";
+    get("fault-title").textContent = info.microphone ? "وضعیت میکروفون" :
+      manual ? "گزارش فنی آوانویس" : "گزارش خطای آوانویس";
     get("fault-message").textContent = message;
     get("fault-time").textContent = reportDate(report.at);
     get("fault-time").hidden = false;
@@ -119,7 +120,7 @@
         const row = document.createElement("li");
         const button = document.createElement("button");
         button.className = "text-button";
-        const title = item.code === "manual_report" ? "گزارش فنی" : "خطای برنامه";
+        const title = item.microphone ? "وضعیت میکروفون" : item.code === "manual_report" ? "گزارش فنی" : "خطای برنامه";
         button.textContent = `${title} · ${reportDate(item.at)}`;
         button.onclick = async () => {
           if (busy) return;

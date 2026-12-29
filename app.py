@@ -1529,15 +1529,16 @@ def docx_for(job: dict[str, Any], view="plain") -> bytes:
     for text in transcript_paragraphs(job, view):
         paragraph = ET.SubElement(body, "w:p")
         options = ET.SubElement(paragraph, "w:pPr")
-        # Preserve the Persian document layout, including mixed paragraphs.
-        # Explicitly English recordings use the reading order of their language.
-        rtl = job.get("requested_language") != "en" or is_rtl(text)
+        # A Latin paragraph in Persian minutes still belongs at the right
+        # margin. Forcing RTL also puts the final period first in Writer.
+        rtl = is_rtl(text)
         if rtl:
             ET.SubElement(options, "w:bidi")
         ET.SubElement(options, "w:spacing", {"w:after": "120"})
         # Word mirrors physical "right" under w:bidi. Logical "start" is the
         # right edge of an RTL paragraph, including when a line wraps.
-        ET.SubElement(options, "w:jc", {"w:val": "start" if rtl else "left"})
+        align = "left" if job.get("requested_language") == "en" else "right"
+        ET.SubElement(options, "w:jc", {"w:val": "start" if rtl else align})
         for value, font, run_rtl in word_runs(INVALID_DOCUMENT_CHARACTERS.sub("", text)):
             run = ET.SubElement(paragraph, "w:r")
             properties = ET.SubElement(run, "w:rPr")
@@ -1882,9 +1883,28 @@ def download_desktop_update():
         raise
 
 
+MICROPHONE_GUIDANCE = {
+    "permission_denied": ("اجازهٔ استفاده از میکروفون داده نشد.",
+                          "برای تبدیل فایل نیازی به این اجازه ندارید. برای ضبط، دسترسی میکروفون را فعال کنید."),
+    "device_missing": ("میکروفون انتخابی در دسترس نبود.",
+                       "اتصال میکروفون را بررسی کنید یا ورودی دیگری انتخاب کنید."),
+    "device_busy": ("میکروفون در حال استفاده بود یا آماده نشد.",
+                    "برنامه‌های دیگری را که از این ورودی استفاده می‌کنند ببندید و دوباره امتحان کنید."),
+    "unsupported": ("امکان استفاده از میکروفون در این محیط وجود نداشت.",
+                    "از مرورگر به‌روز با پشتیبانی از ضبط صدا استفاده کنید."),
+}
+
+
 def describe_report(report_id, report, revision):
     manual = report["code"] == "manual_report"
     message = "گزارش فنی به درخواست شما آماده شد." if manual else fault_message(report["code"])
+    guidance = "" if manual else report_guidance(report)
+    # The envelope uses the legacy intake's coarse codes. An archive can
+    # contain newer errors too, so select the exact event behind this entry.
+    trigger = next((item for item in report.get("errors", ()) if item.get("id") == report_id), None)
+    condition = runtime.diagnostics.microphone_condition(trigger)
+    if condition:
+        message, guidance = MICROPHONE_GUIDANCE[condition]
     if report["code"] == "interrupted" and report.get("phase") == "startup":
         message = "پایان اجرای قبلی ثبت نشده است. دلیل وقفه مشخص نیست."
     fits = reports.eligible_size(report)
@@ -1895,7 +1915,7 @@ def describe_report(report_id, report, revision):
     )
     return jsonify(id=report_id, report=report, revision=revision,
                    message=message,
-                   guidance="" if manual else report_guidance(report),
+                   guidance=guidance, microphone=condition,
                    online=online, oversized=not fits, unavailable=unavailable,
                    destination=runtime.urlsplit(reports.endpoint).hostname if online else None)
 
@@ -2441,6 +2461,8 @@ def live_diagnostics():
     if not isinstance(data, dict) or data.get("phase") not in ("permission", "capture", "stream", "finish"):
         abort(400)
     if data.get("event") not in ("ready", "failed", "paused", "resumed", "interrupted"):
+        abort(400)
+    if data.get("error") is not None and not isinstance(data["error"], str):
         abort(400)
     record_activity("microphone", data["event"], data["phase"],
                     error=data.get("error"), http_status=data.get("http_status"))

@@ -26,6 +26,15 @@ PATTERNS = {
 REPORT_LIMIT = 512 * 1024
 
 
+def microphone_condition(fault):
+    """Return a known device or permission state already explained by the recorder."""
+    if (isinstance(fault, dict) and fault.get("area") == "microphone"
+            and fault.get("phase") in ("permission", "capture")
+            and fault.get("code") in ("permission_denied", "device_busy", "device_missing", "unsupported")):
+        return fault["code"]
+    return None
+
+
 class ReportJournal:
     """Keep immutable error facts and review state in the same local transaction."""
 
@@ -51,26 +60,37 @@ class ReportJournal:
             database.close()
 
     def add(self, report, fault, *, prompt=True):
+        # Keep the detail available for manual review and export. Declining
+        # microphone access is an ordinary choice, including during setup.
+        prompt = bool(fault and prompt and not microphone_condition(fault))
         with self.connect() as database:
             database.execute(
                 "INSERT INTO reports(id, body, fault, prompt) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
-                (report["id"], json.dumps(report), json.dumps(fault) if fault is not None else None, bool(fault and prompt)),
+                (report["id"], json.dumps(report), json.dumps(fault) if fault is not None else None, prompt),
             )
 
     def summary(self, limit=30, before=None):
         with self.connect() as database:
             rows = database.execute(
-                "SELECT seq, body FROM reports WHERE pending=1 AND (? IS NULL OR seq < ?) ORDER BY seq DESC LIMIT ?",
+                "SELECT seq, body, fault FROM reports WHERE pending=1 AND (? IS NULL OR seq < ?) ORDER BY seq DESC LIMIT ?",
                 (before, before, limit + 1),
             ).fetchall()
-            candidate = database.execute(
-                "SELECT id FROM reports WHERE pending=1 AND prompt=1 AND offered=0 ORDER BY seq DESC LIMIT 1"
-            ).fetchone()
+            # Pending rows from older versions may still have prompt=1.
+            alerts = database.execute(
+                "SELECT id, fault FROM reports WHERE pending=1 AND prompt=1 AND offered=0 ORDER BY seq DESC"
+            )
+            candidate = next((key for key, fault in alerts
+                              if not microphone_condition(json.loads(fault) if fault else None)), None)
             count = database.execute("SELECT COUNT(*) FROM reports WHERE pending=1").fetchone()[0]
         fields = ("id", "at", "code", "phase", "version")
-        items = [{field: report[field] for field in fields} for _, body in rows[:limit]
-                 for report in [json.loads(body)]]
-        return items, rows[limit - 1][0] if len(rows) > limit else None, candidate[0] if candidate else None, count
+        items = []
+        for _, body, fault in rows[:limit]:
+            report = json.loads(body)
+            item = {field: report[field] for field in fields}
+            if condition := microphone_condition(json.loads(fault) if fault else None):
+                item["microphone"] = condition
+            items.append(item)
+        return items, rows[limit - 1][0] if len(rows) > limit else None, candidate, count
 
     def prepare(self, report_id, revision=None):
         with self.connect() as database:

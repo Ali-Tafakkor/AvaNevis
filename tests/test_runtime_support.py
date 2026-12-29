@@ -393,6 +393,69 @@ class RuntimeSupportTests(unittest.TestCase):
             self.assertEqual(restored["diarization"]["status"], "interrupted")
             self.assertEqual(app.jobs[job]["words"][0]["start"], 0.2)
 
+    def test_microphone_refusals_are_reviewable_without_an_unexpected_error_prompt(self):
+        for event, phase, code in (
+            ("failed", "permission", "permission_denied"),
+            ("failed", "permission", "device_busy"),
+            ("failed", "permission", "unsupported"),
+            ("failed", "capture", "device_missing"),
+            ("interrupted", "capture", "device_missing"),
+        ):
+            response = self.client.post("/api/live/diagnostics", json={
+                "event": event, "phase": phase, "error": code, "device_id": "private",
+            })
+            self.assertEqual(response.status_code, 204)
+        with patch.object(self.reports, "online", return_value=True) as online:
+            overview = self.client.get("/api/reports/pending?alert=1").json
+            self.assertEqual(overview["count"], 5)
+            self.assertIsNone(overview["alert"])
+            online.assert_not_called()
+            for item in overview["items"]:
+                view = self.review(item["id"])
+                detail = next(r for r in view["report"]["errors"] if r["id"] == item["id"])
+                self.assertEqual(detail["area"], "microphone")
+                self.assertEqual(view["microphone"], detail["code"])
+                self.assertEqual(item["microphone"], detail["code"])
+                self.assertIn("میکروفون", view["message"])
+                self.assertTrue(view["guidance"])
+                self.assertNotIn("پیش‌بینی‌نشده", view["message"])
+                self.assertNotIn("private", json.dumps(view))
+                # UI hints must not change the report accepted by the existing intake.
+                self.assertNotIn("microphone", view["report"])
+                self.assertIn(view["report"]["code"], runtime.FAULTS)
+                self.assertIn(view["report"]["phase"], runtime.PHASES)
+
+    def test_expected_microphone_status_cannot_mask_an_earlier_fault_or_a_later_recording_failure(self):
+        serious = self.reports.record("disk_full", "request")
+        self.reports.event("microphone", "failed", "permission", error="permission_denied")
+        summary = self.reports.journal.summary()
+        expected_id = summary[0][0]["id"]
+        # Older installations used to set prompt=1 for all microphone events.
+        with self.reports.journal.connect() as db:
+            db.execute("UPDATE reports SET prompt=1 WHERE id=?", (expected_id,))
+        with patch.object(self.reports, "online", return_value=True):
+            latest = self.client.get("/api/reports/pending?alert=1").json
+            self.assertEqual(latest["alert"], serious["id"])
+            view = self.review(latest["alert"])
+            self.assertEqual(view["message"], app.fault_message("disk_full"))
+            self.assertEqual(view["report"]["errors"][0]["code"], "permission_denied")
+            self.assertFalse(view.get("microphone"))
+            self.assertEqual(self.review(expected_id)["microphone"], "permission_denied")
+            self.reports.journal.mark_offered(serious["id"], view["revision"])
+            self.assertIsNone(self.client.get("/api/reports/pending?alert=1").json["alert"])
+            self.reports.event("microphone", "interrupted", "stream", error="capture_error")
+            failure = self.client.get("/api/reports/pending?alert=1").json["alert"]
+            self.assertTrue(failure)
+            self.assertEqual(self.review(failure)["report"]["errors"][0]["code"], "capture_error")
+
+    def test_malformed_microphone_diagnostic_does_not_create_an_error_dialog(self):
+        for value in ([], {}, 42, False):
+            response = self.client.post("/api/live/diagnostics", json={
+                "event": "failed", "phase": "permission", "error": value,
+            })
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.pending(), [])
+
     def test_manual_report_includes_three_runs_and_other_activity_without_private_data(self):
         for duration in range(1, 5):
             self.reports.remember("conversions", {
