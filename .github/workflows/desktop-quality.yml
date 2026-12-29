@@ -1,0 +1,75 @@
+name: Check desktop accuracy with the same recordings
+on:
+  push:
+    branches:
+      - qa/desktop-quality-3.0.0
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installed:
+    timeout-minutes: 320
+    name: Paired accuracy on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            build: 52445398009
+            artifact: avanevis-ubuntu-pilot
+            package: avanevis-pilot_3.0.0_amd64.deb
+            digest: 3428f16cc89032872efdbf28f78d18bd610f3389630e50559d3aeb17e7c6f4fc
+          - runner: macos-15-intel
+            arch: x86_64
+            build: 52445398036
+            artifact: avanevis-macos-pilot-x86_64
+            package: AvaNevis-3.0.0-macOS-x86_64-Pilot.dmg
+            digest: 5bf007046520635a0d8c2673205088f391648ad92412bcd1e99fb3e15e75f017
+          - runner: macos-26
+            arch: arm64
+            build: 52445398036
+            artifact: avanevis-macos-pilot-arm64
+            package: AvaNevis-3.0.0-macOS-arm64-Pilot.dmg
+            digest: e2b9f90414fd2b34ee3a3a5352ed11e6963604a094aa50b9cf1ec4b59f6591b3
+    runs-on: ${{ matrix.runner }}
+    env:
+      PACKAGE: ${{ matrix.package }}
+      VERIFIED: ${{ matrix.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.build }}
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/release
+      - name: Verify the release package and platform
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          test "$(git rev-parse HEAD^)" = "b5fe937d3805a062314ab208c8b8286bf915b81b"
+          (cd "$RUNNER_TEMP/release" && echo "$VERIFIED  $PACKAGE" | shasum -a 256 -c -)
+          python3 -m pip install httpx packaging "av>=16" numpy
+      - name: Install the Ubuntu package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "$RUNNER_TEMP/release/$PACKAGE"
+      - name: Check paired public speech on the installed application
+        shell: bash
+        run: python3 -B tests/desktop_paired_quality.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: counts-${{ matrix.runner }}
+          path: ${{ runner.temp }}/counts.json
+          retention-days: 1
