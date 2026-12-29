@@ -87,7 +87,7 @@ const { chromium } = require("playwright-core");
     await page.route("**/api/reports/**", route => {
       const url = new URL(route.request().url());
       if (url.pathname.endsWith("/manual")) return route.fulfill({json: {
-        report: {code: "manual_report", at: new Date().toISOString(), errors: []},
+        report: {code: "manual_report", at: "2026-99-99T11:11:11+00:00", errors: []},
         online: false, unavailable: "offline", message: "preview", revision: 1, id: "stub" }});
       if (route.request().method() === "POST") seen.push("unexpected-send");
       return route.fulfill({json: {items:[], count:0}});
@@ -97,6 +97,7 @@ const { chromium } = require("playwright-core");
     await page.locator("#setup-resume").waitFor();
     await page.locator("#setup-report").click();
     await page.locator("#fault-report").waitFor();
+    assert.equal(await page.locator("#fault-time").textContent(), "تاریخ نامشخص");
     assert.equal(await page.locator("#fault-send").isVisible(), false);
     await page.locator("#fault-later").click();
     await page.locator("#update-settings > summary").click();

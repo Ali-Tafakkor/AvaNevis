@@ -1423,7 +1423,7 @@ def run_jobs(job_ids: list[str]) -> None:
 def result_text(job: dict[str, Any]) -> str:
     if isinstance(job.get("edited_text"), str):
         return job["edited_text"]
-    if "conversation_plain" in job:
+    if isinstance(job.get("conversation_plain"), str):
         return job["conversation_plain"]
     return job.get("transcript") or " ".join(segment["text"] for segment in job.get("segments", []))
 
@@ -1622,9 +1622,9 @@ def health():
 def system_info():
     with jobs_lock:
         active = next((job for job in jobs.values() if job_is_active(job)), None)
-        last_batch = next((job["batch_id"] for job in sorted(
-            jobs.values(), key=lambda item: item.get("created_at", ""), reverse=True
-        ) if job.get("batch_id")), None)
+        latest = max((job for job in jobs.values() if job.get("batch_id")),
+                     key=lambda job: job.get("created_at") or "", default=None)
+        last_batch = latest["batch_id"] if latest else None
         pending_title = pending_result_title() if PRODUCT_HOME else None
     return jsonify(
         model=selected_default_model(),
@@ -2295,12 +2295,10 @@ def remove_from_batch(job: dict[str, Any]) -> bool:
 @app.get("/api/jobs")
 def list_jobs():
     with jobs_lock:
-        saved = sorted(
-            (public_job(job) for job in jobs.values()),
-            key=lambda item: item.get("created_at", ""),
-            reverse=True,
-        )
-    return jsonify(saved[:20])
+        # public_job inspects the recording on disk. Probe only the visible page.
+        latest = sorted(jobs.values(), key=lambda job: job.get("created_at") or "", reverse=True)[:20]
+        saved = [public_job(job) for job in latest]
+    return jsonify(saved)
 
 
 def queued_job(original_name: str, upload_path: Path, requested_language: str,

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import re
 
 
 def _seconds(value) -> bool:
@@ -19,6 +20,17 @@ def _text(value) -> bool:
     except UnicodeEncodeError:
         return False
     return True
+
+
+def _repair_unicode(value):
+    """Keep the text around an orphaned UTF-16 unit, including in older nested fields."""
+    if isinstance(value, str):
+        return re.sub(r"[\ud800-\udfff]", "\ufffd", value)
+    if isinstance(value, list):
+        return [_repair_unicode(item) for item in value]
+    if isinstance(value, dict):
+        return {_repair_unicode(key): _repair_unicode(item) for key, item in value.items()}
+    return value
 
 
 def read_checkpoint(path: Path) -> list[dict]:
@@ -47,7 +59,12 @@ def read_job(path: Path, transient: set[str]) -> dict | None:
     Required identity must match the directory. All repairs here are in memory.
     Never restore process objects from disk, including live recording state.
     """
-    job = json.loads(path.read_text(encoding="utf-8-sig"))
+    raw = path.read_text(encoding="utf-8-sig")
+    job = json.loads(raw)
+    # json.loads already combines valid surrogate pairs. Normal UTF-8 histories
+    # (including recordings with many word timestamps) need no recursive copy.
+    if "\\ud" in raw or "\\uD" in raw:
+        job = _repair_unicode(job)
     if (not isinstance(job, dict) or job.get("id") != path.parent.name
             or not isinstance(job.get("status"), str)):
         return None
@@ -55,9 +72,16 @@ def read_job(path: Path, transient: set[str]) -> dict | None:
         job.pop(field, None)
     for field in ("upload_path", "batch_id", "created_at", "started_at", "finished_at", "updated_at",
                   "history_saved_at", "history_title", "requested_language", "requested_model",
-                  "model_label", "edited_text", "conversation_plain", "goya_package"):
+                  "model_label", "edited_text", "conversation_plain", "goya_package",
+                  "inference_package", "inference_backend", "inference_device", "detected_language"):
         if job.get(field) is not None and not _text(job[field]):
             job.pop(field)
+    if job.get("direct_application") and not _text(job["direct_application"]):
+        job["direct_application"] = "تایپ مستقیم"
+    if "live_recording" in job and not isinstance(job["live_recording"], bool):
+        job.pop("live_recording")
+    if "words" in job and not isinstance(job["words"], list):
+        job.pop("words")
     if not _text(job.get("original_name")) or not job["original_name"]:
         job["original_name"] = "فایل بدون نام"
     if not _text(job.get("transcript")):

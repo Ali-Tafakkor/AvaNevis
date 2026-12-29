@@ -20,6 +20,10 @@
   const reportFile = get("fault-file");
   const native = window.chrome?.webview;
   const reportTime = new Intl.DateTimeFormat("fa-IR", { dateStyle: "medium", timeStyle: "short" });
+  function reportDate(value) {
+    const date = typeof value === "string" ? Date.parse(value) : NaN;
+    return Number.isFinite(date) ? reportTime.format(date) : "تاریخ نامشخص";
+  }
   let current = null;
   let busy = false;
   let refreshing = false;
@@ -65,7 +69,7 @@
     const manual = report.code === "manual_report";
     get("fault-title").textContent = manual ? "گزارش فنی آوانویس" : "گزارش خطای آوانویس";
     get("fault-message").textContent = message;
-    get("fault-time").textContent = reportTime.format(new Date(report.at));
+    get("fault-time").textContent = reportDate(report.at);
     get("fault-time").hidden = false;
     get("fault-guidance").textContent = guidance;
     get("fault-guidance").hidden = !guidance;
@@ -113,7 +117,7 @@
         const button = document.createElement("button");
         button.className = "text-button";
         const title = item.code === "manual_report" ? "گزارش فنی" : "خطای برنامه";
-        button.textContent = `${title} · ${reportTime.format(new Date(item.at))}`;
+        button.textContent = `${title} · ${reportDate(item.at)}`;
         button.onclick = async () => {
           if (busy) return;
           busy = button.disabled = true;

@@ -73,7 +73,7 @@ async function server() {
 
 const jobs = ["گفت‌وگو دربارهٔ طراحی محصول", "گزارش جلسهٔ هفتگی تیم", "یادداشت صوتی"].map((title, i) => ({
   id:"qa-file-" + i, status:"completed", history_title:title, title, original_name:["مصاحبه.wav","Weekly-planning.mp3","گفتار.m4a"][i],
-  history_saved_at:"2026-12-2" + (8-i) + "T08:30:00Z", duration_seconds:150 + i, transcription_seconds:7,
+  history_saved_at:i === 1 ? "invalid date" : "2026-12-2" + (8-i) + "T08:30:00Z", duration_seconds:150 + i, transcription_seconds:7,
   model_label:"گویا", requested_model:"tinyasr-en-fa", detected_language:"fa", live_recording:i === 2,
   transcript:"امروز می‌خواهیم دربارهٔ تجربهٔ استفاده از نرم‌افزار صحبت کنیم.\n\nبهتر است از مهم‌ترین کاری شروع کنیم که کاربر هر روز انجام می‌دهد.",
 }));
@@ -85,7 +85,8 @@ async function fixtures(page, origin) {
     const respond = json => route.fulfill({ json });
     if (uri === "/api/update") return respond({state:"current", message:"برنامه به‌روز است."});
     if (uri.startsWith("/api/reports/")) return respond({items:[],count:0});
-    if (uri === "/api/history") return respond(url.searchParams.get("mode") === "direct" ? [] : jobs);
+    if (uri === "/api/history") return respond(url.searchParams.get("mode") === "direct"
+      ? jobs.map((row, i) => ({...row, direct_application:"ویرایشگر " + i})) : jobs);
     if (uri.startsWith("/api/jobs/")) return respond(jobs.find(j => uri === "/api/jobs/" + j.id) || {});
     if (uri === "/api/workspace") return route.fulfill({status:204});
     if (!args.exe && !args.url && uri === "/api/setup/backup") return route.continue();
@@ -296,6 +297,13 @@ async function review(page, url) {
   async function navigate(size) {
     await click("#open-history");
     await find("#history-list .history-title").waitFor();
+    assert.equal(await page.locator("#history-list > li").count(), jobs.length);
+    assert.equal(await page.locator("#history-list > li").filter({hasText:"تاریخ نامشخص"}).count(), 1);
+    if (platform === "windows") {
+      await find("#direct-history-list > li").waitFor({state:"attached"});
+      assert.equal(await page.locator("#direct-history-list > li").count(), jobs.length);
+      assert.equal(await page.locator("#direct-history-list > li").filter({hasText:"تاریخ نامشخص"}).count(), 1);
+    }
     await capture(size + "-history");
     await find("#history-search").fill("محصول");
     const count = () => page.locator("#history-list > li:visible").count();

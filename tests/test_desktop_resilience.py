@@ -307,6 +307,47 @@ class DesktopResilienceTests(unittest.TestCase):
             self.assertEqual(self.client.get(route).status_code, 200)
         self.assertEqual(self.client.get(f"/api/jobs/{key}/download/md").data.decode().strip(), "بازیابی")
 
+    def test_missing_legacy_dates_and_empty_conversation_preserve_the_recorded_text(self):
+        healthy, old = self.upload(), self.upload()
+        app.update_job(healthy, status="completed", transcript="تازه")
+        app.update_job(old, status="completed", created_at=None, history_saved_at="bad date",
+                       transcript="صدای پیشین", live_recording=True, conversation_plain=None, words=None)
+        self.reload()
+        self.assertEqual([item["id"] for item in self.client.get("/api/jobs").json], [healthy, old])
+        self.assertEqual(self.client.get("/api/system").json["last_batch"], app.jobs[healthy]["batch_id"])
+        rows = {item["id"]: item for item in self.client.get("/api/history").json}
+        self.assertTrue(rows[old]["has_text"])
+        self.assertNotIn("words", app.jobs[old])
+        self.assertEqual(self.client.get(f"/api/jobs/{old}/download/md").data.decode().strip(), "صدای پیشین")
+
+    def test_recent_jobs_check_media_only_for_the_twenty_visible_entries(self):
+        for i in range(35):
+            key = f"{i:032x}"
+            app.jobs[key] = dict(id=key, original_name="صدا.wav", transcript="متن",
+                                 status="completed", created_at=f"2026-12-01T10:{i:02}:00Z")
+        with patch.object(app, "job_media", wraps=app.job_media) as media:
+            response = self.client.get("/api/jobs")
+        self.assertEqual([row["id"] for row in response.json], list(app.jobs)[-20:][::-1])
+        self.assertEqual(media.call_count, 20)
+
+    def test_orphaned_unicode_in_old_recording_preserves_the_rest_and_direct_history(self):
+        key = self.upload()
+        path = app.job_file(key)
+        saved = json.loads(path.read_text(encoding="utf-8-sig"))
+        saved.update(status="completed", transcript="صبح \ud800 بخیر 👋", live_recording=True,
+                     inference_package="\udfff", direct_application="ویرایشگر \ud800",
+                     segments=[{"start": 0, "end": 1, "text": "آزمایش \ud800"}])
+        path.write_text(json.dumps(saved, ensure_ascii=True), encoding="ascii")
+        self.reload()
+        self.assertEqual(self.client.get("/api/history").json, [])
+        row, = self.client.get("/api/history?mode=direct").json
+        self.assertEqual(row["direct_application"], "ویرایشگر �")
+        self.assertTrue(row["has_text"])
+        self.assertEqual(self.client.get(f"/api/jobs/{key}/download/md").data.decode().strip(), "صبح � بخیر 👋")
+        self.assertEqual(app.jobs[key]["segments"][0]["text"], "آزمایش �")
+        self.reload()
+        self.assertEqual(app.result_text(app.jobs[key]), "صبح � بخیر 👋")
+
     def test_silent_live_recording_distinguishes_saved_audio_from_recognized_text(self):
         key = self.upload()
         app.update_job(key, live_recording=True, status="completed", history_saved_at=app.utc_now(), transcript="")

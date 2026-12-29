@@ -982,6 +982,12 @@ const typingHistory = $("#direct-history-card");
 const historyPage = $("#history-page");
 const historySearch = $("#history-search");
 const historyFilter = $("#history-filter");
+const historyDates = new Intl.DateTimeFormat("fa-IR", { dateStyle: "medium", timeStyle: "short" });
+function historyDate(value) {
+  // A single unreadable timestamp must not interrupt either history list.
+  const date = typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(date) ? historyDates.format(date) : "تاریخ نامشخص";
+}
 function filterHistory() {
   const query = (historySearch?.value || "").trim().toLocaleLowerCase().replace(/ي/g, "ی").replace(/ك/g, "ک");
   const kind = historyFilter?.value || "all";
@@ -999,7 +1005,6 @@ $("#open-conversion")?.addEventListener("click", () => window.showAvaNevisSectio
 if (typingHistory) {
   const list = $("#direct-history-list");
   const status = $("#direct-history-status");
-  const dates = new Intl.DateTimeFormat("fa-IR", { dateStyle: "medium", timeStyle: "short" });
   let reading;
   async function loadTypingHistory() {
     reading?.abort();
@@ -1018,7 +1023,7 @@ if (typingHistory) {
         item.className = "direct-history-output";
         const title = document.createElement("summary");
         title.textContent = [result.direct_application, result.model_label,
-          dates.format(new Date(result.history_saved_at)), formatDuration(result.duration_seconds)].join(" · ");
+          historyDate(result.history_saved_at), formatDuration(result.duration_seconds)].join(" · ");
         const output = document.createElement("p");
         output.dir = "auto";
         const audio = document.createElement("audio");
@@ -1099,7 +1104,6 @@ if (historyCard) {
       if (request.signal.aborted) return;
       historyList.replaceChildren();
       historyStatus.textContent = results.length ? "" : "هنوز متنی ذخیره نشده است.";
-      const dates = new Intl.DateTimeFormat("fa-IR", { dateStyle: "medium", timeStyle: "short" });
       for (const result of results) {
         const row = document.createElement("li");
         row.className = "queue-row";
@@ -1113,7 +1117,7 @@ if (historyCard) {
           workspaces.openJob(result);
         });
         const info = document.createElement("small");
-        const savedAt = result.history_saved_at ? dates.format(new Date(result.history_saved_at)) : "";
+        const savedAt = historyDate(result.history_saved_at);
         info.textContent = [conversionMetadata(result), result.status !== "completed" ? "متن ناتمام" : "", savedAt]
           .filter(Boolean).join(" · ");
         const entry = document.createElement("div");
