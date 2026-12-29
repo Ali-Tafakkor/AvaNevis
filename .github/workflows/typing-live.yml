@@ -1,0 +1,76 @@
+name: Check live insertion across speech pauses and focus changes
+on:
+  push:
+    branches:
+      - qa/typing-live-3.0.0-j
+permissions:
+  contents: read
+  actions: read
+jobs:
+  editor:
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            setup: AvaNevis-3.0.0-Windows-x64-Setup.exe
+            sha: 134203bd3148f3a02ead404131f24088a7f0aa0806a29559c5da020dbaf29f57
+            native: 3a6f17d4ea7a4250d7c3484036d98330befec4d0a66f88ea4f86025aec620316
+          - runner: windows-2022
+            setup: AvaNevis-3.0.0-Windows-x64-Pilot-Setup.exe
+            sha: 4ad8b1dad028854ec968000c83a914cf77f428a00ee24bfecc35659a7ee2569f
+            native: 771b60adcc806dfc48124e7232bec0ca04c2040db35357212ad0576b8d352951
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52481985738
+          name: avanevis-windows-x64
+          path: ${{ runner.temp }}/release
+      - name: Confirm build provenance and both binary hashes
+        shell: pwsh
+        env:
+          SETUP: ${{ matrix.setup }}
+          CHECKSUM: ${{ matrix.sha }}
+          NATIVE: ${{ matrix.native }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {throw 'Hosted Windows only'}
+          if ((git rev-parse HEAD^) -ne 'c097c052b166290ac1901f53fdb2223f1cc4acc2') {throw 'Wrong base'}
+          $root=Join-Path $env:RUNNER_TEMP 'desktop-editor-300'
+          $package=Join-Path $env:RUNNER_TEMP ('release/' + $env:SETUP)
+          if ((Get-FileHash -LiteralPath $package).Hash -ne $env:CHECKSUM) {throw 'Installer hash mismatch'}
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          $dest=Join-Path $root 'product'
+          $options='/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="' + $dest + '"'
+          $process=Start-Process -FilePath $package -ArgumentList $options -WindowStyle Hidden -PassThru -Wait
+          if ($process.ExitCode -ne 0) {throw "Setup failed $($process.ExitCode)"}
+          if ((Get-FileHash -LiteralPath "$dest/AvaNevis.exe").Hash -ne $env:NATIVE) {throw 'Installed program mismatch'}
+          Write-Host "Verified installed program on $([Environment]::OSVersion.Version), interactive $([Environment]::UserInteractive)"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52481985738
+          name: synthetic-speech
+          path: ${{ runner.temp }}/samples
+      - name: Verify live insertion from the installed app using synthetic speech
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          python -m pip install httpx
+          if ($LASTEXITCODE -ne 0) {throw 'Cannot prepare local client'}
+          foreach ($model in @('tinyasr-en-fa','shenava-koochik')) {
+            foreach ($mode in @('steady','change')) {
+              python -X utf8 -B tests/desktop_live_insertion.py $model $mode
+              if ($LASTEXITCODE -ne 0) {throw "Dictation check failed for $model/$mode"}
+            }
+          }
