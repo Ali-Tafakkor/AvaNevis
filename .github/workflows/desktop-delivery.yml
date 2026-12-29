@@ -1,0 +1,85 @@
+name: Verify Apple Silicon macOS 15 upgrade 3.0.0
+
+on:
+  push:
+    branches:
+      - qa/desktop-release-3.0.0-apple-15
+
+permissions:
+  contents: read
+
+jobs:
+  speech:
+    uses: ./.github/workflows/test-speech.yml
+  public-upgrade:
+    needs: speech
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            platform: macos
+            previous: AvaNevis-2.0.1-macOS-arm64-Pilot.dmg
+            previous_sha: 686149c25ddf85a09c65179c64018cc8775439057180fe29a3ec6f779936e334
+            release: AvaNevis-3.0.0-macOS-arm64-Pilot.dmg
+            release_sha: 362a423c928a8041e136f82093f8479265b529640d7b47eb0c599b1c20c535b1
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        if: runner.os == 'macOS'
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: synthetic-speech
+          path: ${{ runner.temp }}/samples
+      - name: Check that the release tree is intact outside the two QA files
+        shell: bash
+        run: |
+          sw_vers
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          test "$(git rev-parse HEAD^)" = "c097c052b166290ac1901f53fdb2223f1cc4acc2"
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/desktop-delivery.yml' ':!tests/desktop_upgrade.py'
+          (cd "$RUNNER_TEMP/samples" && shasum -a 256 -c SHA256SUMS.txt)
+          python3 -m venv "$RUNNER_TEMP/qa-python"
+          "$RUNNER_TEMP/qa-python/bin/python" -m pip install httpx packaging Pillow
+      - name: Download the previous version, use its updater, install its exact result and reopen
+        shell: bash
+        env:
+          KIND: ${{ matrix.platform }}
+          PREVIOUS: ${{ matrix.previous }}
+          PUBLIC: ${{ matrix.release }}
+          DIGEST: ${{ matrix.release_sha }}
+        run: |
+          check_upgrade() {
+            local phase="$1"
+            shift
+            "$RUNNER_TEMP/qa-python/bin/python" -B tests/desktop_upgrade.py "$phase" \
+              --work "$RUNNER_TEMP/upgrade" --sample "$RUNNER_TEMP/samples/fa.wav" \
+              --delivery "$RUNNER_TEMP/$PUBLIC" --delivery-sha "$DIGEST" "$@"
+          }
+          url="https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/$KIND-v2.0.1/$PREVIOUS"
+          curl --retry 4 -fsSL "$url" -o "$PREVIOUS"
+          echo "${{ matrix.previous_sha }}  $PREVIOUS" | shasum -a 256 -c -
+          if [ "$KIND" = "linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y "./$PREVIOUS"
+            check_upgrade before
+            echo "$DIGEST  $RUNNER_TEMP/$PUBLIC" | shasum -a 256 -c -
+            sudo apt-get install -y "$RUNNER_TEMP/$PUBLIC"
+            check_upgrade after
+            check_upgrade reopen
+          else
+            app="$RUNNER_TEMP/AvaNevis Pilot.app"
+            check_upgrade before --program "$app" --mac-image "$PREVIOUS"
+            echo "$DIGEST  $RUNNER_TEMP/$PUBLIC" | shasum -a 256 -c -
+            mv "$app" "$RUNNER_TEMP/Previous.app"
+            check_upgrade after --program "$app" --mac-image "$RUNNER_TEMP/$PUBLIC"
+            check_upgrade reopen --program "$app"
+          fi
