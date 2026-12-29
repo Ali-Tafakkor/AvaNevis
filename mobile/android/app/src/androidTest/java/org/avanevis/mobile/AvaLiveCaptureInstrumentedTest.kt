@@ -259,7 +259,7 @@ class AvaLiveCaptureInstrumentedTest {
                 val root = activity.window.decorView
                 val viewport = root.findViewById<LiveTranscriptView>(R.id.live_transcript_scroll)
                 assertTrue(viewport.getChildAt(0) is TextView)
-                val finish = descendants(root).filterIsInstance<Button>().first { it.text.toString() == "اتمام و ذخیره" }
+                val finish = descendants(root).filterIsInstance<Button>().first { it.text.toString() == tr("اتمام و ذخیره") }
                 assertTrue(finish.performClick())
                 assertTrue("The visible text must be checkpointed before finalization",
                     AppStore.get(context).snapshot().history.any { it.id == id })

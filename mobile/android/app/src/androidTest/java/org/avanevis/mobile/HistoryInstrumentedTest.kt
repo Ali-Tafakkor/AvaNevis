@@ -12,18 +12,37 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.TimeUnit
 
 class HistoryInstrumentedTest {
     private fun isolatedStorage(checks: (Context, WorkspaceStorage) -> Unit) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val directory = Files.createTempDirectory(app.cacheDir.toPath(), "keyboard-history-").toFile()
+        val cache = File(directory, "cache").apply { mkdir() }
         val context = object : ContextWrapper(app) {
             override fun getNoBackupFilesDir() = directory
+            override fun getCacheDir() = cache
         }
         try {
             checks(context, WorkspaceStorage(context))
         } finally {
             directory.deleteRecursively()
+        }
+    }
+
+    private fun withStore(context: Context, checks: (AppStore) -> Unit) {
+        val store = AppStore::class.java.getDeclaredConstructor(Context::class.java)
+            .apply { isAccessible = true }.newInstance(context)
+        fun worker(name: String) = AppStore::class.java.getDeclaredField(name).apply { isAccessible = true }
+            .get(store) as ExecutorService
+        val workers = listOf("recognition", "imports", "workspaceWrites").map(::worker)
+        try {
+            worker("imports").submit {}.get(10, TimeUnit.SECONDS)
+            checks(store)
+        } finally {
+            workers.forEach { it.shutdown() }
+            workers.forEach { assertTrue(it.awaitTermination(10, TimeUnit.SECONDS)) }
         }
     }
 
@@ -108,6 +127,30 @@ class HistoryInstrumentedTest {
     }
 
     @Test
+    fun speakerTimingIsOptionalAndSurvivesEditsIndependentlyOfTranscription() = isolatedStorage { context, storage ->
+        val phrase = Conversation(mapOf(0 to "First"),
+            listOf(Conversation.Turn(0.0, 3.0, 0)),
+            listOf(Conversation.Row(0, 0.0, 2.7, "hello", 0, false, 0)))
+        val record = Transcript("fresh", "Meeting", "hello", false, 10, Language.PERSIAN, elapsedMillis = 3465)
+        val older = record.copy(id = "older", conversation = phrase)
+        storage.write(WorkspaceStorage.Saved(emptyList(), listOf(older, record), Language.PERSIAN))
+        withStore(context) { store ->
+            assertTrue(store.updateConversation(record.id, 17341) { phrase })
+            assertTrue(store.updateConversation(record.id) { it?.copy(speakers = mapOf(0 to "سارا")) })
+            assertFalse(store.updateConversation(record.id, 99000) { null })
+            assertTrue(store.updateConversation(older.id) { it?.copy(merges = emptyList()) })
+            val saved = storage.read().history.associateBy { it.id }
+            assertEquals(older, saved[older.id])
+            assertNull(saved[older.id]?.speakerElapsedMillis)
+            val updated = saved.getValue(record.id)
+            assertEquals(3465L, updated.elapsedMillis)
+            assertEquals(17341L, updated.speakerElapsedMillis)
+            assertEquals("سارا", updated.conversation?.name(0))
+            assertFalse(storage.unreadable)
+        }
+    }
+
+    @Test
     fun retryKeepsTheEditedPartialResultAndItsMediaIndependent() = isolatedStorage { context, storage ->
         val media = File(context.noBackupFilesDir, "media").apply { mkdir() }
         val file = File(media, "prior.media").apply { writeText("fixture") }
@@ -117,9 +160,7 @@ class HistoryInstrumentedTest {
         val record = Transcript(item.id, "My meeting", item.text, true, 1, Language.PERSIAN, item.title,
             recordingSource = source)
         storage.write(WorkspaceStorage.Saved(listOf(item), listOf(record), Language.PERSIAN))
-        val store = AppStore::class.java.getDeclaredConstructor(Context::class.java)
-            .apply { isAccessible = true }.newInstance(context)
-        try {
+        withStore(context) { store ->
             assertTrue(store.updateTranscript(item.id, "edited"))
             store.retry(item.id)
             val retry = storage.read().queue.single()
@@ -134,11 +175,6 @@ class HistoryInstrumentedTest {
             assertTrue(file.exists())
             store.remove(retry.id)
             assertFalse(file.exists())
-        } finally {
-            for (name in listOf("recognition", "imports", "workspaceWrites")) {
-                val worker = AppStore::class.java.getDeclaredField(name).apply { isAccessible = true }.get(store)
-                (worker as java.util.concurrent.ExecutorService).shutdown()
-            }
         }
     }
 
@@ -151,14 +187,9 @@ class HistoryInstrumentedTest {
         val record = Transcript("other", "Other", "first", false, 1, Language.ENGLISH)
         val initial = WorkspaceStorage.Saved(listOf(item), listOf(record), Language.ENGLISH)
         storage.write(initial)
-        val store = AppStore::class.java.getDeclaredConstructor(Context::class.java)
-            .apply { isAccessible = true }.newInstance(context)
-        fun worker(name: String) = AppStore::class.java.getDeclaredField(name).apply { isAccessible = true }
-            .get(store) as java.util.concurrent.ExecutorService
         val workspace = File(dir, "workspace.json")
         val backup = File(dir, "qa-original.json")
-        try {
-            worker("imports").submit {}.get()
+        withStore(context) { store ->
             assertTrue(workspace.renameTo(backup))
             // Block both the old AtomicFile base and the newer .new staging path.
             for (file in listOf(workspace, File(dir, "workspace.json.new"), File(dir, "workspace.json.bak"))) {
@@ -179,8 +210,6 @@ class HistoryInstrumentedTest {
             store.remove("a")
             assertTrue(storage.read().queue.isEmpty())
             assertFalse(File(media, "a.media").exists())
-        } finally {
-            for (name in listOf("recognition", "imports", "workspaceWrites")) worker(name).shutdown()
         }
     }
 

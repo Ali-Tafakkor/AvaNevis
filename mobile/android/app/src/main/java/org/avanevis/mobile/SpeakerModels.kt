@@ -124,6 +124,9 @@ internal class SpeakerModels(private val context: Context) {
 internal fun speakerSession(path: File, threads: Int): OrtSession = OrtSession.SessionOptions().use { options ->
     options.setIntraOpNumThreads(threads.coerceIn(1, 4))
     options.setInterOpNumThreads(1)
+    // The first window has no speaker cache. The later, larger windows
+    // otherwise keep the earlier arena allocations alive for the entire file.
+    options.setCPUArenaAllocator(false)
     options.addConfigEntry("session.intra_op.allow_spinning", "0")
     OrtEnvironment.getEnvironment().createSession(path.absolutePath, options)
 }

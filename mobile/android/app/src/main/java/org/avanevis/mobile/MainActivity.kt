@@ -1984,11 +1984,11 @@ class MainActivity : Activity() {
         record.elapsedMillis?.let {
             val label = when (record.kind) {
                 InputKind.KEYBOARD, InputKind.LIVE, InputKind.SYSTEM -> "مدت نشست"
-                else -> "زمان پردازش"
+                else -> "زمان تبدیل گفتار"
             }
             append("   ·   ${tr(label)} ${duration(it)}")
         }
-
+        record.speakerElapsedMillis?.let { append("   ·   ${tr("زمان تفکیک")} ${duration(it)}") }
     }
 
     private fun EditText.watchName(changed: (String) -> Unit) {

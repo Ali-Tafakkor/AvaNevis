@@ -51,7 +51,7 @@ class KeyboardExtrasInstrumentedTest {
                     }
                     fun press(name: String) {
                         view.allChildren().first { it.isClickable && it.visibility == View.VISIBLE &&
-                            it.contentDescription?.toString() == name }.performClick()
+                            it.contentDescription?.toString() == tr(name) }.performClick()
                     }
                     view.show(KeyboardPanel.EMOJI, options, KeyboardField(InputType.TYPE_CLASS_TEXT, 0, false), false)
                     measure()
@@ -60,7 +60,7 @@ class KeyboardExtrasInstrumentedTest {
                     assertTrue(view.allChildren().filterIsInstance<KeyboardGrid>().single().height > 0)
                     repeat(3) { press("z") }
                     assertTrue(view.allChildren().any { it.visibility == View.VISIBLE &&
-                        it.contentDescription?.toString() == "شکلکی پیدا نشد" })
+                        it.contentDescription?.toString() == tr("شکلکی پیدا نشد") })
                     press("پاک کردن جست‌وجو")
                     "heart".forEach { press(it.toString()) }
                     assertTrue(sent.isEmpty())
@@ -121,7 +121,7 @@ class KeyboardExtrasInstrumentedTest {
                     view.layout(0, 0, style.dp(width), style.dp(height))
                 }
                 fun control(name: String) = view.allChildren().first { it.isClickable &&
-                    it.contentDescription == name && it.visibility == View.VISIBLE }
+                    it.contentDescription == tr(name) && it.visibility == View.VISIBLE }
                 fun tap(name: String) { control(name).performClick(); layout() }
                 view.show(KeyboardPanel.EMOJI, options, regular, true)
                 layout()
@@ -147,14 +147,14 @@ class KeyboardExtrasInstrumentedTest {
                 view.show(KeyboardPanel.EMOJI, options, privateField, true)
                 layout()
                 tap("صورتک‌های متنی")
-                assertFalse(view.allChildren().any { it.contentDescription == "صورتک‌های اخیر" })
+                assertFalse(view.allChildren().any { it.contentDescription == tr("صورتک‌های اخیر") })
                 tap(":-)")
                 view.show(KeyboardPanel.EMOJI, options, regular, true)
                 layout()
                 tap("صورتک‌های متنی")
                 assertTrue(control("صورتک‌های اخیر").performLongClick())
                 layout()
-                assertFalse(view.allChildren().any { it.contentDescription == "صورتک‌های اخیر" })
+                assertFalse(view.allChildren().any { it.contentDescription == tr("صورتک‌های اخیر") })
                 assertEquals(listOf("👍🏽", face, ":-)"), sent)
             }.exceptionOrNull()
         }
@@ -187,11 +187,11 @@ class KeyboardExtrasInstrumentedTest {
                 for (skin in KeyboardSkin.entries) {
                     options.skin = skin
                     val shared = display(KeyboardPanel.TOOLS, regular, 360, 250)
-                    shared.single { it.isClickable && it.contentDescription == "ترجمهٔ انتخاب" }.performClick()
+                    shared.single { it.isClickable && it.contentDescription == tr("ترجمهٔ انتخاب") }.performClick()
                     assertEquals("#translate", sent.last())
                     val restricted = display(KeyboardPanel.TOOLS, privateField, 254, 200)
-                    assertFalse(restricted.any { it.contentDescription?.toString() in listOf(
-                        "ترجمهٔ انتخاب", "کلیپ‌بورد", "انتخاب فایل GIF", "اشتراک متن انتخاب‌شده") })
+                    val blocked = listOf("ترجمهٔ انتخاب", "کلیپ‌بورد", "انتخاب فایل GIF", "اشتراک متن انتخاب‌شده").map(::tr)
+                    assertFalse(restricted.any { it.contentDescription?.toString() in blocked })
                     val panel = display(KeyboardPanel.EMOJI, regular, 720, 175)
                     if (skin == KeyboardSkin.GOOGLE) {
                         val list = panel.filterIsInstance<ListView>().single()
@@ -206,9 +206,9 @@ class KeyboardExtrasInstrumentedTest {
                     }
                     assertEquals("😃", sent.last())
                     assertTrue(display(KeyboardPanel.EMOJI, regular, 360, 250)
-                        .any { it.contentDescription == "شکلک‌های اخیر" })
+                        .any { it.contentDescription == tr("شکلک‌های اخیر") })
                     assertFalse(display(KeyboardPanel.EMOJI, privateField, 360, 250)
-                        .any { it.contentDescription == "شکلک‌های اخیر" })
+                        .any { it.contentDescription == tr("شکلک‌های اخیر") })
                     view.clearSession()
                 }
             }.exceptionOrNull()

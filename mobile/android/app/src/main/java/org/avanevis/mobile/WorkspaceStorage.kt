@@ -110,6 +110,7 @@ internal class WorkspaceStorage(context: Context) {
             put("modelLabel", item.modelLabel)
             put("originalTitle", item.originalTitle)
             put("elapsedMillis", item.elapsedMillis)
+            put("speakerElapsedMillis", item.speakerElapsedMillis)
             put("recordingSource", item.recordingSource?.toString())
             put("conversation", item.conversation?.json())
             put("kind", item.kind.name)
@@ -197,6 +198,7 @@ internal class WorkspaceStorage(context: Context) {
             original, obj.elapsed(), source, obj.kind() ?: legacyKind(source, original), obj.millis("durationMillis"),
             conversation,
             obj.optional("modelLabel") ?: "آوا",
+            conversation?.let { obj.millis("speakerElapsedMillis") },
         )
     }
 

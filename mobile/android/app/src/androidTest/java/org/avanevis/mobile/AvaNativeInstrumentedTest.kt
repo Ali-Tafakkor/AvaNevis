@@ -23,7 +23,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class AvaNativeInstrumentedTest {
     @Test
-    fun opensPersianHistoryAndSettings() {
+    fun opensTranscriptionHistoryAndSettingsInSelectedLocale() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val activity = instrumentation.startActivitySync(
             Intent(instrumentation.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -31,11 +31,18 @@ class AvaNativeInstrumentedTest {
         val checks = FutureTask {
             try {
                 val root = activity.window.decorView
-                fun tab(label: String) = descendants(root).filterIsInstance<Button>().first { it.text.toString() == label }
-                fun showsText(label: String) = descendants(root).any { it is TextView && it !is Button && it.text.toString() == label }
+                fun tab(label: String) = descendants(root).filterIsInstance<Button>().first { it.text.toString() == tr(label) }
+                fun showsText(label: String) = descendants(root).any { it is TextView && it !is Button && it.text.toString() == tr(label) }
 
+                val locale = instrumentation.targetContext.getSharedPreferences("appearance", 0).getString("locale", "fa")
+                val (heading, direction) = when (locale) {
+                    "en" -> "Transcription queue" to View.LAYOUT_DIRECTION_LTR
+                    "ar" -> "قائمة انتظار النسخ" to View.LAYOUT_DIRECTION_RTL
+                    else -> "صف تبدیل" to View.LAYOUT_DIRECTION_RTL
+                }
+                assertEquals(heading, tr("صف تبدیل"))
                 assertTrue("Transcription screen did not open", showsText("صف تبدیل"))
-                assertEquals(View.LAYOUT_DIRECTION_RTL, tab("تبدیل").layoutDirection)
+                assertEquals(direction, tab("تبدیل").layoutDirection)
                 assertTrue("History tab did not respond", tab("تاریخچه").performClick())
                 assertTrue("History screen did not open", showsText("تاریخچه"))
                 assertTrue("Settings tab did not respond", tab("تنظیمات").performClick())
@@ -43,7 +50,7 @@ class AvaNativeInstrumentedTest {
                 assertTrue("Missing interface language selector", showsText("زبان برنامه"))
                 assertTrue("Missing keyboard settings", showsText("کیبورد آوانویس"))
                 val models = descendants(root).filterIsInstance<TextView>().first {
-                    it.text.toString() == "مدل‌ها و زبان گفتار"
+                    it.text.toString() == tr("مدل‌ها و زبان گفتار")
                 }
                 val row = generateSequence<View>(models) { it.parent as? View }.first { it.isClickable }
                 assertTrue("Speech settings did not respond", row.performClick())

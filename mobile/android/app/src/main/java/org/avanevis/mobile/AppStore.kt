@@ -71,6 +71,7 @@ data class Transcript(
     val durationMillis: Long? = null,
     val conversation: Conversation? = null,
     val modelLabel: String = "آوا",
+    val speakerElapsedMillis: Long? = null,
 )
 
 data class ModelStatus(val ready: Boolean, val downloading: Boolean, val progress: Int, val error: String?)
@@ -633,6 +634,7 @@ class AppStore private constructor(private val context: Context) {
     }
 
     private fun separateSpeakers(id: String, pcm: File?, words: List<TimedWord>, stopped: AtomicBoolean) {
+        val started = SystemClock.elapsedRealtime()
         val skip = AtomicBoolean()
         val cancelled = { stopped.get() || skip.get() }
         fun report(label: String, percent: Int) = main.post {
@@ -658,8 +660,9 @@ class AppStore private constructor(private val context: Context) {
             Log.w(TAG, "Speaker diarization exceeded memory", failure)
             null
         }
+        val elapsed = SystemClock.elapsedRealtime() - started
         main.post {
-            val saved = conversation != null && !cancelled() && updateConversation(id) { conversation }
+            val saved = conversation != null && !cancelled() && updateConversation(id, elapsed) { conversation }
             val status = if (saved) "completed" else if (cancelled()) "cancelled" else "failed"
             speakerProgress = null
             speakerCancel = null
@@ -691,7 +694,7 @@ class AppStore private constructor(private val context: Context) {
         val value = Transcript(item.id, old?.title ?: recording?.textTitle ?: ResultNames.stem(item.title).ifBlank { item.title }, item.text, partial,
             old?.createdAt ?: recording?.createdAt ?: created, item.language,
             recording?.audioTitle ?: item.title, item.elapsedMillis, item.source, item.kind, item.durationMillis,
-            old?.conversation, model.selected.label)
+            old?.conversation, model.selected.label, old?.speakerElapsedMillis)
         if (existing < 0) history.add(0, value) else history[existing] = value
     }
 
@@ -788,10 +791,13 @@ class AppStore private constructor(private val context: Context) {
         return true
     }
 
-    fun updateConversation(id: String, change: (Conversation?) -> Conversation?): Boolean {
+    fun updateConversation(id: String, speakerElapsedMillis: Long? = null,
+                           change: (Conversation?) -> Conversation?): Boolean {
         val record = history.firstOrNull { it.id == id } ?: return false
         val updated = change(record.conversation) ?: return false
-        if (!saveWorkspace(queue, history.map { if (it.id == id) it.copy(conversation = updated) else it }, recordings)) return false
+        val next = record.copy(conversation = updated,
+            speakerElapsedMillis = speakerElapsedMillis ?: record.speakerElapsedMillis)
+        if (!saveWorkspace(queue, history.map { if (it.id == id) next else it }, recordings)) return false
         notifyListeners()
         return true
     }

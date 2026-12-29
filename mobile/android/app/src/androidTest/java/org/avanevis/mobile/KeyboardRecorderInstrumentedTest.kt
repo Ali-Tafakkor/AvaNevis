@@ -89,7 +89,7 @@ class KeyboardRecorderInstrumentedTest {
                     assertTrue(strip.getChildAt(1).width > 3 * strip.getChildAt(0).width)
                     capture.action = LiveCapture.Action.PAUSE
                     strip.show(capture, dark)
-                    assertEquals("ادامهٔ گفتار", strip.getChildAt(3).contentDescription)
+                    assertEquals(tr("ادامهٔ گفتار"), strip.getChildAt(3).contentDescription)
                     capture.action = LiveCapture.Action.SAVE
                     strip.show(capture, dark)
                     assertFalse(strip.getChildAt(4).isEnabled)
