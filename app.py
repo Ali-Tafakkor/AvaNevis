@@ -21,6 +21,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from io import BytesIO
+from itertools import groupby
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlencode, urlsplit
@@ -1498,6 +1499,27 @@ def pdf_for(job: dict[str, Any], view="plain") -> bytes:
 
 INVALID_DOCUMENT_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff\ufffe\uffff]")
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+WORD_LATIN_PART = r"[A-Za-z0-9\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f][A-Za-z0-9\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f@_:./#%?&=+'’\-]*"
+WORD_LATIN_PHRASE = re.compile(rf"({WORD_LATIN_PART}(?: +{WORD_LATIN_PART})*)")
+
+
+def word_runs(text: str) -> Iterator[tuple[str, str, bool]]:
+    """Keep the original Unicode text and assign direction to complete phrases."""
+    if not is_rtl(text):
+        yield text, "Times New Roman", False
+        return
+    for index, chunk in enumerate(WORD_LATIN_PHRASE.split(text)):
+        if not chunk:
+            continue
+        if index % 2:
+            # Separating the spaces in a name like "Main Hall 5" reverses the words.
+            yield chunk, "Times New Roman", False
+            continue
+        # Older B Lotus versions display a detached dotted circle for a combining
+        # hamza. Keep the affected word intact and retain B Lotus for the rest.
+        for marked, words in groupby(re.findall(r"\s+|\S+", chunk),
+                                     key=lambda t: "\u0654" in t or "\u0655" in t):
+            yield "".join(words), "Times New Roman" if marked else "B Lotus", True
 
 
 def docx_for(job: dict[str, Any], view="plain") -> bytes:
@@ -1513,18 +1535,23 @@ def docx_for(job: dict[str, Any], view="plain") -> bytes:
         if rtl:
             ET.SubElement(options, "w:bidi")
         ET.SubElement(options, "w:spacing", {"w:after": "120"})
-        ET.SubElement(options, "w:jc", {"w:val": "right" if rtl else "left"})
-        run = ET.SubElement(paragraph, "w:r")
-        properties = ET.SubElement(run, "w:rPr")
-        ET.SubElement(properties, "w:rFonts", {
-            "w:ascii": "B Lotus", "w:hAnsi": "B Lotus", "w:eastAsia": "B Lotus", "w:cs": "B Lotus",
-        })
-        ET.SubElement(properties, "w:sz", {"w:val": "28"})
-        ET.SubElement(properties, "w:szCs", {"w:val": "28"})
-        for index, chunk in enumerate(INVALID_DOCUMENT_CHARACTERS.sub("", text).split("\t")):
-            if index:
-                ET.SubElement(run, "w:tab")
-            ET.SubElement(run, "w:t", {"xml:space": "preserve"}).text = chunk
+        # Word mirrors physical "right" under w:bidi. Logical "start" is the
+        # right edge of an RTL paragraph, including when a line wraps.
+        ET.SubElement(options, "w:jc", {"w:val": "start" if rtl else "left"})
+        for value, font, run_rtl in word_runs(INVALID_DOCUMENT_CHARACTERS.sub("", text)):
+            run = ET.SubElement(paragraph, "w:r")
+            properties = ET.SubElement(run, "w:rPr")
+            ET.SubElement(properties, "w:rFonts", {
+                "w:ascii": font, "w:hAnsi": font, "w:eastAsia": font, "w:cs": font,
+            })
+            ET.SubElement(properties, "w:sz", {"w:val": "28"})
+            ET.SubElement(properties, "w:szCs", {"w:val": "28"})
+            if run_rtl:
+                ET.SubElement(properties, "w:rtl")
+            for index, chunk in enumerate(value.split("\t")):
+                if index:
+                    ET.SubElement(run, "w:tab")
+                ET.SubElement(run, "w:t", {"xml:space": "preserve"}).text = chunk
     section = ET.SubElement(body, "w:sectPr")
     ET.SubElement(section, "w:pgSz", {"w:w": "11906", "w:h": "16838"})
     ET.SubElement(section, "w:pgMar", {

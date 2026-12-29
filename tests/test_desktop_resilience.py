@@ -374,3 +374,41 @@ class DesktopResilienceTests(unittest.TestCase):
         ppr = root.find(f".//{ns}pPr")
         self.assertIsNone(ppr.find(ns+"bidi"))
         self.assertEqual(ppr.find(ns+"jc").get(ns+"val"), "left")
+
+    def test_word_keeps_persian_layout_and_unbroken_latin_phrases(self):
+        phrase = "در اتاق Main Hall 5 ساعت 09:45 نتیجهٔ جلسه را در Meeting-2026.pdf دیدیم."
+        job = dict(original_name="test.wav", requested_language="fa", transcript=phrase)
+        with ZipFile(BytesIO(app.docx_for(job))) as archive:
+            root = ElementTree.fromstring(archive.read("word/document.xml"))
+        ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        p = root.find(".//"+ns+"p")
+        self.assertIsNotNone(p.find(f"{ns}pPr/{ns}bidi"))
+        self.assertEqual(p.find(f"{ns}pPr/{ns}jc").get(ns+"val"), "start")
+        runs = []
+        for r in p.findall(ns+"r"):
+            style = r.find(ns+"rPr")
+            runs.append(("".join(r.itertext()), style.find(ns+"rFonts").get(ns+"cs"),
+                         style.find(ns+"rtl") is not None))
+        self.assertEqual("".join(item[0] for item in runs), phrase)
+        self.assertEqual([s for s, _, rtl in runs if not rtl], ["Main Hall 5", "09:45", "Meeting-2026.pdf"])
+        self.assertIn(("نتیجهٔ", "Times New Roman", True), runs)
+        self.assertEqual(runs[0][1:], ("B Lotus", True))
+
+    def test_word_runs_preserve_urls_arabic_punctuation_tabs_and_combining_letters(self):
+        for text in ("عنوان\t[00:17] واژهٔ فارسی", "أهلاً وسهلاً! سجّلنا ۳ لقاءات.",
+                     "گزارش (Word 42) و Café 5 در فایل", "سطر 👋 نسخهٔ ۳٫۰٫۰",
+                     "آزمایش https://example.org/a?id=2&v=1 و نام team@example.org"):
+            with self.subTest(text=text):
+                job = dict(original_name="test.wav", requested_language="ar", transcript=text)
+                with ZipFile(BytesIO(app.docx_for(job))) as archive:
+                    root = ElementTree.fromstring(archive.read("word/document.xml"))
+                expected = []
+                for elem in root.iter():
+                    if elem.tag.endswith("}tab"):
+                        expected.append("\t")
+                    if elem.tag.endswith("}t"):
+                        expected.append(elem.text or "")
+                self.assertEqual("".join(expected), text)
+                for s in ("Word 42", "Café 5", "00:17", "https://example.org/a?id=2&v=1", "team@example.org"):
+                    if s in text:
+                        self.assertIn((s, "Times New Roman", False), list(app.word_runs(text)))

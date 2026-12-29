@@ -310,11 +310,11 @@ class AppTests(unittest.TestCase):
                 ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
                 paragraphs = body.findall("w:body/w:p", ns)
                 self.assertEqual(["".join(node.itertext()) for node in paragraphs], text.split("\n\n"))
-                for paragraph in paragraphs:
+                for paragraph, expected_font in zip(paragraphs, ("B Lotus", "Times New Roman"), strict=True):
                     self.assertIsNotNone(paragraph.find("w:pPr/w:bidi", ns))
-                    self.assertEqual(paragraph.find("w:pPr/w:jc", ns).get(f"{{{ns['w']}}}val"), "right")
+                    self.assertEqual(paragraph.find("w:pPr/w:jc", ns).get(f"{{{ns['w']}}}val"), "start")
                     properties = paragraph.find("w:r/w:rPr", ns)
-                    self.assertEqual(set(properties.find("w:rFonts", ns).attrib.values()), {"B Lotus"})
+                    self.assertEqual(set(properties.find("w:rFonts", ns).attrib.values()), {expected_font})
                     self.assertEqual(properties.find("w:sz", ns).get(f"{{{ns['w']}}}val"), "28")
                     self.assertEqual(properties.find("w:szCs", ns).get(f"{{{ns['w']}}}val"), "28")
                 self.assertEqual(self.client.put(f"{url}/transcript", json={"text": "", "revision": 1}).status_code, 200)
