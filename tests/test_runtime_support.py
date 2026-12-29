@@ -58,6 +58,47 @@ class RuntimeSupportTests(unittest.TestCase):
             reset = self.client.put(url, json={"beam": 0}).json
             self.assertEqual((reset["threads"]["effective"], reset["beam"]["effective"]), (10, 4))
 
+    def test_goya_hardware_rejects_changes_from_an_old_tab(self):
+        old, new = runtime.TINYASR_MODEL_KEY, runtime.TINYASR_PERSIAN_PACKAGE
+        route = "/api/hardware/goya"
+        hardware = {"logical_cpus": 8, "ram_mib": 8192, "available_mib": 4096}
+        with patch.object(runtime, "resources", return_value=hardware), patch.object(app, "goya_base_ready", return_value=True):
+            first = self.client.put(route, json={"threads": 2, "beam": 3, "expected_base": old})
+            self.assertEqual(first.json["base"], old)
+            runtime.write_json(self.root / "goya-base.json", {"base": new})
+            self.assertEqual(self.client.get(route).json["base"], new)
+            other = self.client.put(route, json={"threads": 1, "beam": 1, "expected_base": new})
+            self.assertEqual(other.status_code, 200)
+            stale = self.client.put(route, json={"beam": 2, "expected_base": first.json["base"]})
+            self.assertEqual(stale.status_code, 409)
+            self.assertIn("ذخیره نشد", stale.json["error"])
+            self.assertEqual(self.client.get(route).json, other.json)
+            self.assertEqual(runtime.read_json(self.root / "goya-performance.json"), {"threads": 2, "beam": 3})
+            self.assertEqual(runtime.read_json(self.root / "goya-persian-performance.json"), {"threads": 1, "beam": 1})
+            for value in (None, {}, [], "tinyasr-ar", 1, True):
+                self.assertEqual(self.client.put(route, json={"beam": 2, "expected_base": value}).status_code, 400)
+            self.assertEqual(self.client.put(route, json={"expected_base": new}).status_code, 400)
+            self.assertEqual(self.client.get(route).json, other.json)
+
+    def test_goya_profile_tracks_download_completion_and_unavailable_packages(self):
+        old, new = runtime.TINYASR_MODEL_KEY, runtime.TINYASR_PERSIAN_PACKAGE
+        route = "/api/hardware/goya"
+        installed = {old}
+        runtime.write_json(self.root / "goya-base.json", {"base": old, "pending": new})
+        with patch.object(app, "goya_base_ready", side_effect=lambda key: key in installed):
+            self.assertEqual(self.client.get(route).json["base"], old)
+            installed.add(new)
+            self.assertEqual(self.client.put(route, json={"threads": 1, "expected_base": old}).status_code, 409)
+            self.assertFalse((self.root / "goya-performance.json").exists())
+            self.assertFalse((self.root / "goya-persian-performance.json").exists())
+            self.assertEqual(self.client.put(route, json={"threads": 1, "expected_base": new}).status_code, 200)
+            installed.remove(new)
+            self.assertEqual(self.client.put(route, json={"threads": 0, "expected_base": new}).status_code, 409)
+            self.assertFalse((self.root / "goya-performance.json").exists())
+            self.assertEqual(runtime.read_json(self.root / "goya-persian-performance.json"), {"threads": 1})
+            with patch.object(runtime, "write_json", side_effect=PermissionError):
+                self.assertEqual(self.client.put(route, json={"threads": 1, "expected_base": old}).status_code, 503)
+
     def test_goya_base_download_pending_activation_and_cancel(self):
         old, new = runtime.TINYASR_MODEL_KEY, runtime.TINYASR_PERSIAN_PACKAGE
         installed = {old}

@@ -22,13 +22,15 @@ let pollTimer;
 const goyaBase = document.querySelector("#goya-base");
 const goyaBaseStatus = document.querySelector("#goya-base-status");
 let lastBase;
+let baseRequest = 0;
 
 async function refreshBase() {
-  if (!goyaBase) return;
+  if (!goyaBase || submitting) return;
+  const revision = ++baseRequest;
   try {
-    const response = await fetch("/api/goya/base");
-    if (!response.ok) throw new Error();
-    const data = await response.json();
+    const { ok, data } = await setupRequest("/api/goya/base");
+    if (!ok) throw new Error();
+    if (submitting || revision !== baseRequest) return;
     goyaBase.value = data.base;
     const label = data.base === "tinyasr-fa" ? "فارسی اختصاصی جدید" : "فارسی و انگلیسی قبلی";
     goyaBaseStatus.textContent = `مدل فعال: ${label}${data.ready[data.base] ? " (آماده)" : " (نصب نشده)"}.`;
@@ -39,12 +41,15 @@ async function refreshBase() {
       window.dispatchEvent(new Event("models-changed"));
       window.dispatchEvent(new Event("goya-base-changed"));
     }
-  } catch { goyaBaseStatus.textContent = "وضعیت مدل پایه دریافت نشد."; }
+  } catch {
+    if (!submitting && revision === baseRequest) goyaBaseStatus.textContent = "وضعیت مدل پایه دریافت نشد.";
+  }
 }
 
 goyaBase?.addEventListener("change", async () => {
   if (busy || submitting) return;
   const choice = goyaBase.value;
+  baseRequest += 1;
   clearTimeout(pollTimer);
   requestNumber += 1;
   submitting = true;
@@ -96,10 +101,12 @@ if (goyaPerformance) {
   const effective = document.querySelector("#goya-effective");
   const saved = new Map(controls.map((control) => [control, control.value]));
 
-  async function loadProfile(options) {
-    const response = await fetch("/api/hardware/goya", options);
-    const profile = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(profile.error || "خواندن تنظیم گویا انجام نشد.");
+  let displayedBase = goyaBase.value;
+  let loading = false;
+  let refreshRequested = false;
+
+  function displayProfile(profile) {
+    displayedBase = profile.base;
     for (const control of controls) {
       const { choice, limit, auto } = profile[control.dataset.goyaField];
       control.replaceChildren(new Option(`خودکار (${numbers.format(auto)})`, "0"));
@@ -107,48 +114,70 @@ if (goyaPerformance) {
       control.value = String(choice);
       saved.set(control, control.value);
     }
-    effective.textContent = `اجرای بعدی با ${numbers.format(profile.threads.effective)} رشته و Beam ${numbers.format(profile.beam.effective)}.`;
+    const label = displayedBase === "tinyasr-fa" ? "پایهٔ فارسی اختصاصی" : "پایهٔ فارسی و انگلیسی";
+    effective.textContent = `${label} در اجرای بعدی با ${numbers.format(profile.threads.effective)} رشته و Beam ${numbers.format(profile.beam.effective)}.`;
     if (profile.threads.choice > profile.threads.effective || profile.beam.choice > profile.beam.effective) {
       effective.textContent += " حافظهٔ آزاد کم است و تنظیم انتخابی موقتاً محدود می‌شود.";
     }
   }
 
-  async function refreshGoyaProfile() {
-    if (!goyaPerformance.open || controls.some((control) => control.disabled)) return;
+  async function syncProfile(change = null) {
+    if (!goyaPerformance.open) return;
+    if (loading) { refreshRequested = true; return; }
+    loading = true;
     for (const control of controls) control.disabled = true;
+    let message = "";
     try {
-      await loadProfile();
-      status.textContent = "";
-    } catch (error) {
-      status.textContent = error instanceof TypeError ? "ارتباط با برنامه برقرار نشد." : error.message;
+      // Coalesce refreshes while waiting, but never replay an edit against a new base.
+      do {
+        refreshRequested = false;
+        try {
+          const result = await setupRequest("/api/hardware/goya", change ? {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ...change, expected_base: displayedBase }),
+          } : {});
+          if (change && result.status === 409) {
+            message = result.data.error;
+            await refreshBase();
+            refreshRequested = true;
+          } else {
+            if (!result.ok) throw new Error(result.data.error || "خواندن تنظیم گویا انجام نشد.");
+            if (change) message = "ذخیره شد.";
+            if (!refreshRequested) {
+              displayProfile(result.data);
+              if (displayedBase !== goyaBase.value) await refreshBase();
+            }
+          }
+        } catch (error) {
+          for (const control of controls) control.value = saved.get(control);
+          message = error instanceof TypeError || error.name === "AbortError" ?
+            "ارتباط با برنامه برقرار نشد. دوباره تلاش کنید." : error.message;
+        }
+        change = null;
+      } while (refreshRequested && goyaPerformance.open);
+      status.textContent = message;
     } finally {
+      loading = false;
       for (const control of controls) control.disabled = false;
     }
   }
-  goyaPerformance.addEventListener("toggle", refreshGoyaProfile);
-  window.addEventListener("goya-base-changed", refreshGoyaProfile);
+
+  goyaPerformance.addEventListener("toggle", () => syncProfile());
+  window.addEventListener("goya-base-changed", () => syncProfile());
   const drawer = goyaPerformance.closest("dialog");
   new MutationObserver(() => {
-    if (drawer.open) refreshGoyaProfile();
+    if (drawer.open) { refreshBase(); syncProfile(); }
   }).observe(drawer, { attributes: true, attributeFilter: ["open"] });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      refreshBase();
+      if (drawer.open) syncProfile();
+    }
+  });
 
   for (const control of controls) {
-    control.addEventListener("change", async () => {
-      for (const item of controls) item.disabled = true;
-      try {
-        await loadProfile({
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ [control.dataset.goyaField]: Number(control.value) }),
-        });
-        status.textContent = "ذخیره شد.";
-      } catch (error) {
-        control.value = saved.get(control);
-        status.textContent = error instanceof TypeError ? "ارتباط با برنامه برقرار نشد." : error.message;
-      } finally {
-        for (const item of controls) item.disabled = false;
-      }
-    });
+    control.addEventListener("change", () => syncProfile({ [control.dataset.goyaField]: Number(control.value) }));
   }
 }
 
@@ -179,7 +208,7 @@ async function setupRequest(url, options = {}) {
   try {
     const response = await fetch(url, { ...options, cache: "no-store", signal: controller.signal });
     const data = await response.json();
-    return { ok: response.ok, data };
+    return { ok: response.ok, status: response.status, data };
   } finally { clearTimeout(timer); }
 }
 

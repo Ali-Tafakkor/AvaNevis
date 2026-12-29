@@ -45,6 +45,33 @@ const { chromium } = require("playwright-core");
     assert.ok((await switched).ok());
     assert.equal((await (await page.request.get(address + "/api/goya/base")).json()).base, "tinyasr-fa");
     await page.waitForFunction(() => document.querySelector('#model option[value="tinyasr-en-fa"]').dataset.goyaBase === 'tinyasr-fa');
+    // Change the base from a second client while the first one still shows the Persian profile.
+    const baseState = await (await page.request.get(address + "/api/goya/base")).json();
+    if (baseState.ready["tinyasr-en-fa"]) {
+      const hardware = address + "/api/hardware/goya";
+      const choice = async () => (await (await page.request.get(hardware)).json()).beam.choice;
+      const persianChoice = await choice();
+      await page.locator('[data-settings-section="performance"]').click();
+      const profile = page.waitForResponse(r => r.url() === hardware && r.request().method() === "GET");
+      await page.locator("#goya-performance > summary").click();
+      assert.equal((await (await profile).json()).base, "tinyasr-fa");
+      await page.waitForFunction(() => !document.getElementById("goya-beam").disabled);
+      assert.equal((await page.request.put(address + "/api/goya/base", {data: {base: "tinyasr-en-fa"}})).status(), 200);
+      const commonChoice = await choice();
+      const stale = page.waitForResponse(r => r.url() === hardware && r.request().method() === "PUT");
+      await page.locator("#goya-beam").selectOption(persianChoice ? "0" : "1");
+      assert.equal((await stale).status(), 409);
+      await page.waitForFunction(() => document.getElementById("goya-base").value === "tinyasr-en-fa"
+        && !document.getElementById("goya-beam").disabled && document.getElementById("goya-status").textContent.includes("ذخیره نشد"));
+      assert.equal(await choice(), commonChoice);
+      assert.equal(await page.locator("#goya-beam").inputValue(), String(commonChoice));
+      await page.locator('[data-settings-section="models"]').click();
+      await page.locator("#goya-base").selectOption("tinyasr-fa");
+      await page.waitForFunction(() => document.querySelector('#model option[value="tinyasr-en-fa"]').dataset.goyaBase === "tinyasr-fa"
+        && !document.getElementById("goya-beam").disabled);
+      assert.equal(await choice(), persianChoice);
+      console.log("A stale tab could not replace the other Gooya profile.");
+    }
     await page.locator("#models .sidebar-close").click();
     // Submit through the form so the workspace actually opens and polls the new queue.
     await page.locator("#model").selectOption("tinyasr-en-fa");

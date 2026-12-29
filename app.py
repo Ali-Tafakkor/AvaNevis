@@ -1720,21 +1720,32 @@ def goya_hardware():
     if not ISOLATE_INFERENCE:
         abort(404)
     system = runtime.resources(USER_ROOT)
+    expected = None
+    changes = {}
     if request.method == "PUT":
-        changes = request.get_json(silent=True)
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or ("expected_base" in payload and payload["expected_base"] not in GOYA_BASES):
+            return jsonify(error="مدل پایهٔ گویا معتبر نیست."), 400
+        expected = payload.get("expected_base")
+        changes = {key: value for key, value in payload.items() if key != "expected_base"}
         limits = runtime.goya_limits(system)
-        if not isinstance(changes, dict) or not changes or any(
+        if not changes or any(
             field not in limits or type(value) is not int or not 0 <= value <= limits[field]
             for field, value in changes.items()
         ):
             return jsonify(error="تنظیم گویا با منابع فعلی دستگاه سازگار نیست."), 400
-        try:
-            with jobs_lock:
-                path = USER_ROOT / ("goya-persian-performance.json" if goya_base() == TINYASR_PERSIAN_PACKAGE else "goya-performance.json")
+    # A second tab or a completed download can change the base while this form is open.
+    with jobs_lock:
+        base = goya_base()
+        if expected is not None and expected != base:
+            return jsonify(error="مدل پایهٔ گویا تغییر کرده است. تنظیم ذخیره نشد. مقدار تازه را بررسی کنید."), 409
+        if changes:
+            path = USER_ROOT / ("goya-persian-performance.json" if base == TINYASR_PERSIAN_PACKAGE else "goya-performance.json")
+            try:
                 runtime.write_json(path, {**runtime.read_json(path), **changes})
-        except OSError:
-            return jsonify(error="تنظیم ذخیره نشد. دوباره تلاش کنید."), 503
-    return jsonify(runtime.goya_profile(USER_ROOT, system, goya_base()))
+            except OSError:
+                return jsonify(error="تنظیم ذخیره نشد. دوباره تلاش کنید."), 503
+        return jsonify(base=base, **runtime.goya_profile(USER_ROOT, system, base))
 
 
 @app.route("/api/goya/base", methods=["GET", "PUT"])
