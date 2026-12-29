@@ -1,0 +1,73 @@
+name: Measure paired speech accuracy and time in the final Windows installer
+on:
+  push:
+    branches:
+      - qa/desktop-quality-3.0.0-wi
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installed:
+    timeout-minutes: 270
+    name: Installed speech timing on ${{ matrix.runner }} in ${{ matrix.band }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025]
+        band: [goya, speech, givia3, givia5, nava]
+        include:
+          - runner: windows-2025
+            setup: AvaNevis-3.0.0-Windows-x64-Setup.exe
+            sha: 34c1ac3339a0d3f0c7c14dd29d17876891a434f83a86426df0233b1f3cd1bd73
+            native: de079fc4d0235308b4b983f62d9aaf159759a502db63b6c6f047f6b3fba09678
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52465046681
+          name: avanevis-windows-x64
+          path: ${{ runner.temp }}/release
+      - name: Confirm build provenance and both binary hashes
+        shell: pwsh
+        env:
+          SETUP: ${{ matrix.setup }}
+          CHECKSUM: ${{ matrix.sha }}
+          NATIVE: ${{ matrix.native }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {throw 'Hosted Windows only'}
+          if ((git rev-parse HEAD^) -ne '12125e2e4fbe771252da0ff5eec988c11cc26de4') {throw 'Wrong base'}
+          $root=Join-Path $env:RUNNER_TEMP 'desktop-accuracy'
+          $package=Join-Path $env:RUNNER_TEMP ('release/' + $env:SETUP)
+          if ((Get-FileHash -LiteralPath $package).Hash -ne $env:CHECKSUM) {throw 'Installer hash mismatch'}
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          $dest=Join-Path $root 'product'
+          $options='/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="' + $dest + '"'
+          $process=Start-Process -FilePath $package -ArgumentList $options -WindowStyle Hidden -PassThru -Wait
+          if ($process.ExitCode -ne 0) {throw "Setup failed $($process.ExitCode)"}
+          if ((Get-FileHash -LiteralPath "$dest/AvaNevis.exe").Hash -ne $env:NATIVE) {throw 'Installed program mismatch'}
+          Write-Host "Verified installed program on $([Environment]::OSVersion.Version), interactive $([Environment]::UserInteractive)"
+      - name: Run paired CPU checks in the verified installation
+        shell: pwsh
+        env:
+          NATIVE: ${{ matrix.native }}
+          VERIFIED: ${{ matrix.sha }}
+          BAND: ${{ matrix.band }}
+        run: |
+          python -m pip install httpx
+          if ($LASTEXITCODE -ne 0) {throw "Dependency installation failed"}
+          python -X utf8 -B tests/desktop_paired_quality.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: counts-${{ matrix.runner }}-${{ matrix.band }}
+          path: ${{ runner.temp }}/counts.json
+          retention-days: 1
