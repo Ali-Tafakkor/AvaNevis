@@ -1,0 +1,65 @@
+name: Check desktop input in disposable editors
+on:
+  push:
+    branches:
+      - qa/editor-3.0.0-h
+permissions:
+  contents: read
+  actions: read
+jobs:
+  editor:
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            setup: AvaNevis-3.0.0-Windows-x64-Setup.exe
+            sha: 372aac0bd2203d4a7fd91d6c339d04c12fb510ea0a777f1f912cf3c1e61aa3e8
+            native: 172297b9c89861b45308ebb34bdbd5969bab578132dd98d0b234a17871a43f9a
+          - runner: windows-2022
+            setup: AvaNevis-3.0.0-Windows-x64-Pilot-Setup.exe
+            sha: 01088b98e677614a438484719148507ec8ee7a32f0706e6e3cd643dc1ae01260
+            native: 03bf41b36bf60fe4ef822923bf4de34c985563b0deb9b6f09c6998e5413c0aee
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52456922100
+          name: avanevis-windows-x64
+          path: ${{ runner.temp }}/release
+      - name: Confirm build provenance and both binary hashes
+        shell: pwsh
+        env:
+          SETUP: ${{ matrix.setup }}
+          CHECKSUM: ${{ matrix.sha }}
+          NATIVE: ${{ matrix.native }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {throw 'Hosted Windows only'}
+          if ((git rev-parse HEAD^) -ne '9e98ac4b963328c7fc2bb72ac93a12b89df76136') {throw 'Wrong base'}
+          $root=Join-Path $env:RUNNER_TEMP 'desktop-editor-300'
+          $package=Join-Path $env:RUNNER_TEMP ('release/' + $env:SETUP)
+          if ((Get-FileHash -LiteralPath $package).Hash -ne $env:CHECKSUM) {throw 'Installer hash mismatch'}
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          $dest=Join-Path $root 'product'
+          $options='/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="' + $dest + '"'
+          $process=Start-Process -FilePath $package -ArgumentList $options -WindowStyle Hidden -PassThru -Wait
+          if ($process.ExitCode -ne 0) {throw "Setup failed $($process.ExitCode)"}
+          if ((Get-FileHash -LiteralPath "$dest/AvaNevis.exe").Hash -ne $env:NATIVE) {throw 'Installed program mismatch'}
+          Write-Host "Verified installed program on $([Environment]::OSVersion.Version), interactive $([Environment]::UserInteractive)"
+      - name: Verify the shipped typing component with a separate test editor
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'desktop-editor-300'
+          $compiler=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          & $compiler /nologo /codepage:65001 /platform:x64 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll "/out:$root\EditorChecks.exe" tests\WindowsEditorTest.cs
+          if ($LASTEXITCODE -ne 0) {throw 'Cannot compile test'}
+          & "$root/EditorChecks.exe"
+          if ($LASTEXITCODE -ne 0) {throw "Editor test failed $LASTEXITCODE"}
