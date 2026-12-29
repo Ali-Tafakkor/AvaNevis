@@ -1,0 +1,171 @@
+name: Verify public desktop upgrade 3.0.0
+
+on:
+  push:
+    branches:
+      - qa/desktop-release-3.0.0
+
+permissions:
+  contents: read
+
+jobs:
+  speech:
+    uses: ./.github/workflows/test-speech.yml
+  public-upgrade:
+    needs: speech
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            platform: linux
+            previous: avanevis-pilot_2.0.1_amd64.deb
+            previous_sha: d2da96546f5988a53c58615531ee0e8b4e4a99f997320aad6bb8f95e0f9e1b24
+            release: avanevis-pilot_3.0.0_amd64.deb
+            release_sha: 716e48f1e0b31fd55837bb77f90ca7d7d906db9d8db3872a4e75c4d0ddfe3ef9
+          - runner: macos-26
+            arch: arm64
+            platform: macos
+            previous: AvaNevis-2.0.1-macOS-arm64-Pilot.dmg
+            previous_sha: 686149c25ddf85a09c65179c64018cc8775439057180fe29a3ec6f779936e334
+            release: AvaNevis-3.0.0-macOS-arm64-Pilot.dmg
+            release_sha: 362a423c928a8041e136f82093f8479265b529640d7b47eb0c599b1c20c535b1
+          - runner: macos-15-intel
+            arch: x86_64
+            platform: macos
+            previous: AvaNevis-2.0.1-macOS-x86_64-Pilot.dmg
+            previous_sha: 2ea12f81c1bbe694b44128c5c58161194bcc3abe24a49cac197c255ad14c262f
+            release: AvaNevis-3.0.0-macOS-x86_64-Pilot.dmg
+            release_sha: 126e4952fcf700e42b13d0b91ed4794fb5db046ee1910a13e82b5cd61af5ea10
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        if: runner.os == 'macOS'
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: synthetic-speech
+          path: ${{ runner.temp }}/samples
+      - name: Check that the release tree is intact outside the three QA files
+        shell: bash
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          test "$(git rev-parse HEAD^)" = "c097c052b166290ac1901f53fdb2223f1cc4acc2"
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/desktop-delivery.yml' ':!tests/desktop_upgrade.py' ':!tests/windows_public_update.py'
+          (cd "$RUNNER_TEMP/samples" && shasum -a 256 -c SHA256SUMS.txt)
+          python3 -m venv "$RUNNER_TEMP/qa-python"
+          "$RUNNER_TEMP/qa-python/bin/python" -m pip install httpx packaging Pillow
+      - name: Download the previous version, use its updater, install its exact result and reopen
+        shell: bash
+        env:
+          KIND: ${{ matrix.platform }}
+          PREVIOUS: ${{ matrix.previous }}
+          PUBLIC: ${{ matrix.release }}
+          DIGEST: ${{ matrix.release_sha }}
+        run: |
+          check_upgrade() {
+            local phase="$1"
+            shift
+            "$RUNNER_TEMP/qa-python/bin/python" -B tests/desktop_upgrade.py "$phase" \
+              --work "$RUNNER_TEMP/upgrade" --sample "$RUNNER_TEMP/samples/fa.wav" \
+              --delivery "$RUNNER_TEMP/$PUBLIC" --delivery-sha "$DIGEST" "$@"
+          }
+          url="https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/$KIND-v2.0.1/$PREVIOUS"
+          curl --retry 4 -fsSL "$url" -o "$PREVIOUS"
+          echo "${{ matrix.previous_sha }}  $PREVIOUS" | shasum -a 256 -c -
+          if [ "$KIND" = "linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y "./$PREVIOUS"
+            check_upgrade before
+            echo "$DIGEST  $RUNNER_TEMP/$PUBLIC" | shasum -a 256 -c -
+            sudo apt-get install -y "$RUNNER_TEMP/$PUBLIC"
+            check_upgrade after
+            check_upgrade reopen
+          else
+            app="$RUNNER_TEMP/AvaNevis Pilot.app"
+            check_upgrade before --program "$app" --mac-image "$PREVIOUS"
+            echo "$DIGEST  $RUNNER_TEMP/$PUBLIC" | shasum -a 256 -c -
+            mv "$app" "$RUNNER_TEMP/Previous.app"
+            check_upgrade after --program "$app" --mac-image "$RUNNER_TEMP/$PUBLIC"
+            check_upgrade reopen --program "$app"
+          fi
+  windows-updater:
+    needs: speech
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - channel: stable
+            previous: AvaNevis-2.0.0-Windows-x64-Setup.exe
+            previous_sha: "00416ca18fba9817e4d56bc70cee8ac5d50ab83d9722d6d2d0e8589c7bc61f5b"
+            release_sha: "134203bd3148f3a02ead404131f24088a7f0aa0806a29559c5da020dbaf29f57"
+            release_size: 121206224
+            app_id: WhisperLocal.Windows
+          - channel: pilot
+            previous: AvaNevis-2.0.0-Windows-x64-Pilot-Setup.exe
+            previous_sha: "b6a66deee3c7bb5251b12efb607547a949c3a4cf4e8009d7746c0c9b5035b193"
+            release_sha: "4ad8b1dad028854ec968000c83a914cf77f428a00ee24bfecc35659a7ee2569f"
+            release_size: 121206217
+            app_id: AvaNevis.Test
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: synthetic-speech
+          path: ${{ runner.temp }}/samples
+      - name: Check synthetic speech and install only the previous Windows release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or !$env:RUNNER_TEMP) {
+            throw 'Test requires a fresh hosted machine'
+          }
+          if ((git rev-parse HEAD^) -cne 'c097c052b166290ac1901f53fdb2223f1cc4acc2') { throw 'Unexpected release' }
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/desktop-delivery.yml' ':!tests/desktop_upgrade.py' ':!tests/windows_public_update.py'
+          if ($LASTEXITCODE) { throw 'Unexpected product changes' }
+          $row = @(Get-Content -LiteralPath "$env:RUNNER_TEMP/samples/SHA256SUMS.txt" | Where-Object { $_ -cmatch '^[a-f0-9]{64}  fa[.]wav$' })
+          if ($row.Count -ne 1 -or $row[0].Split(' ')[0] -ne (Get-FileHash -LiteralPath "$env:RUNNER_TEMP/samples/fa.wav").Hash) {
+            throw 'Incorrect synthetic sample'
+          }
+          $folder = Join-Path $env:RUNNER_TEMP 'آوانویس ${{ matrix.channel }}'
+          if ((Test-Path -LiteralPath $folder) -or (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\${{ matrix.app_id }}_is1')) {
+            throw 'Previous installation detected'
+          }
+          $old = Join-Path $env:RUNNER_TEMP '${{ matrix.previous }}'
+          curl.exe --retry 4 -fsSL --proto '=https' --proto-redir '=https' -o $old 'https://github.com/Ali-Tafakkor/AvaNevis-Downloads/releases/download/v2.0.0/${{ matrix.previous }}'
+          if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $old).Hash -ne '${{ matrix.previous_sha }}') { throw 'Unexpected setup media' }
+          $options = '/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="' + $folder + '"'
+          $proc = Start-Process -FilePath $old -ArgumentList $options -PassThru -Wait -WindowStyle Hidden
+          if ($proc.ExitCode -or (Get-Item -LiteralPath "$folder/AvaNevis.exe").VersionInfo.FileVersion -ne '2.0.0.0') {
+            throw 'Incorrect installed version'
+          }
+          python -m pip install httpx
+      - name: Update through the installed program and verify the automatic restart
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -B tests/windows_public_update.py '${{ matrix.channel }}' '${{ matrix.release_sha }}' '${{ matrix.release_size }}'
+          if ($LASTEXITCODE) { throw 'Native update failed' }
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\${{ matrix.app_id }}_is1'
+          if ((Get-ItemProperty -LiteralPath $key).DisplayVersion -ne '3.0.0') { throw 'Wrong registered version' }
+          $launcher = Join-Path $env:RUNNER_TEMP 'آوانویس ${{ matrix.channel }}\AvaNevis.exe'
+          if ((Get-Item -LiteralPath $launcher).VersionInfo.FileVersion -ne '3.0.0.0') { throw 'Wrong executable version' }
+          Write-Host '3.0.0 verified at the original location and registered for the correct channel'
