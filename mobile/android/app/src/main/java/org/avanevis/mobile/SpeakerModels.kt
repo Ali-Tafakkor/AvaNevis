@@ -6,8 +6,6 @@ import android.content.Context
 import android.net.Uri
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
@@ -31,14 +29,8 @@ internal class SpeakerModels(private val context: Context) {
                     extract(ZipInputStream(input.buffered()), staging, cancelled, progress)
                 }
             } else {
-                val connection = URL(DOWNLOAD).openConnection() as HttpURLConnection
-                try {
-                    connection.connectTimeout = 20_000
-                    connection.readTimeout = 20_000
-                    if (connection.responseCode != 200) throw IOException("Model download failed")
-                    connection.inputStream.use { input -> extract(ZipInputStream(input.buffered()), staging, cancelled, progress) }
-                } finally {
-                    connection.disconnect()
+                ModelDownload().stream(DOWNLOAD, cancelled) { input ->
+                    extract(ZipInputStream(input.buffered()), staging, cancelled, progress)
                 }
             }
             checkCancelled(cancelled)

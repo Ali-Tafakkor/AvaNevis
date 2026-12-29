@@ -7,8 +7,6 @@ import android.os.Build
 import android.os.PowerManager
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
 import java.util.zip.GZIPInputStream
@@ -261,50 +259,6 @@ internal fun checkCancelled(cancelled: () -> Boolean) {
     if (cancelled()) throw CancellationException()
 }
 
-internal fun fetchModelFile(url: String, bytes: Long, archive: File, cancelled: () -> Boolean, received: (Long) -> Unit) {
-    var count = archive.length()
-    val connection = URL(url).openConnection() as HttpURLConnection
-    connection.connectTimeout = 12_000
-    connection.readTimeout = 12_000
-    connection.setRequestProperty("Accept-Encoding", "identity")
-    if (count > 0) connection.setRequestProperty("Range", "bytes=$count-")
-    try {
-        when (val status = connection.responseCode) {
-            HttpURLConnection.HTTP_OK -> count = 0
-            HttpURLConnection.HTTP_PARTIAL -> {
-                val range = connection.getHeaderField("Content-Range")
-                if (range != "bytes $count-${bytes - 1}/$bytes") {
-                    archive.delete()
-                    throw IOException("Unexpected model byte range")
-                }
-            }
-            416 -> {
-                if (count > 0) archive.delete()
-                throw IOException("Model range unavailable")
-            }
-            else -> throw IOException("Model response $status")
-        }
-        val buffer = ByteArray(64 * 1024)
-        received(count)
-        connection.inputStream.use { input ->
-            archive.outputStreamAtEnd(count).use { output ->
-                while (true) {
-                    checkCancelled(cancelled)
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    count += read
-                    if (count > bytes) throw IOException("Unexpected model size")
-                    output.write(buffer, 0, read)
-                    received(count)
-                }
-            }
-        }
-    } finally {
-        connection.disconnect()
-    }
-}
-
-private fun File.outputStreamAtEnd(position: Long) = java.io.FileOutputStream(this, position > 0).buffered()
 internal fun modelChecksum(file: File): String {
     val digest = MessageDigest.getInstance("SHA-256")
     file.inputStream().use { input ->
