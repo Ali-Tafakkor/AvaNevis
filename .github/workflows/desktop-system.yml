@@ -1,0 +1,73 @@
+name: Check installed desktop with PulseAudio and LibreOffice
+on:
+  push:
+    branches:
+      - qa/unix-3.0.0-r
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installed:
+    timeout-minutes: 22
+    name: Unix desktop on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            build: 52456922126
+            artifact: avanevis-ubuntu-pilot
+            package: avanevis-pilot_3.0.0_amd64.deb
+            digest: 87abbc6597386544d81b0711417b204f308574daf3ab9c805f9a7aacea9b85eb
+    runs-on: ${{ matrix.runner }}
+    env:
+      PACKAGE: ${{ matrix.package }}
+      VERIFIED: ${{ matrix.digest }}
+      SE_AVOID_STATS: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.build }}
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52456922126
+          name: synthetic-speech
+          path: ${{ runner.temp }}/samples
+      - name: Verify the exact release and synthetic speech
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          test "$(git rev-parse HEAD^)" = "9e98ac4b963328c7fc2bb72ac93a12b89df76136"
+          (cd "$RUNNER_TEMP/samples" && shasum -a 256 -c SHA256SUMS.txt)
+          (cd "$RUNNER_TEMP/release" && echo "$VERIFIED  $PACKAGE" | shasum -a 256 -c -)
+          python3 -m pip install httpx packaging Pillow pypdfium2
+      - name: Check Safari in a temporary macOS account
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python3 -m pip install selenium
+          /usr/bin/safaridriver --version
+          sudo /usr/bin/safaridriver --enable
+          python3 -B tests/desktop_unix_system.py
+      - name: Record synthetic speech through virtual OS microphones on Ubuntu
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth pulseaudio pulseaudio-utils dbus-x11 libreoffice-writer fonts-noto-core "$RUNNER_TEMP/release/$PACKAGE"
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+          xvfb-run -a dbus-run-session -- bash -e -c 'pulseaudio --start --exit-idle-time=-1; python3 -B tests/desktop_unix_system.py'
