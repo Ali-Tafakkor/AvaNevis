@@ -47,6 +47,67 @@ test("native sample rates produce correctly sized 16 kHz packets across callback
   }
 });
 
+test("automatic reports wait for live capture and its naming dialog, even across pending requests", async () => {
+  const script = readFileSync(path.join(ROOT, "static", "support.js"), "utf8");
+  const browser = await chromium.launch({ executablePath: process.env.WHISPER_QA_CHROME ||
+    "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
+  try {
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const controls = new Set([...script.matchAll(/get\("([\w-]+)"\)/g)].map(match => match[1]));
+    controls.delete("fault-report");
+    await page.setContent('<dialog id="naming"></dialog><dialog id="fault-report">' +
+      '<div class="support-content"></div><div class="support-success"></div></dialog>' +
+      [...controls].map(id => '<button id="' + id + '"></button>').join(""));
+    await page.evaluate(() => {
+      window.avaLive = { active: true };
+      window.calls = [];
+      window.setInterval = fn => { window.poll = fn; };
+      window.fetch = async (url, options) => {
+        const action = options.body ? JSON.parse(options.body).action :
+          url.endsWith("pending?alert=1") ? "list" : "read";
+        window.calls.push(action);
+        if (window.beginAt === action) window.avaLive.active = true;
+        if (action === "list") return Response.json({ alert: "queued" });
+        if (action === "read") return Response.json({ id: "queued", revision: 1, online: true,
+          report: { code: "webview_error" }, message: "نمونه", destination: "local test" });
+        return new Response(null, { status: 204 });
+      };
+    });
+    await page.addScriptTag({ content: script });
+    const check = () => page.evaluate(() => ({
+      calls: window.calls, opened: document.getElementById("fault-report").open,
+    }));
+    assert.deepEqual(await check(), { calls: [], opened: false });
+    for (const [phase, expected] of [["list", ["list"]], ["read", ["list", "read"]]]) {
+      await page.evaluate(async phase => {
+        window.calls = [];
+        window.beginAt = phase;
+        window.avaLive.active = false;
+        await window.poll();
+        await window.poll();
+      }, phase);
+      assert.deepEqual(await check(), { calls: expected, opened: false });
+    }
+    await page.evaluate(async () => {
+      window.calls = [];
+      window.beginAt = "";
+      document.getElementById("naming").showModal();
+      window.avaLive.active = false;
+      await window.poll();
+    });
+    assert.deepEqual(await check(), { calls: [], opened: false });
+    await page.evaluate(async () => {
+      document.getElementById("naming").close();
+      await window.poll();
+      await window.poll();
+    });
+    assert.deepEqual(await check(), { calls: ["list", "read", "offered"], opened: true });
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test("Mac permission guide allows recheck, distinguishes busy devices and stops late streams", async () => {
   const browser = await chromium.launch({ executablePath: process.env.WHISPER_QA_CHROME ||
     "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
@@ -161,8 +222,9 @@ test("live capture requires an installed language, including after an in-place m
   } finally { await browser.close(); }
 });
 
-async function prepare(page, behavior) {
+async function prepare(page, behavior, selected = "stub-mic") {
   await page.setContent(fixture());
+  await page.locator("#live-device option").evaluate((opt, id) => { opt.value = id; }, selected);
   await page.evaluate(behavior => {
     // A real browser without AbortSignal.timeout, as on some older engines.
     Object.defineProperty(AbortSignal, "timeout", { value: undefined, configurable: true });
@@ -170,7 +232,8 @@ async function prepare(page, behavior) {
     track.stop = () => {};
     const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
     Object.defineProperty(navigator, "mediaDevices", { configurable: true,
-      value: { getUserMedia: async () => stream } });
+      value: Object.assign(new EventTarget(), { getUserMedia: async () => stream,
+        enumerateDevices: async () => [{ kind: "audioinput", deviceId: "stub-mic" }] }) });
     const lab = window.lab = { behavior, track, commands: [], diagnostics: [], packets: [], finished: false,
       finishCalls: 0, requests: 0 };
     window.AudioContext = class {
@@ -210,6 +273,59 @@ async function prepare(page, behavior) {
   await page.evaluate(() => lab.port.onmessage({ data: new ArrayBuffer(16) }));
   await page.waitForFunction(() => lab.packets.length === 1);
 }
+
+test("losing an explicit microphone saves once, even when the audio service keeps its track alive", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.WHISPER_QA_CHROME ||
+    "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
+  try {
+    for (const mode of ["missing", "paused", "empty", "default", "late"]) {
+      const page = await browser.newPage();
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      try {
+        await prepare(page, "ack", mode === "default" ? "default" : "stub-mic");
+        await page.evaluate(async () => {
+          const media = navigator.mediaDevices;
+          lab.emit = async inputs => {
+            media.enumerateDevices = inputs;
+            media.dispatchEvent(new Event("devicechange"));
+            await new Promise(resolve => setTimeout(resolve, 10));
+          };
+          // Unavailable lists, hidden identifiers and a camera change are not evidence of disconnection.
+          await lab.emit(async () => { throw new Error("unavailable"); });
+          await lab.emit(async () => [{kind:"audioinput", deviceId:""}]);
+          await lab.emit(async () => [{kind:"videoinput", deviceId:"camera"}, {kind:"audioinput", deviceId:"stub-mic"}]);
+          // A slow enumeration returns after a newer device notification.
+          await lab.emit(() => new Promise(resolve => { lab.slow = resolve; }));
+          await lab.emit(async () => [{kind:"audioinput",deviceId:"stub-mic"}]);
+          lab.slow?.([]);
+        });
+        assert.ok(await page.evaluate(() => window.avaLive.active && !lab.finishCalls));
+        if (mode === "paused") await page.locator("#live-pause").click();
+        await page.evaluate(async mode => {
+          if (mode === "late") await lab.emit(() => new Promise(resolve => { lab.late = resolve; }));
+          else await lab.emit(async () => mode === "empty" ? [] : [{kind:"audioinput",deviceId:"another"}]);
+        }, mode);
+        if (mode === "default" || mode === "late") {
+          assert.ok(await page.evaluate(() => window.avaLive.active && !lab.finishCalls));
+          await page.locator("#live-finish").click();
+          if (mode === "late") await page.evaluate(() => lab.late([]));
+        }
+        await page.waitForFunction(() => lab.finishCalls === 1 && !window.avaLive.active, null, {timeout: 5000});
+        const result = await page.evaluate(async () => {
+          lab.track.dispatchEvent(new Event("ended"));
+          let checked = false;
+          await lab.emit(async () => { checked = true; return []; });
+          return { checked, packets:lab.packets, finish:lab.finishCalls,
+            missing:lab.diagnostics.filter(d => d.error === "device_missing").length };
+        });
+        assert.deepEqual(result, { checked:false, packets:[16], finish:1,
+          missing:["default", "late"].includes(mode) ? 0 : 1 }, mode);
+        assert.deepEqual(errors, [], mode);
+      } finally { await page.close(); }
+    }
+  } finally { await browser.close(); }
+});
 
 test("recording recovers from missing timeout API, failed/late flush and overlapping pause and stop", async () => {
   const browser = await chromium.launch({ executablePath: process.env.WHISPER_QA_CHROME ||

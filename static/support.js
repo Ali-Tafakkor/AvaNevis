@@ -86,19 +86,22 @@
     if (online) reportRequest(id, { action: "offered", revision }).catch(() => {});
   }
 
+  // An automatic modal must never cover the microphone controls. Capture may
+  // start while either request is in flight. Leave the alert pending until idle.
+  function canOfferReport() {
+    return !busy && !document.hidden && !window.avaLive?.active && !document.querySelector("dialog[open]");
+  }
+
   async function refreshReport() {
-    if (document.hidden || dialog.open || busy || refreshing) return;
+    if (refreshing || !canOfferReport()) return;
     refreshing = true;
     try {
-      if (document.querySelector("dialog[open]")) return;
       const info = await reportRequest("pending?alert=1");
-      if (info.alert && info.alert !== skippedAlert && !busy && !document.querySelector("dialog[open]")) {
-        const fault = await reportRequest(info.alert);
-        if (!busy && !document.hidden && !document.querySelector("dialog[open]")) {
-          if (fault.online) openFault(fault);
-          else if (fault.oversized) skippedAlert = info.alert;
-        }
-      }
+      if (!info.alert || info.alert === skippedAlert || !canOfferReport()) return;
+      const fault = await reportRequest(info.alert);
+      if (!canOfferReport()) return;
+      if (fault.online) openFault(fault);
+      else if (fault.oversized) skippedAlert = info.alert;
     } catch { /* The next poll can reconnect after an engine restart. */ }
     finally { refreshing = false; }
   }

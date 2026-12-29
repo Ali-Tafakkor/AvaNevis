@@ -217,7 +217,53 @@
     }
   }
 
+  function watchMicrophone(session, selected) {
+    const media = navigator.mediaDevices;
+    const tracks = session.stream.getAudioTracks();
+    const current = () => capture === session && session.mode !== "finishing";
+    function disconnected() {
+      if (!current()) return;
+      for (const track of tracks) track.enabled = false;
+      recordDiagnostic("interrupted", "capture", "device_missing");
+      session.notice = "میکروفون قطع شد. بخش دریافت‌شده ذخیره می‌شود.";
+      void stopCapture(session);
+    }
+
+    // Audio services can reroute a live track when its hardware disappears.
+    // A user who picked a particular source did not request the fallback.
+    const specific = selected && !["default", "communications", "avanevis-default"].includes(selected);
+    let revision = 0;
+    async function checkSelected() {
+      if (!current()) return;
+      const request = ++revision;
+      let devices;
+      try { devices = await media.enumerateDevices(); }
+      catch { return; }
+      if (request !== revision || !current()) return;
+      const inputs = devices.filter(item => item.kind === "audioinput");
+      // Some engines withhold the list from hidden documents until they regain focus.
+      if (!inputs.length && document.hidden) return;
+      if (inputs.every(item => item.deviceId && item.deviceId !== selected)) disconnected();
+    }
+    for (const track of tracks) track.addEventListener("ended", disconnected);
+    const watchList = specific && media?.addEventListener && media?.enumerateDevices;
+    if (watchList) {
+      media.addEventListener("devicechange", checkSelected);
+      document.addEventListener("visibilitychange", checkSelected);
+    }
+    session.unwatch = () => {
+      ++revision;
+      for (const track of tracks) track.removeEventListener("ended", disconnected);
+      if (watchList) {
+        media.removeEventListener("devicechange", checkSelected);
+        document.removeEventListener("visibilitychange", checkSelected);
+      }
+    };
+  }
+
   function releaseAudio(session) {
+    session.unwatch?.();
+    session.unwatch = null;
     cancelAnimationFrame(session.frame);
     session.stream?.getTracks().forEach((track) => track.stop());
     if (session.context && session.context.state !== "closed") session.context.close().catch(() => {});
@@ -484,11 +530,11 @@
     preparation.ready.catch(() => {});
   }
 
-  async function prepareAudio(preparation, direct, bufferedStart) {
+  async function prepareAudio(preparation, bufferedStart) {
     async function openMicrophone() {
-      const defaults = direct || device.value === "avanevis-default";
+      const defaults = !preparation.input || preparation.input === "avanevis-default";
       const stream = await navigator.mediaDevices.getUserMedia({ audio: defaults ? { channelCount: 1 } :
-        { deviceId: { exact: device.value }, channelCount: 1 } });
+        { deviceId: { exact: preparation.input }, channelCount: 1 } });
       if (preparation.controller.signal.aborted) stream.getTracks().forEach(track => track.stop());
       else preparation.stream = stream;
     }
@@ -510,7 +556,8 @@
     const previousModelControl = chooseModel.hidden;
     chooseModel.hidden = true;
     status.textContent = `در حال آماده‌سازی ${label}…`;
-    const preparation = { run: direct?.run, controller: new AbortController() };
+    const preparation = { run: direct?.run, input: direct ? "" : device.value, controller: new AbortController() };
+    if (!direct) device.disabled = true;
     const abort = preparation.controller.signal;
     initializing = preparation;
     const interrupted = new Promise((_, reject) => abort.addEventListener("abort", () => reject(abort.reason), { once: true }));
@@ -530,7 +577,7 @@
       const packetSeconds = Number(prepared.packet_seconds ?? option.dataset.packetSeconds);
       const streaming = packetSeconds < 4;
       if (streaming && !prepared.buffered_start) await Promise.race([waitForModel(id), interrupted]);
-      await Promise.race([prepareAudio(preparation, direct, prepared.buffered_start), interrupted]);
+      await Promise.race([prepareAudio(preparation, prepared.buffered_start), interrupted]);
       const { context, stream } = preparation;
       const node = new AudioWorkletNode(context, "avanevis-microphone", {
         processorOptions: { packetSeconds },
@@ -562,11 +609,7 @@
         session.notice = "پردازش میکروفون متوقف شد. بخش دریافت‌شده ذخیره می‌شود.";
         stopCapture(session);
       };
-      for (const track of stream.getAudioTracks()) track.addEventListener("ended", () => {
-        recordDiagnostic("interrupted", "capture", "device_missing");
-        session.notice = "میکروفون قطع شد. بخش دریافت‌شده ذخیره می‌شود.";
-        stopCapture(session);
-      });
+      watchMicrophone(session, preparation.input);
       context.createMediaStreamSource(stream).connect(analyser).connect(node).connect(context.destination);
       recordDiagnostic("ready", "capture");
       confirmed.textContent = preview.textContent = "";
@@ -600,6 +643,7 @@
       if (direct) get("direct-status").textContent = status.textContent;
       return cancelled ? null : false;
     } finally {
+      if (!direct) device.disabled = false;
       initializing = null;
     }
   }
