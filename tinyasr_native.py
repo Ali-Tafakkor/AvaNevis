@@ -87,12 +87,17 @@ class NativeTinyASR:
         if not self.gpu or not self.automatic or "decision" in self.statistics:
             return
         rate = 16000
-        if len(audio) < 10 * rate:
+        size = min(len(audio), 18 * rate)
+        remaining = len(audio) / rate
+        if remaining_seconds is not None and math.isfinite(remaining_seconds):
+            remaining = max(remaining, remaining_seconds)
+        # When the probe spans all remaining audio, its CPU pass alone
+        # consumes the entire possible saving. Skip both trial decodes.
+        if len(audio) < 10 * rate or remaining <= size / rate:
             self.statistics["decision"] = "short_audio"
             self.close_gpu()
             return
         self.probe_attempts += 1
-        size = min(len(audio), 18 * rate)
         # Try the loudest short window to skip silent introductions. The probe
         # never contributes words or timing offsets to the result.
         candidates = [audio[start:start + size] for start in range(0, len(audio) - size + 1, 6 * rate)]
@@ -120,9 +125,6 @@ class NativeTinyASR:
         # A faster kernel alone does not mean a faster file. Charge both
         # comparisons and the GPU's setup to the predicted total; if duration
         # is unknown, assume only the samples we have already decoded.
-        remaining = len(audio) / rate
-        if remaining_seconds is not None and math.isfinite(remaining_seconds):
-            remaining = max(remaining, remaining_seconds)
         predicted_saving = (cpu_ms - gpu_ms) * remaining / (len(sample) / rate)
         probe_cost = cpu_ms + gpu_ms + self.gpu_setup_ms
         faster = gpu_ms * 1.10 < cpu_ms and predicted_saving > probe_cost

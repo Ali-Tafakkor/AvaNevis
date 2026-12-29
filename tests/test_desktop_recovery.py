@@ -323,6 +323,28 @@ class DesktopRecoveryTests(unittest.TestCase):
         self.assertEqual(audio_decode_threads({"threads": 8, "decode_threads": 1}), 1)
         self.assertEqual(audio_decode_threads({"threads": 1}), 1)
 
+    def test_auto_gpu_skips_probes_that_cover_the_whole_file(self):
+        for samples, remaining in (
+            (159999, 300.0), (160000, 10.0), (224000, 14.0), (288000, 18.0),
+            (288000, None), (288000, 9.0), (260000, float("nan")), (260000, float("inf")),
+        ):
+            with self.subTest(samples=samples, remaining=remaining):
+                model = NativeTinyASR.__new__(NativeTinyASR)
+                model.automatic = True
+                model.gpu = object()
+                model.statistics = {}
+                model.probe_attempts = 0
+                model.segments = Mock()
+                model.enable_gpu = Mock()
+                model.close_gpu = Mock(side_effect=lambda: setattr(model, "gpu", None))
+                model.prepare(np.ones(samples, dtype=np.float32), remaining_seconds=remaining)
+                self.assertEqual(model.statistics, {"decision": "short_audio"})
+                self.assertEqual(model.probe_attempts, 0)
+                model.segments.assert_not_called()
+                model.enable_gpu.assert_not_called()
+                model.close_gpu.assert_called_once()
+                self.assertIsNone(model.gpu)
+
     def test_auto_gpu_requires_speed_and_matching_text(self):
         # Preserve the measured RTX 2080 Ti behavior and the independent
         # correctness guard: a faster accelerator must also match the CPU.
@@ -332,8 +354,7 @@ class DesktopRecoveryTests(unittest.TestCase):
             (100, "same", 0, 120, 0, "no_large_projection"),
             (100, "same", 3, 120, 100, "gpu_faster"),
             # Faster on a sample but not enough savings to pay back the probe.
-            (100, "same", 3, 18, 100, "gpu_slower"),
-            (100, "same", 3, None, 100, "gpu_slower"),
+            (100, "same", 3, 18.0000625, 100, "gpu_slower"),
             (100, "same", 3, 60, 400, "gpu_slower"),
         ):
             with self.subTest(decision=decision):
