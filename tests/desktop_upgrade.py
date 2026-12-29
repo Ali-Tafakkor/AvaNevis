@@ -31,6 +31,79 @@ def wait(check, timeout=100):
     raise AssertionError("Timed out waiting for desktop upgrade check")
 
 
+def check_public_update(req, system, args):
+    """Fetch the exact public upgrade from the installed product, before replacing it."""
+    assert sys.platform in ("darwin", "linux")
+    target = args.delivery
+    expected_digest = args.delivery_sha
+    assert target.is_absolute() and target.parent == args.work.resolve().parent
+    assert len(expected_digest) == 64 and int(expected_digest, 16)
+
+    def settled():
+        row = req("GET", "/api/update").json()
+        assert row["current"] == system["version"]
+        return row if row["state"] not in ("checking", "downloading") else None
+
+    def perform(action):
+        assert action in ("check", "download")
+        req("POST", "/api/update", json={"action": action, "confirmed": True})
+        return wait(settled, timeout=600)
+
+    for attempt in range(3):
+        if attempt:
+            time.sleep(attempt * 5)
+        row = perform("check")
+        print("Public check", system["version"], row["state"], row.get("version"), flush=True)
+        if row["state"] == "error":
+            continue
+        if args.phase != "before":
+            assert row["state"] == "current" and "version" not in row
+            return
+        if row["state"] == "current":
+            continue
+        assert row["state"] == "available" and row["version"] == VERSION
+        assert row["size"] > 0 and not target.exists()
+        size = row["size"]
+        row = perform("download")
+        print("Public download", row["state"], row["received"], flush=True)
+        if row["state"] == "error":
+            continue
+        assert row["state"] == "ready" and row["size"] == size
+        asset = req("GET", "/api/update/download")
+        assert target.name in asset.headers["Content-Disposition"]
+        assert int(asset.headers["Content-Length"]) == len(asset.content) == size
+        assert hashlib.sha256(asset.content).hexdigest() == expected_digest
+        with target.open("xb") as file:
+            file.write(asset.content)
+        print("Verified package received from previous version", target.name, expected_digest, flush=True)
+        return
+    raise AssertionError("Could not verify the public release from the running app")
+
+
+def compare_release(program):
+    import importlib.util
+    import marshal
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root / "packaging"))
+    import desktop_payload as payload
+    platform = "macos" if sys.platform == "darwin" else "linux"
+    installed = program / "Contents/Resources" if platform == "macos" else Path("/opt/avanevis-pilot")
+    payload.verify_payload(installed, platform)
+    assets = ["static/" + x for x in payload.STATIC] + ["templates/" + x for x in payload.TEMPLATES]
+    assets += ["LICENSE", "release_notes.json", "THIRD_PARTY_NOTICES.md", "support/diagnostics-schema.json"]
+    for relative in assets:
+        assert (installed / relative).read_bytes() == (root / relative).read_bytes(), relative
+    modules = list(payload.module_paths(platform))
+    for source, relative in modules:
+        raw = (installed / relative).read_bytes()
+        assert raw[:4] == importlib.util.MAGIC_NUMBER
+        filename = relative.with_suffix(".py").as_posix()
+        expected = compile((root / source).read_bytes(), filename, "exec", dont_inherit=True)
+        actual = marshal.loads(raw[16:])
+        assert actual.co_filename == filename and actual == expected and actual.co_code == expected.co_code, source
+    print("Release code and data match", platform, len(modules), "modules", len(assets), "files", flush=True)
+
+
 def run(args):
     work = args.work.resolve()
     program = args.program.resolve() if args.program else None
@@ -65,6 +138,8 @@ def run(args):
     else:
         command = ["avanevis-pilot", "--no-browser"]
         models = profile / "models"
+    if args.delivery and args.phase == "after":
+        compare_release(program)
     process = subprocess.Popen(command, env=env)
     client = None
     try:
@@ -140,6 +215,8 @@ def run(args):
             else:
                 assert json.loads((profile / "appearance.json").read_text("utf-8"))["theme"] == "dark"
                 assert req("GET", "/api/permissions").json()["version"] == VERSION
+        if args.delivery and args.phase != "reopen":
+            check_public_update(req, system, args)
         print("Upgrade", args.phase, system["version"], "OK", flush=True)
     finally:
         if client:
@@ -168,6 +245,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("before", "after", "reopen"))
     parser.add_argument("--program", type=Path)
+    parser.add_argument("--delivery", type=Path)
+    parser.add_argument("--delivery-sha")
     parser.add_argument("--mac-image", type=Path, help="Copy and verify a DMG in the disposable test directory")
     parser.add_argument("--sample", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
