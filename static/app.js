@@ -148,6 +148,23 @@ async function saveTranscript(id) {
   }
 }
 
+// A speaker may genuinely repeat a word. Offer a selection, never rewrite speech.
+function repeatedWordRange(text) {
+  let previous, start, end, count = 0;
+  for (const match of text.matchAll(/[\p{L}\p{N}][\p{L}\p{M}\p{N}\u200c]*/gu)) {
+    const word = match[0].toLowerCase();
+    if (word !== previous) {
+      if (count >= 8) break;
+      previous = word;
+      start = match.index;
+      count = 0;
+    }
+    count++;
+    end = match.index + match[0].length;
+  }
+  return count >= 8 ? [start, end] : null;
+}
+
 function updateResultActions(result) {
   const empty = !elements.transcript.value.trim();
   const complete = result.status === "completed";
@@ -168,6 +185,13 @@ function updateResultActions(result) {
   }
   if (warning.textContent !== message) warning.textContent = message;
   warning.hidden = !message;
+  const repeated = complete && !empty && !result.edit_revision && !transcriptEdits.has(result.id)
+    ? repeatedWordRange(elements.transcript.value) : null;
+  $("#repeat-review").hidden = !repeated;
+  $("#select-repetition").onclick = !repeated ? null : () => {
+    elements.transcript.focus();
+    elements.transcript.setSelectionRange(...repeated);
+  };
   elements.transcript.placeholder = noSpeech ? "متنی تشخیص داده نشد." : "متن را اینجا بنویسید.";
   elements.copy.disabled = empty;
   $("#plain-downloads").hidden = empty;

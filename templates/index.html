@@ -361,6 +361,10 @@
         {% endif %}
         <div id="plain-result">
           <label class="transcript-label" for="transcript">ویرایش متن</label>
+          <div id="repeat-review" hidden>
+            <span class="field-hint" role="status">یک واژه بارها پشت سر هم آمده است.</span>
+            <button type="button" class="text-button" id="select-repetition" aria-controls="transcript">نمایش تکرار برای بازبینی</button>
+          </div>
           <textarea class="transcript" id="transcript" dir="auto"
                     placeholder="متنی در فایل تشخیص داده نشد." spellcheck="false"></textarea>
         </div>

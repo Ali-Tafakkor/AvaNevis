@@ -23,8 +23,8 @@ const id = n => n.toString(16).padStart(32,"0");
 const folder = job => path.join(profile,"data/jobs",job.id);
 const jobs = [
   ["نشست طراحی محصول", "گام بعد، مرور نسخه آزمایشی است."],
-  ["ضبط زنده، مرور هفتگی تیم", "این متن با میکروفون ضبط شده است."],
-  ["گفت‌وگو با همکاران درباره برنامه‌های آینده و مرور تصمیم‌های هفته گذشته " + "A".repeat(25), "زمان تحویل را دوباره بررسی می‌کنیم."],
+  ["ضبط زنده، مرور هفتگی تیم", "این متن با میکروفون ضبط شده است. بله بله بله بله بله"],
+  ["گفت‌وگو با همکاران درباره برنامه‌های آینده و مرور تصمیم‌های هفته گذشته " + "A".repeat(25), "زمان تحویل 👋\n" + "دوباره، ".repeat(9) + "دوباره بررسی می‌کنیم."],
   ["یادداشت اول", "جلسه امروز ساعت نه آغاز شد.", id(100), 0],
   ["یادداشت دوم", "جلسه دوم حدود نیم ساعت طول کشید.", id(100), 1],
   ["گزارش سوم", "صف جدید و مستقل.", id(101), 0],
@@ -219,6 +219,7 @@ async function exercise(page, base, token, wave) {
   await get("#transcript").fill(revised);
   await history(jobs[1]);
   assert.equal(await get("#result-warning").isVisible(),false);
+  assert.equal(await get("#select-repetition").isVisible(),false);
   assert.ok((await saved).ok());
   assert.equal(await tabs.count(),2);
   assert.equal(await media.evaluate(el=>el.paused),true);
@@ -234,9 +235,14 @@ async function exercise(page, base, token, wave) {
   await page.setViewportSize({width:390,height:800});
   await page.emulateMedia({colorScheme:"dark"});
   await capture("narrow-long-title");
+  await click("#select-repetition");
+  const range = await get("#transcript").evaluate(el=>el.value.slice(el.selectionStart,el.selectionEnd));
+  assert.equal(range, "دوباره، ".repeat(9) + "دوباره");
+  assert.equal(await get("#transcript").inputValue(),jobs[2].transcript);
   const finalEdit = "این متن حتی پس از بستن زبانه باقی می‌ماند.";
   const closedSaved = page.waitForResponse(r=>r.url().endsWith("/"+jobs[2].id+"/transcript") && r.request().method()==="PUT");
   await get("#transcript").fill(finalEdit);
+  assert.equal(await get("#select-repetition").isVisible(),false);
   await closeActive();
   assert.ok((await closedSaved).ok());
   await page.waitForFunction(()=>document.querySelectorAll(".document-tab").length===2);

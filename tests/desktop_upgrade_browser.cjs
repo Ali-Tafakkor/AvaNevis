@@ -20,8 +20,9 @@ const { chromium } = require("playwright-core");
     await page.goto(`${address}/open?key=${token}`);
     if (await page.locator("#whats-new").isVisible()) await page.locator("#whats-new button[type=submit]").click();
     await page.locator("#permissions-dialog").waitFor();
+    const granted = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith("/api/permissions"));
     await page.locator("#permissions-probe").click();
-    await page.waitForFunction(async () => (await (await fetch('/api/permissions')).json()).microphone === 'granted');
+    assert.equal((await (await granted).json()).microphone, "granted");
     await page.locator("#permissions-done").click();
     await page.locator("#permissions-dialog").waitFor({state: "hidden"});
     const position = await Promise.all(["#open-history", "#open-direct-typing", "#open-conversion"].map(id => page.locator(id).boundingBox()));
@@ -39,8 +40,10 @@ const { chromium } = require("playwright-core");
     const goyaIndex = cards.findIndex(t => t.includes("گویا"));
     assert.ok(goyaIndex >= 0 && cards[goyaIndex+1] === "نوا", cards);
     if (!await page.locator("#goya-base").isVisible()) await goyaCard.locator(":scope > summary").click();
+    const switched = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith("/api/goya/base"));
     await page.locator("#goya-base").selectOption("tinyasr-fa");
-    await page.waitForFunction(async () => (await (await fetch('/api/goya/base')).json()).base === 'tinyasr-fa');
+    assert.ok((await switched).ok());
+    assert.equal((await (await page.request.get(address + "/api/goya/base")).json()).base, "tinyasr-fa");
     await page.waitForFunction(() => document.querySelector('#model option[value="tinyasr-en-fa"]').dataset.goyaBase === 'tinyasr-fa');
     await page.locator("#models .sidebar-close").click();
     // Submit through the form so the workspace actually opens and polls the new queue.
@@ -51,8 +54,15 @@ const { chromium } = require("playwright-core");
     const reply = await submitted;
     assert.ok(reply.ok(), await reply.text());
     const job = (await reply.json()).jobs[0].id;
-    await page.waitForFunction(async id => (await (await fetch(`/api/jobs/${id}`)).json()).status === "completed", job, {timeout: 60000});
-    await page.locator("#result-name-dialog").waitFor({timeout: 8000});
+    // Wait for the user-visible result, then verify the exact completed job.
+    // An async waitForFunction predicate can return a truthy Promise before the job finishes.
+    const naming = page.locator("#result-name-dialog");
+    await naming.waitFor({timeout: 60000});
+    assert.equal(await naming.getAttribute("data-job-id"), job);
+    const finished = await (await page.request.get(address + "/api/jobs/" + job)).json();
+    assert.equal(finished.status, "completed");
+    assert.equal(finished.inference_package, "tinyasr-fa");
+    assert.ok(finished.history_saved_at && finished.transcript.trim().length);
     await page.locator("#result-name-default").click();
     await page.locator("#result-name-dialog").waitFor({state: "hidden"});
     await page.locator("#open-history").click();
@@ -115,7 +125,7 @@ const { chromium } = require("playwright-core");
     console.error("UI state:", await page.locator("#history-status").textContent().catch(() => "unavailable"), errors);
     throw error;
   } finally {
-    await page.request.post(`${address}/api/exit`).catch(() => {});
+    await page.request.post(`${address}/api/exit`, {data: {confirmed:true}}).catch(() => {});
     await browser.close();
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -41,8 +41,9 @@ async function verify() {
     await page.goto(`${address}/open?key=${token}`);
     if (await page.locator("#whats-new").isVisible()) await page.locator("#whats-new button[type=submit]").click();
     await page.locator("#permissions-dialog").waitFor();
+    const granted = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith("/api/permissions"));
     await page.locator("#permissions-probe").click();
-    await page.waitForFunction(async () => (await (await fetch("/api/permissions")).json()).microphone === "granted");
+    assert.equal((await (await granted).json()).microphone, "granted");
     await page.locator("#permissions-done").click();
     await page.locator("#update-toast-open").click();
     assert.deepEqual(updateActions, ["check"]);

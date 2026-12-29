@@ -131,10 +131,32 @@ class WorkspaceArchiveTests(unittest.TestCase):
         with patch.multiple(app, LAUNCH_TOKEN="isolated-test", local_address="http://localhost"):
             self.assertEqual(self.client.get("/api/batches").status_code, 403)
             self.assertEqual(self.select(body), 403)
-            self.client.set_cookie("whisper_local_session", app.LAUNCH_TOKEN)
+            self.assertEqual(self.client.get("/open", query_string={"key": app.LAUNCH_TOKEN}).status_code, 302)
             self.assertEqual(self.client.get("/api/batches").status_code, 200)
             self.assertEqual(self.client.get("/api/batches", headers={"Sec-Fetch-Site": "cross-site"}).status_code, 403)
             self.assertEqual(self.select(body), 204)
+
+    def test_two_desktop_engines_can_share_a_browser_profile(self):
+        primary = "http://127.0.0.1:7861"
+        alternate = "http://127.0.0.1:49824"
+
+        def visit(address, token, *, launch=False):
+            with patch.multiple(app, LAUNCH_TOKEN=token, local_address=address):
+                if launch:
+                    reply = self.client.get("/open", base_url=address, query_string={"key": token})
+                    self.assertEqual(reply.status_code, 302)
+                    self.assertIn("HttpOnly", reply.headers["Set-Cookie"])
+                    self.assertIn("SameSite=Lax", reply.headers["Set-Cookie"])
+                return self.client.get("/api/batches", base_url=address).status_code
+
+        self.assertEqual(visit(primary, "profile-one", launch=True), 200)
+        self.assertEqual(visit(alternate, "profile-two"), 403)
+        self.assertEqual(visit(alternate, "profile-two", launch=True), 200)
+        self.assertEqual(visit(primary, "profile-one"), 200)
+        # A fresh engine on a reused port requires a fresh launch.
+        self.assertEqual(visit(primary, "restarted"), 403)
+        self.assertEqual(visit(primary, "restarted", launch=True), 200)
+        self.assertEqual(visit(alternate, "profile-two"), 200)
 
 
 if __name__ == "__main__":

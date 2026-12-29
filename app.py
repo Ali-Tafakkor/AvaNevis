@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any, NamedTuple
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from flask import Flask, abort, g, jsonify, redirect, render_template, request, send_file
 from werkzeug.datastructures import FileStorage
@@ -263,6 +263,12 @@ def selected_default_model() -> str:
     return DEFAULT_MODEL_KEY
 
 
+def session_cookie_name() -> str:
+    # A browser shares cookies across ports. Opening a second desktop
+    # profile must not replace the first engine's session.
+    return f"whisper_local_session_{urlsplit(local_address).port or 80}"
+
+
 @app.before_request
 def check_local_session():
     if not LAUNCH_TOKEN:
@@ -275,7 +281,7 @@ def check_local_session():
         abort(403)
     if request.endpoint in {"launch_browser", "health"}:
         return
-    cookie = request.cookies.get("whisper_local_session", "").encode("utf-8")
+    cookie = request.cookies.get(session_cookie_name(), "").encode("utf-8")
     if not hmac.compare_digest(cookie, LAUNCH_TOKEN.encode("utf-8")):
         return "آوانویس را از آیکون AvaNevis باز کنید.", 403
 
@@ -329,7 +335,7 @@ def launch_browser():
     with jobs_lock:
         view = read_view()
     response = redirect(f"/?{urlencode(view)}" if view else "/")
-    response.set_cookie("whisper_local_session", LAUNCH_TOKEN, httponly=True, samesite="Lax")
+    response.set_cookie(session_cookie_name(), LAUNCH_TOKEN, httponly=True, samesite="Lax")
     return response
 
 
